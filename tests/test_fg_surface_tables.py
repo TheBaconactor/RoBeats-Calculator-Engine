@@ -238,6 +238,29 @@ def test_intern_surface_row_words_matches_np_unique_oracle(row_count: int, patte
     assert np.array_equal(row_refs[:, 1:4], pool[:, 8:11])
 
 
+def test_scoring_bundle_from_payload_matches_disk_roundtrip(tmp_path: Path, monkeypatch) -> None:
+    """In-memory scoring bundle conversion for uploaded charts is bit-identical to disk .npz round-trip."""
+    from gear_optimizer.frontier.fg_cache import scoring_bundle, scoring_bundle_from_payload
+    from gear_optimizer.frontier.fg_cache_store import read_compatible_bundle
+
+    monkeypatch.setenv("FG_RESPONSE_FRONTIER_CACHE_DIR", str(tmp_path))
+    pool = _shared_pattern_pool(64, 12)
+    payload = _build_payload(pool, total_notes=80)
+    cache_key = ("unit", "mem-vs-disk")
+    save_payload(cache_key, payload)
+    from_disk = scoring_bundle(cache_key, read_compatible_bundle(cache_key), consume=True)
+    from_mem = scoring_bundle_from_payload(cache_key, payload)
+
+    assert np.array_equal(from_mem.frontier_idx_by_stat, from_disk.frontier_idx_by_stat)
+    assert np.array_equal(from_mem.pool.frontier_offsets, from_disk.pool.frontier_offsets)
+    assert np.array_equal(from_mem.pool.frontier_lengths, from_disk.pool.frontier_lengths)
+    assert np.array_equal(from_mem.pool.pattern_ids, from_disk.pool.pattern_ids)
+    assert np.array_equal(from_mem.pool.pattern_words, from_disk.pool.pattern_words)
+    assert np.array_equal(from_mem.pool.counts, from_disk.pool.counts)
+    assert np.array_equal(from_mem.pool.head_coeffs, from_disk.pool.head_coeffs)
+    assert np.array_equal(from_mem.pool.head_greats, from_disk.pool.head_greats)
+
+
 
 
 def _shared_pattern_pool(row_count: int, pattern_count: int) -> np.ndarray:

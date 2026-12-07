@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import dataclasses
 import threading
 import time
@@ -11,17 +12,25 @@ from pathlib import Path
 import numpy as np
 
 from gear_optimizer.core.file_lock import exclusive_file_lock
+from gear_optimizer.frontier.cache_scope import ephemeral_fg_store, frontier_cache_is_ephemeral
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import MAX_STAT
 from gear_optimizer.solver.timing_envelope import TimedSong
 
 from .cache import MemoryLru
 from .fg_cache_keys import fg_response_frontier_bundle_cache_key, response_axes
-from .fg_cache_patterns import surface_head_greats, unpack_surface_patterns
+from .fg_cache_patterns import (
+    intern_surface_row_words,
+    surface_head_coeffs,
+    surface_head_greats,
+    unpack_surface_patterns,
+)
+from .fg_cache_serde import pack_frontiers
 from .fg_cache_store import (
     FG_RESPONSE_FRONTIER_CACHE,
     bundle_file_holds,
     load_payload,
+    prefetch_compatible_bundle_bytes,
     read_compatible_bundle,
     save_payload,
 )
@@ -37,6 +46,62 @@ from .types import SurfacePool
 # Decoded scoring bundles, keyed like the files (a few MB each, up to ~100 MB on the longest charts).
 _scoring_bundle_memory: MemoryLru[FgResponseFrontierScoringBundle] = MemoryLru(8)
 _response_bundle_build_slot = threading.Lock()
+_fg_io_prefetch_pool: ThreadPoolExecutor | None = None
+_fg_io_prefetch_lock = threading.Lock()
+
+
+def _fg_prefetch_executor() -> ThreadPoolExecutor:
+    global _fg_io_prefetch_pool
+    with _fg_io_prefetch_lock:
+        if _fg_io_prefetch_pool is None:
+            _fg_io_prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fg-io-prefetch")
+        return _fg_io_prefetch_pool
+
+
+def prefetch_response_frontier_bundle(
+    song: TimedSong, curves: StatCurves
+) -> tuple[tuple, Future[bytes | None] | None]:
+    """Derive the FG bundle key once and, unless ephemeral or already resident, prefetch its raw .npz bytes off-thread."""
+    bundle_key = fg_response_frontier_bundle_cache_key(song, curves)
+    if frontier_cache_is_ephemeral() or bundle_key in _scoring_bundle_memory:
+        return bundle_key, None
+    return bundle_key, _fg_prefetch_executor().submit(prefetch_compatible_bundle_bytes, bundle_key)
+
+
+def scoring_bundle_from_payload(
+    cache_key: tuple, payload: FgResponseFrontierCachePayload
+) -> FgResponseFrontierScoringBundle:
+    """Convert a freshly built payload directly to a scoring bundle in memory (skips .npz deflate/write/read/inflate)."""
+    frontiers = payload.frontiers
+    frontier_id_by_object = {id(frontier): idx for idx, frontier in enumerate(frontiers)}
+    frontier_idx_by_stat = np.full((MAX_STAT + 1, MAX_STAT + 1), -1, dtype=np.int32)
+    for (ft, ff), frontier in payload.frontier_by_key.items():
+        frontier_idx_by_stat[ft, ff] = frontier_id_by_object[id(frontier)]
+    packed = pack_frontiers(frontiers)
+    head_len = min(payload.total_notes, 100)
+    rows, pattern_words = intern_surface_row_words(packed["first_surface_pool"])
+    head_coeffs = surface_head_coeffs(pattern_words, head_len=head_len)
+    pattern_ids = np.ascontiguousarray(rows[:, 0], dtype=np.int32)
+    counts = np.ascontiguousarray(rows[:, 1:4], dtype=np.int32)
+    return FgResponseFrontierScoringBundle(
+        cache_key=cache_key,
+        frontier_idx_by_stat=frontier_idx_by_stat,
+        raw_fill_by_ff=np.asarray(payload.raw_fill_by_ff, dtype=np.float64),
+        non_fever_base_by_ff=np.asarray(payload.non_fever_base_by_ff, dtype=np.int32),
+        real_time_by_ft=np.asarray(payload.real_time_by_ft, dtype=np.float64),
+        pool=SurfacePool(
+            frontier_offsets=packed["first_offsets"],
+            frontier_lengths=packed["first_counts"],
+            pattern_ids=pattern_ids,
+            pattern_words=pattern_words,
+            counts=counts,
+            head_coeffs=head_coeffs,
+            head_greats=surface_head_greats(pattern_words),
+        ),
+        total_notes=int(payload.total_notes),
+        long_notes=int(payload.long_notes),
+        use_forced_great_timing=bool(payload.use_forced_great_timing),
+    )
 
 
 def release_fg_response_song_memory(bundle_key: tuple) -> None:
@@ -162,11 +227,21 @@ def load_response_frontier_scoring_bundle(
     curves: StatCurves,
     *,
     stat_keys: np.ndarray | None = None,
+    bundle_key: tuple | None = None,
 ) -> FgResponseFrontierScoringBundle:
     """The song's scoring bundle (its whole file) holding `stat_keys`, an (n, 2) array (default: every FT/FF key). A
     bundle held in memory that lacks some is read again: another process may have extended the file."""
     keys = all_response_stat_keys() if stat_keys is None else stat_keys
-    bundle_key = fg_response_frontier_bundle_cache_key(song, curves)
+    if bundle_key is None:
+        bundle_key = fg_response_frontier_bundle_cache_key(song, curves)
+    ephemeral_store = ephemeral_fg_store()
+    if ephemeral_store is not None:
+        cached = ephemeral_store.get(bundle_key)
+        if cached is None or len(_missing_stat_keys(cached, keys)):
+            payload = _build_response_frontier_cache_payload(song, curves, all_response_stat_keys())
+            cached = scoring_bundle_from_payload(bundle_key, payload)
+            ephemeral_store[bundle_key] = cached
+        return cached
     cached = _scoring_bundle_memory.get(bundle_key)
     if cached is not None and not len(_missing_stat_keys(cached, keys)):
         return cached

@@ -196,9 +196,23 @@ def test_all_seven_stats_tell_misses_from_duplicates():
     np.testing.assert_array_equal(fields.chunk_best_results.to_numpy()[:2], winners[[0, 8]])
 
 
+def _colliding_pair(seed: int = 0) -> tuple[list[int], list[int]]:
+    """Two distinct int16 stat tuples that map to the same _memo_slot for the current GA_EVAL_CACHE_SIZE."""
+    mask = fields.GA_EVAL_CACHE_SIZE - 1
+    h = 2166136261
+    for _ in range(5):
+        h = ((h ^ 32769) * 16777619) & 0xFFFFFFFF
+    h5_a = ((h ^ 32769) * 16777619) & mask
+    h5_b = ((h ^ 32770) * 16777619) & mask
+    target = (h5_a ^ (seed + 32769)) & mask
+    u6_b = (h5_b ^ target) & mask
+    v6_b = (65536 if u6_b == 0 else u6_b) - 32769
+    return [0, 0, 0, 0, 0, 0, seed], [0, 0, 0, 0, 0, 1, v6_b]
+
+
 def test_a_memo_collision_never_reuses_another_stat_tuple():
     _empty_memo()
-    a, b = [0] * 7, [0] * 6 + [16384]  # FNV's low 14 bits collide when the final input differs by 2**14.
+    a, b = _colliding_pair()
     _prepare_memo([a])
     a_winner = _publish(1)
     _prepare_memo([b])
@@ -216,7 +230,7 @@ def test_a_memo_collision_never_reuses_another_stat_tuple():
 
 def test_colliding_misses_register_their_slot_once():
     _empty_memo()
-    a, b = [0] * 7, [0] * 6 + [16384]  # the FNV collision of the test above
+    a, b = _colliding_pair()
     _prepare_memo([a, b])
     assert int(fields.ga_eval_dirty_count[0]) == 1  # two misses, one slot, one registration
     _publish(2)
@@ -236,8 +250,8 @@ def test_a_full_population_of_collisions_keeps_scores_and_gems_together():
     _empty_memo()
     n = fields.MAX_GENOMES
     indices = np.arange(n)
-    stats = np.zeros((n, 7), dtype=np.int16)
-    stats[:, 6] = indices // 2 + (indices % 2) * 16384  # Every adjacent pair shares a bucket.
+    pairs = [_colliding_pair(seed) for seed in range((n + 1) // 2)]
+    stats = np.asarray([pairs[i // 2][i % 2] for i in range(n)], dtype=np.int16)
     np.testing.assert_array_equal(_prepare_memo(stats), indices)
     winners = _publish(n)
     _prepare_memo(stats[::-1])

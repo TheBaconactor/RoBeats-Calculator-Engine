@@ -9,7 +9,7 @@ from gear_optimizer.solver.genetic_pipeline import GA_INIT_HEURISTIC_K
 
 from .runtime import ti
 
-MAX_GENOMES = 4608  # The active population: 13 runs of 352 genomes per GA batch (one batch for 5 or 10 runs).
+MAX_GENOMES = 7040  # The active population: 20 runs of 352 genomes per GA batch (one batch for default, strong, and max).
 MAX_SLOTS = 9  # 6 gear + 3 minis
 MAX_ITEMS = 65536  # Items per song (id 0 is the empty slot).
 ITEM_STAT_DIM = 10  # PP, CM, FM, FT, FF, Beat, Vibe, Rush, Flow, Chill
@@ -17,7 +17,7 @@ MAX_GA_RUNS = 128  # Runs per song.
 MAX_FTFF_COMBOS = (GEM_BUDGET + 1) * (GEM_BUDGET + 2) // 2
 GA_FTFF_LANES = 16  # A genome's search threads: one per listed combo, each a stride of its shortlist past that.
 GA_REF_LANES = 16  # Parallel shortlist-scan lanes per compacted uncached genome (reference, incumbent, survivor filter).
-GA_EVAL_CACHE_SIZE = 16384  # Device memo of evaluations; full stats verify every hit.
+GA_EVAL_CACHE_SIZE = 65536  # Device memo of evaluations; full stats verify every hit.
 GA_WINNER_COLS = 6  # score + 1 (0: none), FT/FF combo, PP, CM, FM and element gems
 GA_RESULT_COLS = 7  # score, FT, FF, PP, CM, FM and element gems
 GA_RUN_BEST_COLS = 1 + MAX_SLOTS + GA_RESULT_COLS  # score, item ids, result

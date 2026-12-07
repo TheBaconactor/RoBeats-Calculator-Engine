@@ -291,14 +291,12 @@ def test_a_custom_pool_runs_warm_and_never_promotes(data_root, worker):
     assert request["customPool"]["excludeGear"] == ["Some Hat"]
 
 
-def test_an_uploaded_chart_gets_its_own_worker_and_throwaway_frontiers(data_root, worker):
+def test_an_uploaded_chart_runs_warm_with_ephemeral_frontiers_and_never_promotes(data_root, worker):
     service.solve({"jobId": "job", "chartText": "Song Data\n1000\t0\t0\t1\n"})
     (request,) = worker
-    own = request["worker"]
-    assert own is not service._warm_worker
-    assert own._frontier_root == own._root and own._root.parent == data_root / "runs"
+    assert request["worker"] is service._warm_worker
     assert request["promoteTo"] is None and request["uploaded"] is True
-    assert not own._root.exists()
+    assert not (data_root / "runs").exists()
 
 
 def test_a_failed_upload_leaves_no_workspace(data_root, monkeypatch):
@@ -308,7 +306,7 @@ def test_a_failed_upload_leaves_no_workspace(data_root, monkeypatch):
     monkeypatch.setattr(service._SolveWorker, "request", fail)
     with pytest.raises(RuntimeError, match="no T5"):
         service.solve({"jobId": "job", "chartText": "Song Data\n1000\t0\t0\t1\n"})
-    assert list((data_root / "runs").iterdir()) == []
+    assert not (data_root / "runs").exists()
 
 
 def _hold_solves(monkeypatch) -> tuple[threading.Event, threading.Event, list[dict]]:

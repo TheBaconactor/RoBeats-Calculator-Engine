@@ -182,6 +182,31 @@ def store_results(
         truncate_wal(conn)
 
 
+def promote_rows(
+    rows_list: Sequence[Row],
+    target: str | os.PathLike[str],
+    mode: str,
+    song: str,
+    tier: str,
+) -> None:
+    """Merge already-merged source board rows into `target`: meta board first in board order, then FG board, then rest."""
+    rows = {row.loadout.loadout_hash: row for row in rows_list}
+    meta_board = sorted(
+        (row.loadout for row in rows_list if row.loadout.on_meta),
+        key=lambda x: (-x.score, -(x.fg_score or 0), -x.meta.updated, x.meta.seq),
+    )
+    fg_board = sorted(
+        (row.loadout for row in rows_list if row.loadout.on_fg),
+        key=lambda x: (-x.fg_score, -x.score, -x.fg.updated, x.fg.seq),
+    )
+    order = dict.fromkeys([x.loadout_hash for x in meta_board + fg_board] + sorted(rows))
+    conn = schema.connect(target, write=True)
+    try:
+        store_results(conn, mode, song, tier, [rows[h] for h in order])
+    finally:
+        conn.close()
+
+
 def promote(
     source: str | os.PathLike[str] | sqlite3.Connection,
     target: str | os.PathLike[str],
@@ -200,21 +225,7 @@ def promote(
             rows_list = load_rows(conn, mode, song, tier)
         finally:
             conn.close()
-    rows = {row.loadout.loadout_hash: row for row in rows_list}
-    meta_board = sorted(
-        (row.loadout for row in rows_list if row.loadout.on_meta),
-        key=lambda x: (-x.score, -(x.fg_score or 0), -x.meta.updated, x.meta.seq),
-    )
-    fg_board = sorted(
-        (row.loadout for row in rows_list if row.loadout.on_fg),
-        key=lambda x: (-x.fg_score, -x.score, -x.fg.updated, x.fg.seq),
-    )
-    order = dict.fromkeys([x.loadout_hash for x in meta_board + fg_board] + sorted(rows))
-    conn = schema.connect(target, write=True)
-    try:
-        store_results(conn, mode, song, tier, [rows[h] for h in order])
-    finally:
-        conn.close()
+    promote_rows(rows_list, target, mode, song, tier)
 
 
 def _touch_song(conn: sqlite3.Connection, mode: str, song: str, now: float) -> None:
