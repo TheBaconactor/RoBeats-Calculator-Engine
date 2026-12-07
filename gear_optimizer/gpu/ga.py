@@ -11,13 +11,16 @@ import numpy as np
 
 from gear_optimizer.chart import Chart
 from gear_optimizer.core.color_flags import build_color_flags
+from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierScoringBundle
 from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload, build_timeline_payload
+from gear_optimizer.frontier.timeline_producer import GRID_SIZE
+from gear_optimizer.frontier.types import SurfacePool
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_keys
 from gear_optimizer.solver.genetic_pipeline import GaInputs
 from gear_optimizer.solver.timing_envelope import TimedSong
 
-from . import device, fields, kernels
+from . import device, fg_scoring, fields, kernels
 from .fields import (
     MAX_GENOMES,
     MAX_SLOTS,
@@ -25,6 +28,7 @@ from .fields import (
     MAX_VORONOI_SURFACES,
     MAX_VORONOI_VERTICES,
     VORONOI_NEG_INF,
+    VORONOI_POS_INF,
     VORONOI_SLACK_SCALE,
     VORONOI_SUB_BINS,
     VORONOI_SUB_SIDE,
@@ -33,25 +37,8 @@ from .runtime import ti
 from .scoring import gpu_color_flags
 
 _BATCH_GENOMES = MAX_GENOMES
-_VULKAN_RETRIES = 1
 _DUMMY_F32_2D = np.zeros((1, 4), dtype=np.float32)
 _DUMMY_I32_2D = np.zeros((1, 1), dtype=np.int32)
-
-
-def _is_vulkan_semaphore_failure(exc: BaseException) -> bool:
-    msg = str(exc)
-    return ("failed to create semaphore" in msg) or ("RHI Error" in msg and "semaphore" in msg)
-
-
-def _with_vulkan_retry(fn: Callable[[], Any]) -> Any:
-    for attempt in range(_VULKAN_RETRIES + 1):
-        try:
-            return fn()
-        except Exception as exc:
-            if attempt >= _VULKAN_RETRIES or not _is_vulkan_semaphore_failure(exc):
-                raise
-            device.hard_reset(str(exc).splitlines()[0][:200])
-    raise AssertionError("the loop returns or raises")
 
 
 def _prepare_eval_device(inputs: GaInputs, payload: Any) -> tuple[Any, tuple[object]]:
@@ -145,7 +132,7 @@ def _run_with_timeline(
             payload = payload or build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
         return run_fn(payload, check)
 
-    return _with_vulkan_retry(run)
+    return device.with_vulkan_retry(run)
 
 
 def eval_genomes(
@@ -181,31 +168,48 @@ def eval_seed_and_polish(
     )
 
 
+def _decode_voronoi_slacks(arr: np.ndarray) -> np.ndarray:
+    out = np.where(arr > VORONOI_NEG_INF // 2, arr.astype(np.float64) / VORONOI_SLACK_SCALE, -1.0e18)
+    return np.where(arr >= VORONOI_POS_INF - 1_000_000, 1.0e18, out)
+
+
+def _read_voronoi_tables(n_j: int, do_sub: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int], tuple | None]:
+    sl_i = np.empty((n_j, n_j), dtype=np.int32)
+    wpt = np.empty((n_j, 3), dtype=np.int32)
+    cp = np.empty((n_j, 5), dtype=np.int32)
+    bx = np.empty(4, dtype=np.int32)
+    if do_sub:
+        tot_b = n_j * VORONOI_SUB_BINS
+        b_sl_i = np.empty((tot_b, n_j), dtype=np.int32)
+        b_cp = np.empty((tot_b, 5), dtype=np.int32)
+        b_mn = np.empty((tot_b, 4), dtype=np.int32)
+        kernels.read_voronoi_kernel(ti.Vector([n_j, 1]), sl_i, wpt, cp, bx, b_sl_i, b_cp, b_mn)
+        subs = (_decode_voronoi_slacks(b_sl_i), b_cp, b_mn)
+    else:
+        kernels.read_voronoi_kernel(ti.Vector([n_j, 0]), sl_i, wpt, cp, bx, _DUMMY_I32_2D, _DUMMY_I32_2D, _DUMMY_I32_2D)
+        subs = None
+    return _decode_voronoi_slacks(sl_i), wpt, cp, (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3])), subs
+
+
 def voronoi_scan(
-    surfaces: tuple[np.ndarray, np.ndarray | None, np.ndarray],
+    surfaces: tuple[np.ndarray, np.ndarray],
     relief: np.ndarray,
     vertices: tuple[np.ndarray, np.ndarray],
     box: tuple[int, int, int, int],
-    params: tuple[float, float, bool],
+    params: tuple[float, bool],
     abort_requested: Callable[[], bool],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
-    """Run unified contention-free GPU Voronoi (+ optional 8x8 sub-box) scan for Base (`great is None`) or FG.
-
-    Supports arbitrary surface counts by chunking in blocks of `MAX_VORONOI_SURFACES`. Returns
-    `(v_slacks_f64, v_worst_pt, v_caps, surviving_box, subboxes_or_none)`.
-    """
-    eff_arr, great_arr, mm_arr = surfaces
+    """Run contention-free GPU Base Voronoi (+ optional 8x8 sub-box) scan across arbitrary surface counts."""
+    eff_arr, mm_arr = surfaces
     values, prices = vertices
     min_cm, max_cm, min_fm, max_fm = box
-    threshold, c_pp, do_sub = params
-    n_u = eff_arr.shape[0]
-    n_j = values.shape[0]
+    threshold, do_sub = params
+    n_u, n_j = eff_arr.shape[0], values.shape[0]
     if n_j > MAX_VORONOI_VERTICES:
         raise ValueError(f"voronoi_scan supports at most {MAX_VORONOI_VERTICES} vertices, got {n_j}")
     if abort_requested():
         raise RuntimeError("GpuExecutor aborted: before voronoi_scan")
 
-    has_g = 1 if great_arr is not None else 0
     do_sub_i = 1 if do_sub else 0
     cm_step = max(1, (max_cm - min_cm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
     fm_step = max(1, (max_fm - min_fm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
@@ -221,47 +225,123 @@ def voronoi_scan(
                 raise RuntimeError(f"GpuExecutor aborted: voronoi_scan chunk {off}")
             cnt = min(MAX_VORONOI_SURFACES, n_u - off)
             eff_c = np.ascontiguousarray(eff_arr[off : off + cnt], dtype=np.float32)
-            grt_c = _DUMMY_F32_2D if great_arr is None else np.ascontiguousarray(great_arr[off : off + cnt], dtype=np.float32)
             mm_c = np.ascontiguousarray(mm_arr[off : off + cnt], dtype=np.int32)
             rel_c = np.ascontiguousarray(relief[off : off + cnt], dtype=np.float32)
-            kernels.upload_voronoi_surfaces_kernel(cnt, has_g, eff_c, grt_c, mm_c)
-            kernels.upload_voronoi_vertices_kernel(cnt, 0, n_j, rel_c, val32, p1_32, p2_32)
+            kernels.upload_voronoi_surfaces_kernel(cnt, 0, eff_c, _DUMMY_F32_2D, mm_c)
+            kernels.upload_voronoi_vertices_kernel(cnt, n_j, rel_c, val32, p1_32, p2_32)
             spec = kernels.VoronoiScanSpec(
                 n_u=cnt, u_offset=off, n_j=n_j,
                 min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
-                threshold=float(threshold), has_great=has_g, c_pp=float(c_pp), do_sub=do_sub_i,
+                threshold=float(threshold), do_sub=do_sub_i,
                 cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
             )
             kernels.voronoi_scan_chunk_kernel(spec)
-        sl_i = np.empty((n_j, n_j), dtype=np.int32)
-        wpt = np.empty((n_j, 3), dtype=np.int32)
-        cp = np.empty((n_j, 5), dtype=np.int32)
-        bx = np.empty(4, dtype=np.int32)
-        if do_sub:
-            tot_b = n_j * VORONOI_SUB_BINS
-            b_sl_i = np.empty((tot_b, n_j), dtype=np.int32)
-            b_cp = np.empty((tot_b, 5), dtype=np.int32)
-            b_mn = np.empty((tot_b, 4), dtype=np.int32)
-            kernels.read_voronoi_kernel(ti.Vector([n_j, 1]), sl_i, wpt, cp, bx, b_sl_i, b_cp, b_mn)
-            subs = (
-                np.where(b_sl_i > VORONOI_NEG_INF // 2, b_sl_i.astype(np.float64) / VORONOI_SLACK_SCALE, -1.0e18),
-                b_cp,
-                b_mn,
-            )
-        else:
-            kernels.read_voronoi_kernel(ti.Vector([n_j, 0]), sl_i, wpt, cp, bx, _DUMMY_I32_2D, _DUMMY_I32_2D, _DUMMY_I32_2D)
-            subs = None
-        sl_f = np.where(sl_i > VORONOI_NEG_INF // 2, sl_i.astype(np.float64) / VORONOI_SLACK_SCALE, -1.0e18)
-        return sl_f, wpt, cp, (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3])), subs
+        return _read_voronoi_tables(n_j, do_sub)
 
-    return _with_vulkan_retry(run)
+    return device.with_vulkan_retry(run)
+
+
+def voronoi_pincer_scan(
+    timeline_ctx: tuple[tuple | None, Any],
+    surfaces: tuple[np.ndarray, np.ndarray, np.ndarray],
+    dual_tables: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    box: tuple[int, int, int, int],
+    params: tuple[float, float, float, int, int, float, float, bool, bool],
+    abort_requested: Callable[[], bool],
+) -> tuple:
+    """Run exact point-wise GPU FG Pincer Voronoi scan (Step-Up + Step-Down Base dominance + 10-price dual)."""
+    tl_key, tl_payload = timeline_ctx
+    eff_arr, great_arr, mm_arr = surfaces
+    lams, mus, v_elem, v_free, cost_e, cost_f = dual_tables
+    min_cm, max_cm, min_fm, max_fm = box
+    threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive = params
+    n_u, n_j = eff_arr.shape[0], lams.shape[0]
+    if n_j > MAX_VORONOI_VERTICES:
+        raise ValueError(f"voronoi_pincer_scan supports at most {MAX_VORONOI_VERTICES} vertices, got {n_j}")
+    if abort_requested():
+        raise RuntimeError("GpuExecutor aborted: before voronoi_pincer_scan")
+
+    do_sub_i = 1 if do_sub else 0
+    cm_step = max(1, (max_cm - min_cm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
+    fm_step = max(1, (max_fm - min_fm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
+    lams32 = np.ascontiguousarray(lams, dtype=np.float32)
+    mus32 = np.ascontiguousarray(mus, dtype=np.float32)
+    ve32 = np.ascontiguousarray(v_elem, dtype=np.float32)
+    vf32 = np.ascontiguousarray(v_free, dtype=np.float32)
+    ce32 = np.ascontiguousarray(cost_e, dtype=np.float32)
+    cf32 = np.ascontiguousarray(cost_f, dtype=np.float32)
+
+    def run():
+        device.ensure_ready()
+        device.ensure_pincer_base_dp(tl_key, tl_payload)
+        kernels.voronoi_reset_kernel(n_j, do_sub_i)
+        kernels.upload_pincer_dual_kernel(n_j, lams32, mus32, ve32, vf32, ce32, cf32)
+        alive = np.empty(n_u, dtype=np.int32) if want_alive else None
+        for off in range(0, n_u, MAX_VORONOI_SURFACES):
+            if abort_requested():
+                raise RuntimeError(f"GpuExecutor aborted: voronoi_pincer_scan chunk {off}")
+            cnt = min(MAX_VORONOI_SURFACES, n_u - off)
+            eff_c = np.ascontiguousarray(eff_arr[off : off + cnt], dtype=np.float32)
+            grt_c = np.ascontiguousarray(great_arr[off : off + cnt], dtype=np.float32)
+            mm_c = np.ascontiguousarray(mm_arr[off : off + cnt], dtype=np.int32)
+            kernels.upload_voronoi_surfaces_kernel(cnt, 1, eff_c, grt_c, mm_c)
+            spec = kernels.VoronoiPincerSpec(
+                n_u=cnt, u_offset=off, n_j=n_j,
+                min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
+                min_ft=min_ft, min_ff=min_ff,
+                threshold=float(threshold), c_pp=float(c_pp), margin=float(margin),
+                w_ov_minus_ff=float(w_ov_m_ff), w_ov_minus_ft=float(w_ov_m_ft),
+                w_ov_minus_ff_pos=float(max(0.0, w_ov_m_ff)), w_ov_minus_ft_pos=float(max(0.0, w_ov_m_ft)),
+                do_sub=do_sub_i, cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
+            )
+            kernels.voronoi_pincer_chunk_kernel(spec)
+            if alive is not None:
+                chunk_alive = np.empty(cnt, dtype=np.int32)
+                kernels.read_voronoi_alive_kernel(cnt, chunk_alive)
+                alive[off : off + cnt] = chunk_alive
+        sl_f, wpt, cp, sbox, base_subs = _read_voronoi_tables(n_j, do_sub)
+        wpre = np.empty((n_j, 2), dtype=np.int32)
+        wk = np.empty((n_j, 2), dtype=np.int32)
+        v_pmn = np.empty((n_j, 2), dtype=np.int32)
+        b_pmn = np.empty((n_j * VORONOI_SUB_BINS, 2), dtype=np.int32) if do_sub else _DUMMY_I32_2D
+        kernels.read_pincer_pre_kernel(n_j, do_sub_i, wpre, wk, v_pmn, b_pmn)
+        subs = (*base_subs, b_pmn) if base_subs is not None else None
+        return sl_f, wpt, wpre, wk, cp, v_pmn, sbox, (alive != 0 if alive is not None else None), subs
+
+    return device.with_vulkan_retry(run)
+
+
+def _warmup_fg_bundle() -> FgResponseFrontierScoringBundle:
+    """Minimal synthetic FG bundle with both Perfect and Great head/body notes so every FG kernel compiles at startup."""
+    f_idx = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int32)
+    pool = SurfacePool(
+        frontier_offsets=np.array([0], dtype=np.int32),
+        frontier_lengths=np.array([2], dtype=np.int32),
+        pattern_ids=np.array([0, 1], dtype=np.int32),
+        pattern_words=np.array([[0, 0, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 2, 0, 0, 0]], dtype=np.uint32),
+        counts=np.array([[0, 0, 0], [0, 0, 0]], dtype=np.int32),
+        head_coeffs=np.array([[48, 0, 1128, 0], [47, 1, 1128, 0]], dtype=np.int32),
+        head_greats=np.array([[0, 0], [1, 0]], dtype=np.int32),
+    )
+    zeros = np.zeros(GRID_SIZE, dtype=np.float32)
+    return FgResponseFrontierScoringBundle(
+        cache_key=("__fg_warmup__",),
+        frontier_idx_by_stat=f_idx,
+        raw_fill_by_ff=zeros,
+        non_fever_base_by_ff=np.zeros(GRID_SIZE, dtype=np.int32),
+        real_time_by_ft=zeros,
+        pool=pool,
+        total_notes=48,
+        long_notes=0,
+        use_forced_great_timing=True,
+    )
 
 
 def _warmup_song() -> TimedSong:
     """A synthetic 48-note song whose Perfect envelopes are the chart itself."""
     timestamps = np.linspace(0.0, 18.0, 48, dtype=np.float32)
     chart = Chart(
-        header={"Song Name": "__ga_warmup__", "Difficulty": "Warmup"},
+        header={"Song Name": "__ga_warmup__", "Difficulty": "Warmup", "Primary Color": "Rush", "Secondary Color": "Flow"},
         timestamps=timestamps,
         note_types=np.zeros((timestamps.shape[0],), dtype=np.int16),
         lanes=np.arange(timestamps.shape[0], dtype=np.int32) % 4,
@@ -301,11 +381,34 @@ def warmup() -> None:
     _eval_seed_and_polish(inputs, centers, payload, lambda _w: None, (1, 1, 1))
     _eval_genomes(inputs, centers, None, lambda _w: None, 1)
     voronoi_scan(
-        (np.ones((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.int32)),
+        (np.ones((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.int32)),
         np.zeros((2, 2), dtype=np.float32),
         (np.full(2, 500.0, dtype=np.float64), np.zeros((2, 5), dtype=np.float64)),
         (0, 10, 0, 10),
-        (1.0, 0.0, True),
+        (1.0, True),
         lambda: False,
+    )
+    voronoi_pincer_scan(
+        (song.timeline_key, None),
+        (np.ones((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.int32)),
+        (
+            np.zeros((2, 5), dtype=np.float64),
+            np.zeros((2, 5), dtype=np.float64),
+            np.full((2, fields.GEM_BUDGET + 1), 500.0, dtype=np.float64),
+            np.full((2, fields.GEM_BUDGET + 1), 500.0, dtype=np.float64),
+            np.zeros((fields.VORONOI_PINCER_COST_ROWS, fields.VORONOI_PINCER_K + 1), dtype=np.float64),
+            np.zeros((fields.VORONOI_PINCER_COST_ROWS, fields.VORONOI_PINCER_K + 1), dtype=np.float64),
+        ),
+        (0, 10, 0, 10),
+        (1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, True, True),
+        lambda: False,
+    )
+    fg_scoring.eval_fg_batch(
+        np.array([[20, 20, 20, 100, 100, 150, 150], [30, 30, 30, 120, 120, 150, 150]], dtype=np.int32),
+        song,
+        "Rush",
+        _warmup_fg_bundle(),
+        floors=np.array([-1, 0], dtype=np.int64),
+        abort_requested=lambda: False,
     )
     ti.sync()

@@ -23,7 +23,7 @@ from gear_optimizer.gpu.scoring import (
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT
 from gear_optimizer.solver.base_stats import COLOR_TO_STAT_INDEX
 from gear_optimizer.solver.ga_selection import effective_tables, select_top_effective
-from tests.exact_bnb_support import cpu_voronoi_scanner
+from tests.exact_bnb_support import cpu_voronoi_pincer_scanner, cpu_voronoi_scanner
 from tests.gpu_support import PRIMARY, SECONDARY, ga_inputs, registry, sample_genomes, song
 
 pytestmark = pytest.mark.gpu
@@ -69,10 +69,9 @@ def test_eval_seed_and_polish_expands_two_waves_and_matches_eval_genomes():
     })
 
 
-@pytest.mark.parametrize("has_great", [False, True])
-def test_voronoi_scan_bounds_cpu_reference_on_base_and_fg(monkeypatch, has_great):
+def test_voronoi_scan_bounds_cpu_reference_on_base(monkeypatch):
     curves = ga.stat_curves()
-    rng = np.random.default_rng(20261207 if has_great else 20261208)
+    rng = np.random.default_rng(20261208)
     n_u, n_j = 12, 4
     eff = np.column_stack([
         rng.uniform(80.0, 220.0, n_u),
@@ -80,7 +79,6 @@ def test_voronoi_scan_bounds_cpu_reference_on_base_and_fg(monkeypatch, has_great
         rng.uniform(0.0, 10.0, n_u),
         rng.uniform(0.0, 10.0, n_u),
     ])
-    grt = rng.uniform(0.0, 15.0, (n_u, 4)) if has_great else None
     mm = np.column_stack([
         rng.integers(0, 60, n_u),
         rng.integers(80, 161, n_u),
@@ -91,14 +89,14 @@ def test_voronoi_scan_bounds_cpu_reference_on_base_and_fg(monkeypatch, has_great
     values = rng.uniform(1400.0, 1750.0, n_j)
     prices = rng.uniform(0.5, 4.0, (n_j, 5))
     box = (20, 120, 15, 115)
-    params = (120_000.0, 150.0 if has_great else 0.0, True)
+    params = (120_000.0, True)
 
     cpu_scan = cpu_voronoi_scanner(curves)
-    c_sl, _c_wpt, c_cp, c_box, (cb_sl, cb_cp, cb_mn) = cpu_scan((eff, grt, mm), relief, (values, prices), box, params)
+    c_sl, _c_wpt, c_cp, c_box, (cb_sl, cb_cp, cb_mn) = cpu_scan((eff, mm), relief, (values, prices), box, params)
     # Exercise multi-chunk scanning as well as normal single-chunk scanning.
     monkeypatch.setattr(ga, "MAX_VORONOI_SURFACES", 5)
     g_sl, _g_wpt, g_cp, g_box, (gb_sl, gb_cp, gb_mn) = ga.voronoi_scan(
-        (eff, grt, mm), relief, (values, prices), box, params, lambda: False
+        (eff, mm), relief, (values, prices), box, params, lambda: False
     )
 
     assert c_box[0] <= c_box[1], "test instance must have surviving points"
@@ -114,6 +112,73 @@ def test_voronoi_scan_bounds_cpu_reference_on_base_and_fg(monkeypatch, has_great
     assert np.all(gb_sl[active_b] >= cb_sl[active_b] - 1.0e-3)
     assert np.all(gb_cp[active_b] >= cb_cp[active_b])
     assert np.all(gb_mn[active_b] <= cb_mn[active_b])
+
+
+def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
+    """GPU `voronoi_pincer_scan` must soundly upper-bound CPU `cpu_voronoi_pincer_scanner` across chunks."""
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+
+    curves = ga.stat_curves()
+    s = song(n_notes=60, name="PincerParity")
+    payload = build_timeline_payload(s, curves)
+    rng = np.random.default_rng(20261209)
+    n_u, n_j = 12, 4
+    eff = np.column_stack([
+        rng.uniform(45.0, 90.0, n_u),
+        rng.uniform(10.0, 40.0, n_u),
+        rng.uniform(0.0, 6.0, n_u),
+        rng.uniform(0.0, 6.0, n_u),
+    ])
+    grt = rng.uniform(0.0, 8.0, (n_u, 4))
+    ft = rng.integers(10, 130, n_u, dtype=np.int32)
+    ff = rng.integers(10, 130, n_u, dtype=np.int32)
+    mm = np.column_stack([ft, ft, ff, ff]).astype(np.int32)
+    lams = rng.uniform(0.5, 3.0, (n_j, 5))
+    lams[n_j - 1] = np.array([0.8, 0.0, 0.0, -2.0, -1.0])  # signed-lambda vertex guarded at 0/160 boundaries
+    mus = np.zeros((n_j, 5), dtype=np.float64)
+    mus[:, 3:] = rng.uniform(0.0, 2.0, (n_j, 2))
+    base_v = rng.uniform(1500.0, 1900.0, n_j)
+    k_axis = np.arange(fields.GEM_BUDGET + 1, dtype=np.float64)
+    v_elem = base_v[:, None] - 4.0 * (fields.GEM_BUDGET - k_axis[None, :])
+    v_free = base_v[:, None] - 5.0 * (fields.GEM_BUDGET - k_axis[None, :])
+    k_max = fields.VORONOI_PINCER_K
+    cost_e = np.zeros((fields.VORONOI_PINCER_COST_ROWS, k_max + 1), dtype=np.float64)
+    cost_f = np.zeros((fields.VORONOI_PINCER_COST_ROWS, k_max + 1), dtype=np.float64)
+    for a in range(k_max + 1):
+        for b in range(k_max + 1 - a):
+            cost_e[a, b] = 6.0 * a + 9.0 * b
+            cost_f[a, b] = 9.0 * a + 12.0 * b
+    k_st = np.arange(k_max + 1, dtype=np.float64)
+    cost_e[k_max + 1], cost_e[k_max + 2] = k_st * 12.0, k_st * 12.0
+    cost_f[k_max + 1], cost_f[k_max + 2] = k_st * 15.0, k_st * 15.0
+    box = (20, 160, 20, 160)
+    params = (40_000.0, 120.0, 64.0, 0, 0, 6.0, 6.0, True, True)
+
+    cpu_pincer = cpu_voronoi_pincer_scanner(curves, payload)
+    c_sl, _cwpt, _cwpre, _cwk, c_cp, c_pmn, c_box, c_alive, (cb_sl, cb_cp, cb_mn, cb_pmn) = cpu_pincer(
+        (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params
+    )
+    monkeypatch.setattr(ga, "MAX_VORONOI_SURFACES", 5)
+    g_sl, _gwpt, _gwpre, _gwk, g_cp, g_pmn, g_box, g_alive, (gb_sl, gb_cp, gb_mn, gb_pmn) = ga.voronoi_pincer_scan(
+        (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params, lambda: False
+    )
+
+    assert c_box[0] <= c_box[1], "test instance must have surviving points"
+    assert np.all(g_alive[c_alive]), "GPU pincer must never drop a CPU-surviving surface"
+    assert g_box[0] <= c_box[0] and g_box[1] >= c_box[1]
+    assert g_box[2] <= c_box[2] and g_box[3] >= c_box[3]
+    for m in range(n_j):
+        if c_sl[m, m] > -1.0e17:
+            assert g_sl[m, m] >= c_sl[m, m] - 1.0e-2
+            assert np.all(g_sl[m] >= c_sl[m] - 1.0e-2)
+            assert np.all(g_cp[m] >= c_cp[m])
+            assert np.all(g_pmn[m] <= c_pmn[m])
+    active_b = cb_sl.max(axis=1) > -1.0e17
+    assert np.any(active_b)
+    assert np.all(gb_sl[active_b] >= cb_sl[active_b] - 1.0e-2)
+    assert np.all(gb_cp[active_b] >= cb_cp[active_b])
+    assert np.all(gb_mn[active_b] <= cb_mn[active_b])
+    assert np.all(gb_pmn[active_b] <= cb_pmn[active_b])
 
 
 def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():
@@ -509,3 +574,71 @@ def test_the_score_of_a_cell_is_its_best_surface():
     base = float(curves["Perfect Points"][0])
     combo, fever = float(curves["Combo Multiplier"][0]), float(curves["Fever Multiplier"][0])
     assert out[0] == int(np.float32(np.float32(base * combo) * fever))
+
+
+@pytest.mark.parametrize(
+    "primary, secondary, burst_n",
+    [
+        ("Rush", "Chill", 140),   # 2-color non-Beat with head + body Greats
+        ("Beat", "Vibe", 140),    # 2-color Beat (PP-active) with head + body Greats
+        ("Vibe", "Vibe", 140),    # 1-color song (`single_color=1`)
+    ],
+)
+def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, secondary, burst_n):
+    """GPU `eval_fg_batch` must match CPU `score_fg_base_components` bit-for-bit across 1-color, 2-color, Beat
+    (PP-active), unfloored, exact/above/below floors, adaptive seeding, and forced `FG_MAX_WORK` chunk splitting."""
+    from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
+    from gear_optimizer.gpu import fg_scoring
+    from gear_optimizer.solver.fg_scoring import score_fg_base_components
+    from gear_optimizer.solver.gem_search import GemMemo
+    from tests.fg_cache_support import ensure_cache, load_scoring_bundle
+    from tests.songs_support import make_song
+
+    ts = np.concatenate([np.linspace(0.2, 14.0, 40), np.linspace(14.15, 22.0, burst_n - 40)])
+    timed = make_song(
+        tuple(np.round(ts, 3).tolist()), mode="precise", name=f"FgParity_{primary}_{secondary}",
+        difficulty="Hard", primary=primary, secondary=secondary,
+    )
+    curves = ga.stat_curves()
+    with temporary_frontier_cache_scope(tmp_path):
+        ensure_cache(timed, curves)
+        bundle = load_scoring_bundle(timed, curves)
+
+    rng = np.random.default_rng(777)
+    n = 64
+    pri = rng.integers(300, 1600, n)
+    sec = pri.copy() if primary == secondary else rng.integers(300, 1600, n)
+    stats = np.column_stack([
+        rng.integers(0, 161, n), rng.integers(0, 161, n), rng.integers(0, 161, n),
+        pri, sec, rng.integers(0, 161, n), rng.integers(0, 161, n),
+    ]).astype(np.int32)
+
+    cpu_u = score_fg_base_components(
+        base_components=stats, song=timed, curves=curves, selected_color=primary, scoring_bundle=bundle, memo=GemMemo()
+    )
+    gpu_u = fg_scoring.eval_fg_batch(stats, timed, primary, bundle, abort_requested=lambda: False)
+    assert set(cpu_u) == set(gpu_u)
+    for key, cw in cpu_u.items():
+        assert gpu_u[key].inner_row[0] == cw.inner_row[0]
+
+    floors = np.empty(n, dtype=np.int64)
+    for i, row in enumerate(stats.tolist()):
+        sc = cpu_u[tuple(row)].inner_row[0]
+        floors[i] = sc if i % 4 == 0 else (sc + 1 if i % 4 == 1 else max(0, sc - 2500))
+    cpu_f = score_fg_base_components(
+        base_components=stats, song=timed, curves=curves, selected_color=primary,
+        scoring_bundle=bundle, floors=floors, memo=GemMemo(),
+    )
+    gpu_f = fg_scoring.eval_fg_batch(stats, timed, primary, bundle, floors=floors, abort_requested=lambda: False)
+    assert set(cpu_f) == set(gpu_f)
+    for key, cw in cpu_f.items():
+        assert gpu_f[key].inner_row[0] == cw.inner_row[0]
+
+    # Force work-queue overflow halving path on the 2-color case.
+    if primary == "Rush":
+        monkeypatch.setattr(fg_scoring, "FG_MAX_WORK", 512)
+        gpu_split = fg_scoring.eval_fg_batch(stats[:16], timed, primary, bundle, floors=floors[:16], abort_requested=lambda: False)
+        sub_cpu = {tuple(row): cpu_f[tuple(row)] for row in stats[:16].tolist() if tuple(row) in cpu_f}
+        assert set(sub_cpu) == set(gpu_split)
+        for key, cw in sub_cpu.items():
+            assert gpu_split[key].inner_row[0] == cw.inner_row[0]

@@ -13,11 +13,14 @@ The repository has two supported runtime surfaces:
 - the HTTP service, which isolates each optimization request and launches the
   command-line optimizer in a child process.
 
-The outer Base and Force Greats search (`gear_optimizer/solver/exact_bnb.py`) uses
-exact Voronoi multi-vertex dual-ceiling Branch-and-Bound accelerated on the GPU.
-When the survivor budget does not cap out, it certifies exact `#1..#51` loadouts
-across the entire pool (both Base and Force Greats) and passes every retained
-loadout through canonical integer rescore.
+The outer Base and Force Greats search (`gear_optimizer/solver/exact_bnb.py`,
+`gear_optimizer/solver/exact_dual.py`) uses capless GPU-accelerated exact
+Voronoi Branch-and-Cut for Base and GPU point-wise Pincer Branch-and-Cut
+(coupled Step-Up + Step-Down Base dominance with a 10-price pre-gem dual) for
+Force Greats. With hierarchical region splitting and resumable chunked DFS with
+online bound raising, it proves exact `#1..#51` loadouts across the entire pool
+(both Base and eligible `FG > Base`) without cap-exhausted approximations, and
+passes every retained loadout through canonical integer rescore.
 
 ## Command-line optimizer
 
@@ -81,10 +84,11 @@ The main execution owners are:
 - `gear_optimizer/pipeline/solve.py` for a song's stages;
 - `gear_optimizer/pipeline/song.py` for the state of a song being solved and
   `pipeline/prepare.py` for its preparation;
-- `gear_optimizer/solver/exact_bnb.py` for the unified Exact Voronoi Multi-Vertex
-  Dual-Ceiling Branch-and-Bound solver (Base and Force Greats),
-  `gear_optimizer/gpu/ga.py` for its GPU operations (exact batch scoring, fused
-  2-wave 1-swap seeding/polish, and Voronoi/sub-box scanning), and
+- `gear_optimizer/solver/exact_bnb.py` and `gear_optimizer/solver/exact_dual.py`
+  for the capless Exact Voronoi + Pincer Branch-and-Cut solver (Base and Force
+  Greats), `gear_optimizer/gpu/ga.py` and `gear_optimizer/gpu/fg_scoring.py` for
+  its GPU operations (exact Base and FG batch scoring, fused 3-wave 1-swap
+  seeding/polish, Base Voronoi scan, and FG point-wise Pincer scan), and
   `gear_optimizer/solver/ga_selection.py` for effective-loadout selection;
 - `gear_optimizer/pipeline/fg.py` for Force Great preparation, planning and
   results;
@@ -97,14 +101,19 @@ thread; it never initializes or accesses the GPU.
 
 ## Search, scoring, and Force Great frontiers
 
-### Exact Voronoi dual-ceiling search
+### Exact Voronoi & Pincer Branch-and-Cut search
 
-- `gear_optimizer/solver/exact_bnb.py` runs the unified exact dual-ceiling
-  Branch-and-Bound solver for both Base and Force Greats; `gear_optimizer/solver/genetic_pipeline.py`
-  holds the song-level `GaInputs` and 1-swap helper.
-- `gear_optimizer/gpu/ga.py` executes exact batch scoring, fused 2-wave 1-swap
-  seeding/polish, and contention-free Voronoi + 8x8 sub-box scanning on the GPU;
-  `gear_optimizer/gpu/device.py` holds a process's GPU state and a song's uploads.
+- `gear_optimizer/solver/exact_dual.py` extracts exact Base Pareto surfaces and
+  exact-cell reachable FG surfaces and computes 5-price Base and 10-price
+  gem-capped FG dual bounds; `gear_optimizer/solver/exact_bnb.py` runs capless
+  hierarchical Branch-and-Cut + resumable chunked DFS;
+  `gear_optimizer/solver/genetic_pipeline.py` holds `GaInputs` and the 1-swap
+  helper.
+- `gear_optimizer/gpu/ga.py` and `gear_optimizer/gpu/fg_scoring.py` execute
+  exact Base and FG batch gem scoring, fused 3-wave 1-swap seeding/polish, Base
+  Voronoi + 8x8 sub-box scanning, and FG point-wise Pincer scanning on the GPU;
+  `gear_optimizer/gpu/device.py` holds a process's GPU state, song uploads, and
+  per-song GPU Base Pincer DP witness tables.
 - `gear_optimizer/gpu/fields.py` declares the device fields; `gear_optimizer/gpu/kernels.py` and `gear_optimizer/gpu/scoring.py` run on them.
 
 Only `gear_optimizer/gpu/` and `gear_optimizer/reverse/gpu_lines.py` import Taichi; the solver, frontier, trace, and

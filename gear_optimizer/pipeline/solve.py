@@ -1,6 +1,6 @@
-"""A song end to end: prepare_native_song -> run_ga (GPU-accelerated Exact Voronoi Multi-Vertex Dual-Ceiling BnB for
-both Base and Force Greats, overlapped with loading the FG scoring bundle) -> finish_song (decode -> FG plan -> FG
-materialization -> SongSolve, host only)."""
+"""A song end to end: prepare_native_song -> run_ga (GPU-accelerated capless Exact Voronoi Branch-and-Cut for Base and
+GPU Point-Wise Pincer Branch-and-Cut for Force Greats, overlapped with loading the FG scoring bundle) -> finish_song
+(decode -> FG plan -> FG materialization -> SongSolve, host only)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _gpu_eval_batch(
 def _gpu_seed_polish(
     inputs: Any, centers: np.ndarray, *, on_submitted: Callable[[], None] | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """On the GPU owner thread: fused 2-wave primal seeding + top-5 1-swap polish."""
+    """On the GPU owner thread: fused 3-wave primal seeding + 1-swap polish."""
     from gear_optimizer.gpu.executor import get_gpu_executor
     from gear_optimizer.gpu.ga import eval_seed_and_polish
 
@@ -34,21 +34,52 @@ def _gpu_seed_polish(
 
 
 def _gpu_voronoi_scan(
-    surfaces: tuple[np.ndarray, np.ndarray | None, np.ndarray],
+    surfaces: tuple[np.ndarray, np.ndarray],
     relief: np.ndarray,
     vertices: tuple[np.ndarray, np.ndarray],
     box: tuple[int, int, int, int],
-    params: tuple[float, float, bool],
+    params: tuple[float, bool],
 ):
-    """On the GPU owner thread: unified contention-free Voronoi + 8x8 sub-box scan (Base & FG)."""
+    """On the GPU owner thread: contention-free Base Voronoi + 8x8 sub-box scan."""
     from gear_optimizer.gpu.executor import get_gpu_executor
     from gear_optimizer.gpu.ga import voronoi_scan
 
     return voronoi_scan(surfaces, relief, vertices, box, params, get_gpu_executor().abort_requested)
 
 
+def _gpu_pincer_scan(
+    timeline_ctx: tuple[tuple | None, Any],
+    surfaces: tuple[np.ndarray, np.ndarray, np.ndarray],
+    dual_tables: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    box: tuple[int, int, int, int],
+    params: tuple[float, float, float, int, int, float, float, bool, bool],
+):
+    """On the GPU owner thread: exact point-wise FG Pincer Voronoi + 8x8 sub-box scan."""
+    from gear_optimizer.gpu.executor import get_gpu_executor
+    from gear_optimizer.gpu.ga import voronoi_pincer_scan
+
+    return voronoi_pincer_scan(timeline_ctx, surfaces, dual_tables, box, params, get_gpu_executor().abort_requested)
+
+
+def _gpu_eval_fg_batch(
+    base_components: np.ndarray,
+    song: Any,
+    selected_color: str,
+    scoring_bundle: Any,
+    floors: np.ndarray | None,
+) -> dict:
+    """On the GPU owner thread: exact batch FG gem evaluation via gpu.fg_scoring.eval_fg_batch."""
+    from gear_optimizer.gpu.executor import get_gpu_executor
+    from gear_optimizer.gpu.fg_scoring import eval_fg_batch
+
+    return eval_fg_batch(
+        base_components, song, selected_color, scoring_bundle,
+        floors=floors, abort_requested=get_gpu_executor().abort_requested,
+    )
+
+
 def run_ga(song: Any, executor: Any) -> tuple:
-    """Solve a prepared song's Base and FG boards via unified GPU Exact Voronoi Dual-Ceiling Branch-and-Bound,
+    """Solve a prepared song's Base and FG boards via capless GPU Exact Voronoi + Pincer Branch-and-Cut,
     overlapping FG bundle loading with the fused GPU seed+polish pass."""
     from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
@@ -77,6 +108,19 @@ def run_ga(song: Any, executor: Any) -> tuple:
     def scan_voronoi(surfaces, relief, vertices, box, params):
         return executor.call(_gpu_voronoi_scan, surfaces, relief, vertices, box, params)
 
+    def scan_pincer(tl_ctx, surfaces, dual_tables, box, params):
+        return executor.call(_gpu_pincer_scan, tl_ctx, surfaces, dual_tables, box, params)
+
+    def evaluate_fg(base_components: np.ndarray, floors: np.ndarray | None) -> dict:
+        return executor.call(
+            _gpu_eval_fg_batch,
+            base_components,
+            inputs.timed_song,
+            inputs.meta_primary_color,
+            song.runtime.fg.fg_response_scoring_bundle,
+            floors,
+        )
+
     payload = build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
     exact = solve_base_exact(
         inputs,
@@ -90,8 +134,8 @@ def run_ga(song: Any, executor: Any) -> tuple:
     if song.runtime.fg.fg_response_scoring_bundle is None:
         prepare_fg_static(song)
     return fg_turn(
-        song, exact.selection, dual=exact.dual, payload=payload, voronoi_scan=scan_voronoi,
-        evaluate_batch=evaluate_batch, base_cert=(exact.certified_top1, exact.certified_top_k),
+        song, exact.selection, dual=exact.dual, payload=payload,
+        pincer_scan=scan_pincer, evaluate_batch=evaluate_batch, evaluate_fg=evaluate_fg,
     )
 
 

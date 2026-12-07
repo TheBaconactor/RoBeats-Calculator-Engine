@@ -19,14 +19,21 @@ GA_EVAL_CACHE_SIZE = 65536  # Device memo of evaluations; full stats verify ever
 GA_WINNER_COLS = 6  # score + 1 (0: none), FT/FF combo, PP, CM, FM and element gems
 GA_RESULT_COLS = 7  # score, FT, FF, PP, CM, FM and element gems
 
-# Dual-ceiling Voronoi + 8x8 sub-box scan tables (shared by Base and FG).
+# Dual-ceiling Voronoi + 8x8 sub-box + FG Pincer scan tables (Base and FG).
 MAX_VORONOI_SURFACES = 16384
 MAX_VORONOI_VERTICES = 32
 VORONOI_SUB_SIDE = 8
 VORONOI_SUB_BINS = VORONOI_SUB_SIDE * VORONOI_SUB_SIDE
 VORONOI_SLACK_SCALE = 1000.0
 VORONOI_NEG_INF = -2000000000
+VORONOI_POS_INF = 2000000000
+VORONOI_PINCER_K = 12
+VORONOI_PINCER_COST_ROWS = VORONOI_PINCER_K + 3  # rows 0..K: exact 2D (a, b); K+1: CM; K+2: FM
 MAX_SWAP_CENTERS = 16
+# GPU exact Force Greats (FG) batch gem scorer dimensions.
+FG_MAX_BATCH = 4096
+FG_MAX_WORK = 1048576
+FG_CELL_LANES = 32
 
 # A row's reference (kernels._build_reference, scoring.reference_bound): `base` is its surface's base value without
 # (CM, FM) gems, `scale` what it reaches at most over its value at the corners of those multipliers (low or high combo,
@@ -100,22 +107,59 @@ _FIELDS = {
     "ga_search_count": (ti.i32, 1),
     "ga_lane_best_results": (ti.i32, (MAX_GENOMES, GA_FTFF_LANES, GA_WINNER_COLS)),
     "chunk_best_results": (ti.i32, (MAX_GENOMES, GA_WINNER_COLS)),
-    # Dual-ceiling Voronoi + 8x8 sub-box scanner tables (Base & FG).
+    # Dual-ceiling Voronoi + 8x8 sub-box + FG Pincer scanner tables (Base & FG).
     "vor_eff": (ti.f32, MAX_VORONOI_SURFACES, 4),
     "vor_great": (ti.f32, MAX_VORONOI_SURFACES, 4),
     "vor_mm": (ti.i32, MAX_VORONOI_SURFACES, 4),
     "vor_rel": (ti.f32, (MAX_VORONOI_SURFACES, MAX_VORONOI_VERTICES)),
+    "vor_u_alive": (ti.i32, MAX_VORONOI_SURFACES),
     "vor_val": (ti.f32, MAX_VORONOI_VERTICES),
     "vor_p1": (ti.f32, MAX_VORONOI_VERTICES),
     "vor_p2": (ti.f32, MAX_VORONOI_VERTICES),
+    "vor_p3": (ti.f32, MAX_VORONOI_VERTICES),
+    "vor_p4": (ti.f32, MAX_VORONOI_VERTICES),
+    "vor_m3": (ti.f32, MAX_VORONOI_VERTICES),
+    "vor_m4": (ti.f32, MAX_VORONOI_VERTICES),
+    "vor_v_elem": (ti.f32, (MAX_VORONOI_VERTICES, GEM_BUDGET + 1)),
+    "vor_v_free": (ti.f32, (MAX_VORONOI_VERTICES, GEM_BUDGET + 1)),
+    "vor_cost_e": (ti.f32, (VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)),
+    "vor_cost_f": (ti.f32, (VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)),
+    "vor_base_up": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
+    "vor_base_ft": (ti.f32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1), 4),
+    "vor_base_ff": (ti.f32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1), 4),
     "vor_v_sl": (ti.i32, (MAX_VORONOI_VERTICES, MAX_VORONOI_VERTICES)),
     "vor_v_wsl": (ti.i32, MAX_VORONOI_VERTICES),
     "vor_v_wpt": (ti.i32, MAX_VORONOI_VERTICES, 3),
+    "vor_v_wpre": (ti.i32, MAX_VORONOI_VERTICES, 2),
+    "vor_v_wk": (ti.i32, MAX_VORONOI_VERTICES, 2),
     "vor_v_cp": (ti.i32, (MAX_VORONOI_VERTICES, 5)),
+    "vor_v_pmn": (ti.i32, (MAX_VORONOI_VERTICES, 2)),
     "vor_box": (ti.i32, 4),
     "vor_b_sl": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, MAX_VORONOI_VERTICES)),
     "vor_b_cp": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, 5)),
     "vor_b_mn": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, 4)),
+    "vor_b_pmn": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, 2)),
+    # Song-level and batch-level GPU FG exact gem scorer tables.
+    "fg_meta": (ti.i32, 4),  # head_len, body_total, n_frontiers, n_surfaces
+    "fg_song_totals": (ti.f32, 2),  # s_ae, s_fg
+    "fg_frontier_idx": (ti.i32, (GRID_SIZE, GRID_SIZE)),
+    "fg_cell_a": (ti.f32, (GRID_SIZE, GRID_SIZE)),
+    "fg_cell_f": (ti.f32, (GRID_SIZE, GRID_SIZE)),
+    "fg_pref_a": (ti.f32, (GRID_SIZE, GRID_SIZE)),
+    "fg_pref_f": (ti.f32, (GRID_SIZE, GRID_SIZE)),
+    "fg_f_off": (ti.i32, GRID_SIZE * GRID_SIZE),
+    "fg_f_len": (ti.i32, GRID_SIZE * GRID_SIZE),
+    "fg_f_shape": (ti.f32, GRID_SIZE * GRID_SIZE, 4),
+    "fg_in_stats": (ti.i32, FG_MAX_BATCH, 7),
+    "fg_in_floor": (ti.i32, FG_MAX_BATCH),
+    "fg_in_caps": (ti.i32, FG_MAX_BATCH, 2),
+    "fg_cell_count": (ti.i32, FG_MAX_BATCH),
+    "fg_best_score": (ti.i32, FG_MAX_BATCH),
+    "fg_win_tie": (ti.i32, FG_MAX_BATCH),
+    "fg_out_win": (ti.i32, (FG_MAX_BATCH, 8)),
+    "fg_work_count": (ti.i32, 1),
+    "fg_work_items": (ti.i32, FG_MAX_WORK, 4),  # c, a, b, fid
+    "fg_work_res": (ti.i32, FG_MAX_WORK, 4),  # score, surf_idx, packed_gems, tie_key
 }
 
 
@@ -125,3 +169,4 @@ def allocate_fields() -> None:
             ti.Vector.field(vector[0], dtype=dtype, shape=shape) if vector else ti.field(dtype=dtype, shape=shape)
         )
     globals()["ga_gem_reference"] = GemReference.field(shape=MAX_GENOMES)
+    globals()["fg_ref"] = GemReference.field(shape=FG_MAX_BATCH)

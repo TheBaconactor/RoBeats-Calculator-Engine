@@ -27,7 +27,7 @@ Use this page to find the current owner of a behavior. The
 - A song end to end (preparation, GA and FG turn, finish): `gear_optimizer/pipeline/solve.py`
 - A song being solved and its preparation: `gear_optimizer/pipeline/song.py`,
   `gear_optimizer/pipeline/prepare.py`
-- Exact Base and Force Greats search: `gear_optimizer/solver/exact_bnb.py`, its GPU operations `gear_optimizer/gpu/ga.py`, its inputs `gear_optimizer/solver/genetic_pipeline.py`, and its effective-loadout selection `gear_optimizer/solver/ga_selection.py`
+- Exact Base and Force Greats search: `gear_optimizer/solver/exact_bnb.py`, its dual and surface extraction `gear_optimizer/solver/exact_dual.py`, its GPU operations `gear_optimizer/gpu/ga.py` and `gear_optimizer/gpu/fg_scoring.py`, its inputs `gear_optimizer/solver/genetic_pipeline.py`, and its effective-loadout selection `gear_optimizer/solver/ga_selection.py`
 - Force Great stage (scoring bundle, the payload's FG scores, the stored surface and its FG results):
   `gear_optimizer/pipeline/fg.py`
 - Progress and the NEW-record counter: `gear_optimizer/ui/runtime_ui.py`
@@ -37,7 +37,7 @@ Use this page to find the current owner of a behavior. The
 
 ## Solver and exact scoring
 
-- Unified Exact Voronoi BnB solver (Base and FG): `gear_optimizer/solver/exact_bnb.py`
+- Capless Exact Voronoi & Pincer Branch-and-Cut solver (Base and FG): `gear_optimizer/solver/exact_bnb.py`, `gear_optimizer/solver/exact_dual.py`
 - Song inputs and 1-swap helper: `gear_optimizer/solver/genetic_pipeline.py`
 - Scoring package: `gear_optimizer/solver/scoring/`
 - Fever timeline: `gear_optimizer/solver/fever_timeline.py`
@@ -56,7 +56,7 @@ Use this page to find the current owner of a behavior. The
 
 - Single GPU owner (one thread runs every GPU call): `gear_optimizer/gpu/executor.py`
 - A process's GPU state and a song's uploads: `gear_optimizer/gpu/device.py`
-- Fields, kernels and scoring functions: `gear_optimizer/gpu/fields.py`, `gear_optimizer/gpu/kernels.py`, `gear_optimizer/gpu/scoring.py`
+- Fields, kernels and scoring functions: `gear_optimizer/gpu/fields.py`, `gear_optimizer/gpu/kernels.py`, `gear_optimizer/gpu/scoring.py`, `gear_optimizer/gpu/fg_scoring.py`
 
 ## Data and persistence
 

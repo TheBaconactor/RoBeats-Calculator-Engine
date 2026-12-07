@@ -67,11 +67,9 @@ def test_any_other_materialization_error_still_fails_the_song():
         best_fg_results(_jobs([100, 99]), materialize, _lower_surface, "Song")
 
 
-def test_finish_fg_skips_non_winning_meta_loadouts_and_preserves_certification(monkeypatch):
-    """Non-winning meta loadouts (`FG == Base`) must not enter best_fg_results or crowd out eligible FG winners,
-    and ExactCertification must survive into SongSolve."""
+def test_finish_fg_skips_non_winning_meta_loadouts(monkeypatch):
+    """Non-winning meta loadouts (`FG == Base`) must not enter best_fg_results or crowd out eligible FG winners."""
     from gear_optimizer.pipeline import fg as fg_stage
-    from gear_optimizer.pipeline.results import ExactCertification
     from gear_optimizer.stats import empty_stats
 
     n_meta = LOADOUTS_PER_SONG_LIMIT
@@ -115,8 +113,6 @@ def test_finish_fg_skips_non_winning_meta_loadouts_and_preserves_certification(m
         gpu_inputs=gpu_inputs, config=SimpleNamespace(db_key="Song"),
         runtime=SimpleNamespace(fg=SimpleNamespace(fg_response_scoring_bundle=SimpleNamespace(cache_key="k"))),
     )
-    cert = ExactCertification(base_top1=True, base_top_k=True, fg_top1=True, fg_top_k=False)
-    solved = fg_stage.finish_fg(song, (None, fg_rows, cert))
+    solved = fg_stage.finish_fg(song, (None, fg_rows))
     assert materialized == [150_000]
     assert [(idx, fg.score) for idx, fg in solved.fg] == [(n_meta, 150_000)]
-    assert solved.certification == cert

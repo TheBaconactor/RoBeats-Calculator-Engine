@@ -1,12 +1,13 @@
-"""Tests for Unified Exact Voronoi Multi-Vertex Dual-Ceiling Branch-and-Bound (`gear_optimizer.solver.exact_bnb`).
+"""Tests for Capless Exact Voronoi & GPU Pincer Branch-and-Cut (`gear_optimizer.solver.exact_bnb`).
 
 Verifies mathematical soundness against brute-force enumeration for BOTH Base and Force Greats:
 - multi-seed Base top-K effective leaderboard identity (1-color & 2-color, precise & non-precise, empty slots, < 3 minis,
   duplicate mini signatures, > 160 custom gear stats, and pools smaller than `limit`);
-- multi-seed eligible FG leaderboard (`FG > Base`) identity across multiple color pairs;
+- multi-seed eligible FG leaderboard (`FG > Base`) identity through the full Pincer + 10-price dual;
 - explicit counterexample where every Base top-K loadout is non-eligible (`FG == Base`) while true FG winners score
   strictly below Base `#K`;
-- forced survivor-cap exhaustion proving `certified_top1` and `certified_top_k` remain honest and independent;
+- tiny-chunk streaming (`stream_chunk=16`) proving resumable chunked DFS + online bound raising + hierarchical splitting
+  produces byte-identical ranked `#1..#limit` leaderboards against exhaustive brute force;
 - end-to-end `@pytest.mark.gpu` brute-force parity through the real production GPU callbacks.
 """
 
@@ -28,7 +29,7 @@ from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_key
 from gear_optimizer.solver.gem_search import GemMemo, gem_winners
 from gear_optimizer.solver.genetic_pipeline import GaInputs
 from gear_optimizer.solver.scoring.fever_solver import _base_surface_pool
-from tests.exact_bnb_support import cpu_seed_and_polish, cpu_voronoi_scanner
+from tests.exact_bnb_support import cpu_seed_and_polish, cpu_voronoi_pincer_scanner, cpu_voronoi_scanner
 from tests.fg_cache_support import ensure_cache, load_scoring_bundle
 from tests.songs_support import make_song
 
@@ -256,8 +257,6 @@ def test_exact_bnb_matches_bruteforce_top_k(seed, primary, secondary, mode, high
         inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit,
         on_submitted=lambda: submitted_calls.append(1), callbacks=callbacks,
     )
-    assert exact.certified_top1 is True
-    assert exact.certified_top_k is True
     assert submitted_calls == [1]
     got_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(exact.selection.genomes.tolist(), exact.selection.scores.tolist(), strict=True)}
     _assert_ranked_leaderboard_matches(got_by_eff, bf_by_eff, limit)
@@ -289,6 +288,7 @@ def test_exact_fg_eligible_leaderboard_matches_bruteforce(tmp_path, seed, primar
     assert len(bf_elig) > 0  # non-vacuous eligible FG leaderboard
 
     scanner = cpu_voronoi_scanner(inputs.curves)
+    pincer = cpu_voronoi_pincer_scanner(inputs.curves, payload)
     callbacks = ExactCallbacks(
         seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit),
         voronoi_scan=scanner,
@@ -298,13 +298,16 @@ def test_exact_fg_eligible_leaderboard_matches_bruteforce(tmp_path, seed, primar
         base_components=exact_base.selection.base_stats, song=inputs.timed_song, curves=inputs.curves,
         selected_color=primary, scoring_bundle=bundle, memo=GemMemo(),
     )
+    fg_memo = GemMemo()
+    cpu_fg = lambda bc, fl: score_fg_base_components(
+        base_components=bc, song=inputs.timed_song, curves=inputs.curves,
+        selected_color=primary, scoring_bundle=bundle, floors=fl, memo=fg_memo,
+    )
 
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, seed_fg, (bundle, payload),
-        memo=GemMemo(), limit=limit, context=(exact_base.dual, scanner, evaluate),
+        limit=limit, context=(exact_base.dual, pincer, evaluate, cpu_fg),
     )
-    assert exact_fg.certified_top1 is True
-    assert exact_fg.certified_top_k is True
     got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
 
@@ -390,68 +393,76 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     assert len(bf_elig) == 1
     assert max(bf_elig.values()) < int(exact_base.selection.scores[-1])
 
+    pincer = cpu_voronoi_pincer_scanner(curves, payload)
+    fg_memo = GemMemo()
+    cpu_fg = lambda bc, fl: score_fg_base_components(
+        base_components=bc, song=song, curves=curves,
+        selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=fg_memo,
+    )
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, seed_fg, (bundle, payload),
-        memo=GemMemo(), limit=limit, context=(exact_base.dual, scanner, evaluate),
+        limit=limit, context=(exact_base.dual, pincer, evaluate, cpu_fg),
     )
-    assert exact_fg.certified_top1 is True
-    assert exact_fg.certified_top_k is True
     got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
 
 
-def test_certification_flags_reflect_cap_exhaustion_independently(tmp_path):
-    """Exhausting the survivor cap must mark `certified_top_k=False` without fabricating certification, and `certified_top1`
-    must remain mathematically independent of `certified_top_k` (for both Base and FG)."""
-    # Base independence: cap=0 exhausts both; cap=1 certifies top-1 independently while top-K hits cap.
-    b_inputs, b_gr, b_ms = _synthetic_inputs("Rush", "Chill", seed=42, mode="precise", n_minis=6, n_notes=45)
-    b_payload = build_timeline_payload(b_inputs.timed_song, b_inputs.curves)
-    b_eval = _cpu_eval_factory(b_inputs)
-    b_scan = cpu_voronoi_scanner(b_inputs.curves)
-    limit = 15
-    b_cb = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(b_inputs, b_eval, b_gr, b_ms, limit), voronoi_scan=b_scan)
-
-    base_cap0 = solve_base_exact(b_inputs, b_payload, (b_gr, b_ms), b_eval, limit=limit, callbacks=b_cb, survivor_cap=0)
-    assert base_cap0.certified_top_k is False
-    assert base_cap0.certified_top1 is False
-
-    base_cap1 = solve_base_exact(b_inputs, b_payload, (b_gr, b_ms), b_eval, limit=limit, callbacks=b_cb, survivor_cap=1)
-    assert base_cap1.certified_top_k is False
-    assert base_cap1.certified_top1 is True
-
-    # FG cap exhaustion on a chart with genuine >0-Great FG surfaces and fewer than `limit` eligible seeds.
+def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path):
+    """Tiny `stream_chunk=16` forces repeated resumable DFS flushes, online bound raising, and hierarchical region
+    splitting across both Base and FG Pincer, and must remain 100% identical to exhaustive brute force."""
     inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=42, mode="precise", n_minis=6, burst_chart=True)
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
     evaluate = _cpu_eval_factory(inputs)
-    scanner = cpu_voronoi_scanner(inputs.curves)
-    callbacks = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner)
-    exact_base = solve_base_exact(inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks)
-    assert exact_base.certified_top1 is True and exact_base.certified_top_k is True
+    limit = 15
+
     with temporary_frontier_cache_scope(tmp_path):
         ensure_cache(inputs.timed_song, inputs.curves)
         bundle = load_scoring_bundle(inputs.timed_song, inputs.curves)
+
+    all_genomes = _all_legal_genomes(inputs)
+    bf_res, bf_st = evaluate(all_genomes, 0, None)
+    bf_sel = select_top_effective(all_genomes, bf_res, bf_st, gear_rank, mini_sig, limit)
+    bf_base_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(bf_sel.genomes.tolist(), bf_sel.scores.tolist(), strict=True)}
+    bf_fg_rows = score_fg_base_components(
+        base_components=bf_st, song=inputs.timed_song, curves=inputs.curves,
+        selected_color="Rush", scoring_bundle=bundle, memo=GemMemo(),
+    )
+    bf_fg_elig = _eligible_fg_map(all_genomes, bf_res[:, 0], bf_st, bf_fg_rows, gear_rank, mini_sig)
+    assert len(bf_fg_elig) > 0
+
+    scanner = cpu_voronoi_scanner(inputs.curves)
+    pincer = cpu_voronoi_pincer_scanner(inputs.curves, payload)
+    callbacks = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner)
+
+    exact_base = solve_base_exact(
+        inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks, stream_chunk=16
+    )
+    got_base_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(exact_base.selection.genomes.tolist(), exact_base.selection.scores.tolist(), strict=True)}
+    _assert_ranked_leaderboard_matches(got_base_by_eff, bf_base_by_eff, limit)
+
     seed_fg = score_fg_base_components(
         base_components=exact_base.selection.base_stats, song=inputs.timed_song, curves=inputs.curves,
         selected_color="Rush", scoring_bundle=bundle, memo=GemMemo(),
     )
-    fg_cap1 = solve_fg_exact(
-        inputs, exact_base.selection, seed_fg, (bundle, payload),
-        memo=GemMemo(), limit=51, context=(exact_base.dual, scanner, evaluate), survivor_cap=1,
+    fg_memo = GemMemo()
+    cpu_fg = lambda bc, fl: score_fg_base_components(
+        base_components=bc, song=inputs.timed_song, curves=inputs.curves,
+        selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=fg_memo,
     )
-    assert fg_cap1.certified_top_k is False
-    fg_cap0 = solve_fg_exact(
+    exact_fg = solve_fg_exact(
         inputs, exact_base.selection, seed_fg, (bundle, payload),
-        memo=GemMemo(), limit=51, context=(exact_base.dual, scanner, evaluate), survivor_cap=0,
+        limit=limit, context=(exact_base.dual, pincer, evaluate, cpu_fg), stream_chunk=16,
     )
-    assert fg_cap0.certified_top_k is False
-    assert fg_cap0.certified_top1 is False
+    got_fg_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
+    _assert_ranked_leaderboard_matches(got_fg_elig, bf_fg_elig, limit)
 
 
 @pytest.mark.gpu
 def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path):
     """End-to-end production GPU parity: runs solve_base_exact and solve_fg_exact through the real GPU callbacks
-    (`eval_genomes`, `eval_seed_and_polish`, `voronoi_scan`) and verifies full ranked Base + eligible FG leaderboards."""
-    from gear_optimizer.gpu.ga import eval_genomes, eval_seed_and_polish, voronoi_scan
+    (`eval_genomes`, `eval_seed_and_polish`, `voronoi_scan`, `voronoi_pincer_scan`, `eval_fg_batch`) vs brute force."""
+    from gear_optimizer.gpu.fg_scoring import eval_fg_batch
+    from gear_optimizer.gpu.ga import eval_genomes, eval_seed_and_polish, voronoi_pincer_scan, voronoi_scan
 
     inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=1337, mode="precise", n_minis=5, burst_chart=True)
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
@@ -477,23 +488,20 @@ def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path):
     gpu_eval = lambda genomes, min_floor, on_sub: eval_genomes(inputs, genomes, never_abort, min_floor=min_floor, on_submitted=on_sub)
     gpu_seed = lambda centers, on_sub: eval_seed_and_polish(inputs, centers, never_abort, on_submitted=on_sub)
     gpu_scan = lambda surfaces, relief, vertices, box, params: voronoi_scan(surfaces, relief, vertices, box, params, never_abort)
+    gpu_pincer = lambda tl_ctx, surfaces, dual_tables, box, params: voronoi_pincer_scan(tl_ctx, surfaces, dual_tables, box, params, never_abort)
 
     exact_base = solve_base_exact(
         inputs, payload, (gear_rank, mini_sig), gpu_eval, limit=limit,
         callbacks=ExactCallbacks(seed_and_polish=gpu_seed, voronoi_scan=gpu_scan),
     )
-    assert exact_base.certified_top1 is True and exact_base.certified_top_k is True
     got_base_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(exact_base.selection.genomes.tolist(), exact_base.selection.scores.tolist(), strict=True)}
     _assert_ranked_leaderboard_matches(got_base_by_eff, bf_base_by_eff, limit)
 
-    seed_fg = score_fg_base_components(
-        base_components=exact_base.selection.base_stats, song=inputs.timed_song, curves=inputs.curves,
-        selected_color="Rush", scoring_bundle=bundle, memo=GemMemo(),
-    )
+    gpu_fg = lambda bc, fl: eval_fg_batch(bc, inputs.timed_song, "Rush", bundle, floors=fl, abort_requested=never_abort)
+    seed_fg = gpu_fg(exact_base.selection.base_stats, exact_base.selection.scores.astype(np.int64) + 1)
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, seed_fg, (bundle, payload),
-        memo=GemMemo(), limit=limit, context=(exact_base.dual, gpu_scan, gpu_eval),
+        limit=limit, context=(exact_base.dual, gpu_pincer, gpu_eval, gpu_fg),
     )
-    assert exact_fg.certified_top1 is True and exact_fg.certified_top_k is True
     got_fg_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_fg_elig, bf_fg_elig, limit)

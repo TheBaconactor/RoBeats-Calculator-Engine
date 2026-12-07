@@ -1,9 +1,8 @@
-"""A song's Force Greats stage, around its GA.
+"""A song's Force Greats stage, paired with the exact Base solver.
 
-During the GA: the song's FG scoring bundle (prepare_fg_static, overlapped once GA work is submitted). In the GA turn: the FG
-score rows of the loadouts the GA selected, keyed by their pre-gem totals (equal totals score alike; score_payload_fg).
-After it (finish_fg, host only): the stored surface, i.e. the best LOADOUTS_PER_SONG_LIMIT selected loadouts by the GA's
-Base score, one per effective loadout, with their validated FG results, as the song's SongSolve.
+The song's FG scoring bundle loads during Base seeding (prepare_fg_static). In fg_turn: score Base's selected loadouts
+on FG, then run the exact GPU Pincer Branch-and-Cut search for provably optimal `FG > Base` contenders. In finish_fg
+(host only): build the stored surface (top LOADOUTS_PER_SONG_LIMIT Base loadouts + eligible FG winners) as SongSolve.
 """
 
 from __future__ import annotations
@@ -18,13 +17,12 @@ from gear_optimizer.core.team_buff import OPTIMIZER_BASELINE_TEAM_BUFF
 from gear_optimizer.data.loadout_equivalence import effective_mini_signature_for_name
 from gear_optimizer.data.loadout_hashing import loadout_hash_from_sig_strings
 from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
-from gear_optimizer.pipeline.results import ExactCertification, SolvedLoadout, SongSolve, solved_fg
+from gear_optimizer.pipeline.results import SolvedLoadout, SongSolve, solved_fg
 from gear_optimizer.pipeline.song import NativeSong
 from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
-from gear_optimizer.solver.exact_bnb import BatchEvaluator, DualState, VoronoiScanner, solve_fg_exact
+from gear_optimizer.solver.exact_bnb import BatchEvaluator, DualState, FgBatchEvaluator, PincerScanner, solve_fg_exact
 from gear_optimizer.solver.ga_selection import GaSelection
-from gear_optimizer.solver.gem_search import GemMemo
 from gear_optimizer.trace.materialize import (
     FgTraceMaterializationCache,
     materialize_force_payload_from_response_frontier,
@@ -57,47 +55,31 @@ def fg_turn(
     *,
     dual: DualState,
     payload: Any | None = None,
-    voronoi_scan: VoronoiScanner,
+    pincer_scan: PincerScanner,
     evaluate_batch: BatchEvaluator,
-    base_cert: tuple[bool, bool] = (False, False),
-) -> tuple[GaSelection, dict, ExactCertification]:
-    """Exact Force Greats search reusing Base's dual state: scores Base's selected loadouts on FG, certifies exact
-    `FG > Base` contenders via Voronoi Multi-Vertex BnB, merges eligible outside loadouts, and returns certification."""
+    evaluate_fg: FgBatchEvaluator,
+) -> tuple[GaSelection, dict]:
+    """Exact Force Greats search reusing Base's priced space: scores Base's selected loadouts on FG (GPU, floored at
+    `Base + 1`), finds provably optimal `FG > Base` contenders via GPU Pincer Branch-and-Cut, and merges outside winners."""
+    if selection.scores.shape[0] == 0:
+        return selection, {}
     inputs = song.gpu_inputs
-    timed, curves, selected_color = inputs.timed_song, inputs.curves, inputs.meta_primary_color
+    timed, curves = inputs.timed_song, inputs.curves
     fg_scoring_bundle = song.runtime.fg.fg_response_scoring_bundle
-    memo = GemMemo()
 
-    fg_rows = (
-        score_fg_base_components(
-            base_components=selection.base_stats, song=timed, curves=curves,
-            selected_color=selected_color, scoring_bundle=fg_scoring_bundle, memo=memo,
-        )
-        if selection.scores.shape[0]
-        else {}
-    )
-    if not fg_rows:
-        cert = ExactCertification(base_cert[0], base_cert[1], True, True)
-        return selection, fg_rows, cert
+    fg_rows = evaluate_fg(selection.base_stats, selection.scores.astype(np.int64) + 1)
     tl_payload = payload if payload is not None else build_or_load_timeline_frontier_payload(timed, curves).payload
     fg_exact = solve_fg_exact(
         inputs,
         selection,
         fg_rows,
         (fg_scoring_bundle, tl_payload),
-        memo=memo,
         limit=LOADOUTS_PER_SONG_LIMIT,
-        context=(dual, voronoi_scan, evaluate_batch),
+        context=(dual, pincer_scan, evaluate_batch, evaluate_fg),
     )
-    cert = ExactCertification(base_cert[0], base_cert[1], fg_exact.certified_top1, fg_exact.certified_top_k)
-    if not (cert.base_top1 and cert.base_top_k and cert.fg_top1 and cert.fg_top_k):
-        logger.warning(
-            "%s (%s): exact BnB certification incomplete (base top1=%s topK=%s, fg top1=%s topK=%s)",
-            timed.chart.name, timed.mode, cert.base_top1, cert.base_top_k, cert.fg_top1, cert.fg_top_k,
-        )
     new_genomes, results, keys = fg_exact.outside_loadouts
     if new_genomes.shape[0] == 0:
-        return selection, fg_exact.fg_rows, cert
+        return selection, fg_exact.fg_rows
     scores = np.ascontiguousarray(results[:, 0], dtype=np.int32)
     top = int(np.argmax(scores))
     merged = GaSelection(
@@ -107,7 +89,7 @@ def fg_turn(
     )
     if scores[top] > selection.best_score:
         merged = merged._replace(best_score=int(scores[top]), best_genome=new_genomes[top], best_results=results[top])
-    return merged, fg_exact.fg_rows, cert
+    return merged, fg_exact.fg_rows
 
 
 def _selected_surface(song: NativeSong, selection: GaSelection, fg_rows: dict) -> list[tuple]:
@@ -175,12 +157,12 @@ def best_fg_results(jobs, materialize, next_best, song_name: str) -> list[tuple[
     return sorted(results, key=lambda item: item[1].score, reverse=True)
 
 
-def finish_fg(song: NativeSong, ga_result: tuple[GaSelection, dict, ExactCertification]) -> SongSolve:
-    """The song's SongSolve from its GA result (fg_turn's): the selected surface, each loadout's FG solve (loadouts with
-    equal pre-gem stats share one) and the FG results best_fg_results keeps."""
+def finish_fg(song: NativeSong, ga_result: tuple[GaSelection, dict]) -> SongSolve:
+    """The song's SongSolve from its search result: the selected surface, each loadout's FG solve (loadouts with equal
+    pre-gem stats share one) and the FG results best_fg_results keeps."""
     gpu_inputs, fg = song.gpu_inputs, song.runtime.fg
     timed, curves, selected = gpu_inputs.timed_song, gpu_inputs.curves, gpu_inputs.meta_primary_color
-    selection, fg_rows, certification = ga_result
+    selection, fg_rows = ga_result
     try:
         loadouts, base_stats, perfect_times = [], [], []
         items = gpu_inputs.registry.id_to_item
@@ -197,12 +179,19 @@ def finish_fg(song: NativeSong, ga_result: tuple[GaSelection, dict, ExactCertifi
             key = tuple(sorted(stats.items()))
             if key not in solves:
                 totals = loadout_totals(stats, song_inputs.primary_color, song_inputs.secondary_color)
-                solves[key] = fg_solve_result(score_row=fg_rows[totals], base_stats=stats, selected_color=selected,
-                                              scoring_bundle=fg.fg_response_scoring_bundle)
+                score_row = fg_rows.get(totals)
+                solves[key] = (
+                    None
+                    if score_row is None
+                    else fg_solve_result(
+                        score_row=score_row, base_stats=stats, selected_color=selected,
+                        scoring_bundle=fg.fg_response_scoring_bundle,
+                    )
+                )
             solve = solves[key]
             # Only loadouts whose FG score strictly beats their Base score are eligible for the FG board; excluding
             # non-winning meta loadouts prevents them from crowding out eligible FG board winners in best_fg_results.
-            if solve.best_score > loadouts[index].score:
+            if solve is not None and solve.best_score > loadouts[index].score:
                 jobs.append((index, solve))
         trace_cache = FgTraceMaterializationCache()
 
@@ -231,5 +220,5 @@ def finish_fg(song: NativeSong, ga_result: tuple[GaSelection, dict, ExactCertifi
         fg.fg_response_scoring_bundle = None
     return SongSolve(
         song=str(song.config.db_key), tier=OPTIMIZER_BASELINE_TEAM_BUFF, timed=timed, curves=curves,
-        loadouts=tuple(loadouts), fg=tuple(results), certification=certification,
+        loadouts=tuple(loadouts), fg=tuple(results),
     )
