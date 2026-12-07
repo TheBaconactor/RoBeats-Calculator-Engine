@@ -200,18 +200,6 @@ def read_run_settings(path: Path | None = None) -> RunSettings:
     return settings
 
 
-# A service request's reasoning level multiplies the default GA search: how deep the GA evolves and how many
-# independent starting populations it runs (~free, they run concurrently on the GPU).
-REASONING_LEVELS = {"default": 1, "strong": 2, "max": 4}
-
-
-def reasoning_search(level: str) -> tuple[int, int]:
-    """(GA search depth, GA multi-start) for a service reasoning level."""
-    multiplier = REASONING_LEVELS[level]
-    defaults = RunSettings()
-    return defaults.search_depth * multiplier, defaults.multi_start * multiplier
-
-
 def ga_seed() -> int | None:
     value = _env("GA_SEED")
     if not value:

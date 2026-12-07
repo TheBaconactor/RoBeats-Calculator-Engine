@@ -89,7 +89,10 @@ def run_ga(song: Any, executor: Any) -> tuple:
     )
     if song.runtime.fg.fg_response_scoring_bundle is None:
         prepare_fg_static(song)
-    return fg_turn(song, exact.selection, dual=exact.dual, payload=payload, voronoi_scan=scan_voronoi)
+    return fg_turn(
+        song, exact.selection, dual=exact.dual, payload=payload, voronoi_scan=scan_voronoi,
+        evaluate_batch=evaluate_batch, base_cert=(exact.certified_top1, exact.certified_top_k),
+    )
 
 
 def finish_song(song: Any, ga_result: Any) -> SongSolve:

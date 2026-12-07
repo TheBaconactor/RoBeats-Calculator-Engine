@@ -43,6 +43,16 @@ class SolvedLoadout:
 
 
 @dataclass(frozen=True, slots=True)
+class ExactCertification:
+    """Exactness certification flags from the Voronoi Multi-Vertex Branch-and-Bound solver."""
+
+    base_top1: bool = False
+    base_top_k: bool = False
+    fg_top1: bool = False
+    fg_top_k: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class SongSolve:
     song: str  # the results key (the chart's song name)
     tier: str
@@ -50,6 +60,7 @@ class SongSolve:
     curves: StatCurves
     loadouts: tuple[SolvedLoadout, ...]  # the selected GA surface, best first
     fg: tuple[tuple[int, SolvedFg], ...]  # (index into loadouts, its FG result) in the FG stage's order (FG score)
+    certification: ExactCertification = ExactCertification()
 
 
 def solved_fg(payload: Mapping[str, Any], *, default_element: str) -> SolvedFg:

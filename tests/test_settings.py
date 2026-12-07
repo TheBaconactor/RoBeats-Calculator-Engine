@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from gear_optimizer import settings
-from gear_optimizer.settings import RunSettings, read_run_settings, reasoning_search
+from gear_optimizer.settings import RunSettings, read_run_settings
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -91,14 +91,6 @@ def test_removed_or_unknown_keys_are_errors(tmp_path, text):
 def test_malformed_values_are_errors(tmp_path, text, message):
     with pytest.raises(ValueError, match=message):
         read_run_settings(_config(tmp_path, text))
-
-
-def test_reasoning_levels_scale_the_default_search():
-    assert reasoning_search("default") == (210, 5)
-    assert reasoning_search("strong") == (420, 10)
-    assert reasoning_search("max") == (840, 20)
-    with pytest.raises(KeyError):
-        reasoning_search("ultra")
 
 
 def test_env_switches_parse_strictly(monkeypatch):

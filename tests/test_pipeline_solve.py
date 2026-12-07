@@ -32,15 +32,16 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
         assert not on_executor.is_set()
         assert effective == (5, 6) and limit == LOADOUTS_PER_SONG_LIMIT and payload == "payload"
         assert callbacks.seed_and_polish("centers", on_submitted) == ("g", "r", "s")
-        return SimpleNamespace(selection="selection", dual="dual")
+        return SimpleNamespace(selection="selection", dual="dual", certified_top1=True, certified_top_k=True)
 
     def prepare_fg_static(song):
         prep_calls.append(song)
         song.runtime.fg.fg_response_scoring_bundle = "bundle"
 
-    def fg_turn(song, selection, *, dual=None, payload=None, voronoi_scan=None):
+    def fg_turn(song, selection, *, dual=None, payload=None, voronoi_scan=None, evaluate_batch=None, base_cert=None):
         assert not on_executor.is_set()
         assert song.runtime.fg.fg_response_scoring_bundle == "bundle"
+        assert callable(evaluate_batch) and base_cert == (True, True)
         fg_calls.append((song, selection, dual, payload))
         return "ga result"
 
@@ -81,7 +82,7 @@ def test_fg_bundle_prep_skips_reload_when_already_loaded_or_retried(monkeypatch)
         if on_submitted is not None:
             on_submitted()
             on_submitted()  # e.g. Vulkan semaphore retry after bundle already loaded
-        return SimpleNamespace(selection="selection", dual="dual")
+        return SimpleNamespace(selection="selection", dual="dual", certified_top1=True, certified_top_k=True)
 
     monkeypatch.setattr(timeline_cache, "build_or_load_timeline_frontier_payload", lambda _s, _c: SimpleNamespace(payload="p"))
     monkeypatch.setattr(exact_bnb, "solve_base_exact", solve_base)
@@ -96,7 +97,7 @@ def test_fg_bundle_prep_skips_reload_when_already_loaded_or_retried(monkeypatch)
 
     def check_solve(_inputs, _payload, _eff, _eval, *, limit, on_submitted=None, callbacks=None):
         seen_cb.append(on_submitted)
-        return SimpleNamespace(selection="selection", dual="dual")
+        return SimpleNamespace(selection="selection", dual="dual", certified_top1=True, certified_top_k=True)
 
     monkeypatch.setattr(exact_bnb, "solve_base_exact", check_solve)
     assert solve_module.run_ga(song, SimpleNamespace(call=lambda fn, *a, **kw: fn(*a, **kw))) == ("bundle", "selection")

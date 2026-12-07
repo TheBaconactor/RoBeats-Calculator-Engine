@@ -37,7 +37,6 @@ from gear_optimizer.rules import (
     STAT_GEM_GAIN_NORMAL,
 )
 
-from .base_stats import COLOR_TO_STAT_INDEX
 from .fg_scoring import score_fg_base_components
 from .ga_selection import GaSelection, select_top_effective
 from .gem_search import GemMemo
@@ -50,6 +49,8 @@ _MIN_CUT_GAIN = 0.05
 _SUB_SIDE = 8
 _SUB_BINS = _SUB_SIDE * _SUB_SIDE
 _MAX_VERTICES = 32
+_BASE_EXACT_CAP = 131_072
+_FG_EXACT_CAP = 65_536
 _STAT_GAINS = (
     STAT_GEM_GAIN_NORMAL,
     STAT_GEM_GAIN_NORMAL,
@@ -110,7 +111,7 @@ class ExactFgSolve:
     """Result of the exact Voronoi BnB FG search extending Base top-K with provably optimal >0-Great FG loadouts."""
 
     fg_rows: dict[tuple[int, ...], Any]
-    outside_genomes: list[tuple[tuple[int, ...], tuple[int, ...]]]
+    outside_loadouts: tuple[np.ndarray, np.ndarray, np.ndarray]  # (genomes, base_results, base_stats)
     certified_top1: bool
     certified_top_k: bool
 
@@ -1288,6 +1289,130 @@ def _voronoi_cuts_and_dfs(
     return surv, complete, (values, prices, relief), vor_out[3], (vor_out[0], vor_out[1])
 
 
+def _certify_voronoi_bnb(
+    space: tuple, orig_ids: np.ndarray, mini_sig: np.ndarray, curves: StatCurves,
+    surfaces_pack: tuple, dual: tuple[np.ndarray, np.ndarray, np.ndarray],
+    search_cfg: tuple, scanner: VoronoiScanner,
+) -> tuple[np.ndarray, bool, tuple[np.ndarray, np.ndarray, np.ndarray], tuple[int, int, int, int]]:
+    """Run Voronoi BnB and adaptively add batched cutting planes up to _MAX_VERTICES until certified or stalled."""
+    eff_arr, great_arr, cells_csr, mm_arr = surfaces_pack
+    pp_box, cmfm_box, threshold, c_pp, init_rounds, cuts_per_round, cap, refine_over = search_cfg
+    probe_cap = min(cap, 4_096)
+    surv, complete, (values, prices, relief), surv_box, last_scan = _voronoi_cuts_and_dfs(
+        space, orig_ids, mini_sig, curves, surfaces_pack, dual,
+        (pp_box, cmfm_box, threshold, c_pp, init_rounds, cuts_per_round, probe_cap), scanner,
+    )
+    cut_cells: set[tuple[int, int, int]] = set()
+    surfaces = (eff_arr, great_arr, mm_arr)
+    last_vor = None
+    while (
+        (not complete or (refine_over > 0 and surv.shape[0] > refine_over))
+        and values.shape[0] < _MAX_VERTICES
+        and last_scan is not None
+        and surv_box[0] <= surv_box[1]
+    ):
+        values, prices, relief, added = _add_batch_cuts(
+            space, curves, pp_box, cells_csr, (values, prices, relief), last_scan, cuts_per_round, cut_cells
+        )
+        if added == 0:
+            break
+        last_vor = scanner(surfaces, relief, (values, prices), surv_box, (threshold, c_pp, True))
+        surv_box, last_scan = last_vor[3], (last_vor[0], last_vor[1])
+        if surv_box[0] > surv_box[1]:
+            return np.empty((0, 9), dtype=np.int32), True, (values, prices, relief), surv_box
+        surv2, comp2 = _run_subbox_dfs(space, orig_ids, mini_sig, prices, last_vor, probe_cap)
+        if comp2 or not complete:
+            surv, complete = surv2, comp2
+        if complete and (refine_over <= 0 or surv.shape[0] <= refine_over):
+            break
+    if not complete and cap > probe_cap and surv_box[0] <= surv_box[1]:
+        if last_vor is None:
+            last_vor = scanner(surfaces, relief, (values, prices), surv_box, (threshold, c_pp, True))
+        surv, complete = _run_subbox_dfs(space, orig_ids, mini_sig, prices, last_vor, cap)
+    return surv, complete, (values, prices, relief), surv_box
+
+
+def _eff_key(genome: list[int] | tuple[int, ...], gear_rank: np.ndarray, mini_sig: np.ndarray) -> tuple[int, ...]:
+    return (*sorted(gear_rank[list(genome[:6])].tolist()), *sorted(mini_sig[list(genome[6:9])].tolist()))
+
+
+def _score_and_record_fg(
+    genomes: np.ndarray,
+    evaluate_batch: BatchEvaluator,
+    fg_ctx: tuple,
+    elig: dict[tuple[int, ...], tuple[int, tuple[int, ...], tuple[int, ...], np.ndarray | None, np.ndarray | None]],
+    all_fg: dict[tuple[int, ...], Any],
+    scored_eff: set[tuple[int, ...]],
+    min_fg_floor: int,
+) -> None:
+    """Evaluate exact Base (GPU) and eligible-floored FG scores for `genomes`, recording all `FG > Base` winners."""
+    if genomes.shape[0] == 0:
+        return
+    timed, curves, selected_color, bundle, memo, gear_rank, mini_sig = fg_ctx
+    b_res, b_st = evaluate_batch(genomes, 0, None)
+    b_scores = b_res[:, 0].tolist()
+    fresh_idx: list[int] = []
+    fresh_floors: list[int] = []
+    seen_st: set[tuple[int, ...]] = set(all_fg)
+    for idx, (bsc, st_row) in enumerate(zip(b_scores, b_st.tolist(), strict=True)):
+        key = tuple(st_row)
+        if key not in seen_st:
+            seen_st.add(key)
+            fresh_idx.append(idx)
+            fresh_floors.append(max(min_fg_floor, int(bsc) + 1))
+    if fresh_idx:
+        extra = score_fg_base_components(
+            base_components=np.ascontiguousarray(b_st[fresh_idx], dtype=np.int32),
+            song=timed, curves=curves, selected_color=selected_color, scoring_bundle=bundle,
+            floors=np.asarray(fresh_floors, dtype=np.int64), memo=memo,
+        )
+        all_fg.update(extra)
+    for g_row, r_row, st_row in zip(genomes.tolist(), b_res, b_st, strict=True):
+        ek = _eff_key(g_row, gear_rank, mini_sig)
+        scored_eff.add(ek)
+        key = tuple(st_row.tolist())
+        winner = all_fg.get(key)
+        if winner is None:
+            continue
+        fsc = int(winner.inner_row[0])
+        if fsc > int(r_row[0]) and (ek not in elig or fsc > elig[ek][0]):
+            elig[ek] = (fsc, key, tuple(g_row), r_row.copy(), st_row.copy())
+
+
+def _seed_fg_eligible(
+    inputs: GaInputs,
+    selection: GaSelection,
+    evaluate_batch: BatchEvaluator,
+    fg_ctx: tuple,
+    elig: dict[tuple[int, ...], tuple[int, tuple[int, ...], tuple[int, ...], np.ndarray | None, np.ndarray | None]],
+    all_fg: dict[tuple[int, ...], Any],
+    scored_eff: set[tuple[int, ...]],
+    limit: int,
+) -> None:
+    """Fast 1-swap FG-guided polish to find genuine `FG > Base` incumbents before certifying the FG leaderboard."""
+    seen_g: set[tuple[int, ...]] = {(*row[:6], *sorted(row[6:9])) for row in selection.genomes.tolist()}
+    n_centers = 10
+    centers: list[tuple[int, ...]] = [v[2] for v in sorted(elig.values(), key=lambda x: -x[0])[:n_centers]]
+    if len(centers) < n_centers:
+        for row in selection.genomes[:n_centers].tolist():
+            key = (*row[:6], *sorted(row[6:9]))
+            if key not in centers:
+                centers.append(key)
+                if len(centers) >= n_centers:
+                    break
+    prev_k = 0
+    for _ in range(3):
+        nb = _expand_neighbors(centers, seen_g, inputs.slot_start, inputs.slot_count)
+        if not nb:
+            break
+        _score_and_record_fg(np.asarray(nb, dtype=np.int32), evaluate_batch, fg_ctx, elig, all_fg, scored_eff, prev_k)
+        es = sorted((v[0] for v in elig.values()), reverse=True)
+        prev_k = es[limit - 1] if len(es) >= limit else 0
+        centers = [v[2] for v in sorted(elig.values(), key=lambda x: -x[0])[:n_centers]]
+        if not centers:
+            break
+
+
 # --- 6. Public Entry Points: Exact Base & Exact FG ------------------------------------------------------------
 
 
@@ -1300,6 +1425,7 @@ def solve_base_exact(
     limit: int,
     on_submitted: Callable[[], None] | None = None,
     callbacks: ExactCallbacks,
+    survivor_cap: int = _BASE_EXACT_CAP,
 ) -> ExactBaseSolve:
     """Find and certify the exact top-`limit` Base loadouts via GPU-accelerated Voronoi Multi-Vertex BnB."""
     gear_rank, mini_sig = effective
@@ -1323,36 +1449,28 @@ def solve_base_exact(
     sel = select_top_effective(all_g, all_r, all_s, gear_rank, mini_sig, limit)
 
     scanner = callbacks.voronoi_scan
-    t1 = float(sel.best_score) - 1.0e-3
-    tk = float(sel.scores[-1]) - 1.0e-3 if sel.scores.shape[0] >= limit else 0.0
-    cap_k = min(28_160, max(7_040, inputs.num_runs * 1_408))
+    have_k = sel.scores.shape[0] >= limit
+    t1 = float(sel.best_score) - 1.0e-3 if sel.scores.shape[0] > 0 else 0.0
+    tk = float(sel.scores[-1]) - 1.0e-3 if have_k else 0.0
     cells_csr = (cell_start, cells_ft, cells_ff, None)
+    surfaces_pack = (shapes, None, cells_csr, mm_arr)
 
-    if tk > 0.0:
-        surv, cert_k, (values, prices, relief), surv_box, _ = _voronoi_cuts_and_dfs(
-            space, orig_ids, mini_sig, inputs.curves, (shapes, None, cells_csr, mm_arr),
-            (values, prices, relief), (pp_box, cmfm_box, tk, 0.0, 1, 6, cap_k), scanner,
-        )
-    else:
-        surv, cert_k, surv_box = np.empty((0, 9), dtype=np.int32), False, cmfm_box
-
+    init_dual = (values.copy(), prices.copy(), relief.copy())
+    surv, cert_k, (values, prices, relief), surv_box = _certify_voronoi_bnb(
+        space, orig_ids, mini_sig, inputs.curves, surfaces_pack, (values, prices, relief),
+        (pp_box, cmfm_box, tk, 0.0, 1, 6, survivor_cap, 0), scanner,
+    )
     cert_1 = cert_k
-    eval_floor = sel.scores[-1].item() if sel.scores.shape[0] >= limit else 0
-    if not cert_k:
-        if tk > 0.0 and surv_box[0] <= surv_box[1]:
-            surv, cert_k, (values, prices, relief), surv_box, _ = _voronoi_cuts_and_dfs(
-                space, orig_ids, mini_sig, inputs.curves, (shapes, None, cells_csr, mm_arr),
-                (values, prices, relief), (pp_box, surv_box, tk, 0.0, 1, 6, cap_k), scanner,
-            )
-            cert_1 = cert_k
-        if not cert_k:
-            surv, cert_1, (values, prices, relief), _, _ = _voronoi_cuts_and_dfs(
-                space, orig_ids, mini_sig, inputs.curves, (shapes, None, cells_csr, mm_arr),
-                (values, prices, relief),
-                (pp_box, surv_box if surv_box[0] <= surv_box[1] else cmfm_box, t1, 0.0, 1, 4, max(14_080, cap_k)),
-                scanner,
-            )
-            eval_floor = sel.best_score if cert_1 else eval_floor
+    eval_floor = int(sel.scores[-1]) if (have_k and cert_k) else 0
+    if not cert_k and t1 > tk:
+        # Start top-1 recovery from the unsaturated initial dual so all 26 cut slots focus strictly on t1.
+        surv_1, cert_1, _, _ = _certify_voronoi_bnb(
+            space, orig_ids, mini_sig, inputs.curves, surfaces_pack, init_dual,
+            (pp_box, surv_box if surv_box[0] <= surv_box[1] else cmfm_box, t1, 0.0, 1, 6, survivor_cap, 0), scanner,
+        )
+        if surv_1.shape[0] > 0:
+            surv = surv_1
+        eval_floor = int(sel.best_score) if cert_1 else 0
 
     if surv.shape[0] > 0:
         # GPU path holds a 65k-slot 7-stat device memo; only filter out current top-K genomes.
@@ -1369,10 +1487,10 @@ def solve_base_exact(
 
     if not cert_k:
         seen = set(map(tuple, sel.genomes.tolist()))
-        tail_rows = _expand_neighbors(sel.genomes[: min(20, max(10, inputs.num_runs))], seen, inputs.slot_start, inputs.slot_count)
+        tail_rows = _expand_neighbors(sel.genomes[:20], seen, inputs.slot_start, inputs.slot_count)
         if tail_rows:
             t_arr = np.asarray(sorted(tail_rows), dtype=np.int32)
-            t_r, t_s = evaluate_batch(t_arr, sel.scores[-1].item() if sel.scores.shape[0] >= limit else 0, None)
+            t_r, t_s = evaluate_batch(t_arr, int(sel.scores[-1]) if sel.scores.shape[0] >= limit else 0, None)
             n_eval += t_arr.shape[0]
             sel = select_top_effective(
                 np.vstack([sel.genomes, t_arr]), np.vstack([sel.results, t_r]), np.vstack([sel.base_stats, t_s]),
@@ -1389,31 +1507,40 @@ def solve_fg_exact(
     seed_fg_rows: dict[tuple[int, ...], Any],
     frontiers: tuple[FgResponseFrontierScoringBundle, TimelineFrontierGridPayload],
     *,
-    selected_color: str,
     memo: GemMemo,
     limit: int,
-    context: tuple[DualState | None, VoronoiScanner],
+    context: tuple[DualState, VoronoiScanner, BatchEvaluator],
+    survivor_cap: int = _FG_EXACT_CAP,
 ) -> ExactFgSolve:
-    """Find and certify exact top-`limit` Force Greats loadouts (>0-Great surfaces beating Base) reusing Base's dual."""
+    """Find and certify exact top-`limit` Force Greats loadouts (`FG > Base`) reusing Base's dual state."""
     bundle, payload = frontiers
-    dual, scanner = context
+    dual, scanner, evaluate_batch = context
     timed, curves = inputs.timed_song, inputs.curves
-    if dual is None:
-        space, orig_ids, min_s, max_s = _build_priced_space(inputs)
-        mn0, mx0 = min_s[0].item(), max_s[0].item()
-        values, prices, _ = _seed_dual_vertices(space, orig_ids, curves.f64["Perfect Points"], (mn0, mx0))
-        ident = np.arange(inputs.item_stats.shape[0], dtype=np.int32)
-        dual = DualState(space, orig_ids, ident, ident, min_s, max_s, values, prices)
+    selected_color = timed.chart.primary
 
-    seed_scores = sorted((seed_fg_rows[tuple(row)].inner_row[0] for row in selection.base_stats.tolist()), reverse=True)
-    if not seed_scores:
-        return ExactFgSolve(dict(seed_fg_rows), [], True, True)
-    t_fg1 = float(seed_scores[0]) - 1.0e-3
-    t_fgk = float(seed_scores[-1]) - 1.0e-3 if len(seed_scores) >= limit else 0.0
-    target_fg = t_fgk if t_fgk > 0.0 else t_fg1
+    empty_out = (np.empty((0, 9), dtype=np.int32), np.empty((0, 7), dtype=np.int32), np.empty((0, 7), dtype=np.int32))
+    all_fg = dict(seed_fg_rows)
+    gear_rank, mini_sig = dual.gear_rank, dual.mini_sig
+    fg_ctx = (timed, curves, selected_color, bundle, memo, gear_rank, mini_sig)
+
+    base_eff: set[tuple[int, ...]] = set()
+    scored_eff: set[tuple[int, ...]] = set()
+    elig: dict[tuple[int, ...], tuple[int, tuple[int, ...], tuple[int, ...], np.ndarray | None, np.ndarray | None]] = {}
+    for g_row, b_sc, st_row in zip(
+        selection.genomes.tolist(), selection.scores.tolist(), selection.base_stats.tolist(), strict=True
+    ):
+        ek = _eff_key(g_row, gear_rank, mini_sig)
+        base_eff.add(ek)
+        scored_eff.add(ek)
+        key = tuple(st_row)
+        w = all_fg.get(key)
+        if w is not None:
+            fsc = int(w.inner_row[0])
+            if fsc > int(b_sc) and (ek not in elig or fsc > elig[ek][0]):
+                elig[ek] = (fsc, key, tuple(g_row), None, None)
 
     total_notes = timed.fg_inputs.total_notes
-    head_len, body_total = min(total_notes, 100), max(0, total_notes - 100)
+    notes = (min(total_notes, 100), max(0, total_notes - 100))
     mn, mx = dual.min_s.tolist(), dual.max_s.tolist()
     pp_box, cmfm_box, ftff_box = (mn[0], mx[0]), (mn[1], mx[1], mn[2], mx[2]), (mn[3], mx[3], mn[4], mx[4])
     c_pp = (2.0 / 3.0) * float(curves.f64["Perfect Points"][pp_box[0]]) - 150.0
@@ -1430,80 +1557,57 @@ def solve_fg_exact(
         pool.frontier_offsets, pool.frontier_lengths, pool.pattern_ids,
         pool.pattern_words, pool.counts, pool.head_coeffs,
     )
-    sh_eff, sh_g, u_fid, f_rel, f_mm, (fcstart, fcft, fcff), fg_cmfm = _extract_fg_surfaces(
-        bundle.frontier_idx_by_stat, pool_arrays, tl_arrays, (head_len, body_total), mult,
-        (*cmfm_box, *ftff_box), (dual.values, dual.prices), (target_fg, c_pp),
-    )
-    if sh_eff.shape[0] == 0:
-        return ExactFgSolve(dict(seed_fg_rows), [], True, True)
 
-    f_vals, f_prcs = dual.values.copy(), dual.prices.copy()
-    cells_csr = (fcstart, fcft, fcff, u_fid)
-    cap_fg = min(16_384, max(4_096, inputs.num_runs * 819))
-
-    # First pass uses 0 extra cuts (1 GPU sync reusing Base's sharpened vertices).
-    surv, cert_k, (f_vals, f_prcs, f_rel), surv_box, last_scan = _voronoi_cuts_and_dfs(
-        dual.space, dual.orig_ids, dual.mini_sig, curves, (sh_eff, sh_g, cells_csr, f_mm),
-        (f_vals, f_prcs, f_rel), (pp_box, fg_cmfm, target_fg, c_pp, 0, 4, cap_fg), scanner,
-    )
-    cert_1 = cert_k
-    if (not cert_k or surv.shape[0] > 400) and last_scan is not None and surv_box[0] <= surv_box[1]:
-        # Reuse the already-completed scan to add 4 FG-specific cuts in 1 single extra scan (no redundant pre-scan).
-        f_vals, f_prcs, f_rel, added = _add_batch_cuts(
-            dual.space, curves, pp_box, cells_csr, (f_vals, f_prcs, f_rel), last_scan, 4, set()
+    def run_at_threshold(threshold: float, init_rounds: int, refine_over: int) -> tuple[np.ndarray, bool]:
+        sh_eff, sh_g, u_fid, f_rel, f_mm, (fcstart, fcft, fcff), fg_cmfm = _extract_fg_surfaces(
+            bundle.frontier_idx_by_stat, pool_arrays, tl_arrays, notes, mult,
+            (*cmfm_box, *ftff_box), (dual.values, dual.prices), (threshold, c_pp),
         )
-        if added > 0:
-            vor2 = scanner((sh_eff, sh_g, f_mm), f_rel, (f_vals, f_prcs), surv_box, (target_fg, c_pp, True))
-            surv2, cert_k2 = _run_subbox_dfs(dual.space, dual.orig_ids, dual.mini_sig, f_prcs, vor2, cap_fg)
-            if cert_k2 or not cert_k:
-                surv, cert_k, surv_box = surv2, cert_k2, vor2[3]
-                cert_1 = cert_k
-        if not cert_k:
-            surv1, cert_1, _, _, _ = _voronoi_cuts_and_dfs(
-                dual.space, dual.orig_ids, dual.mini_sig, curves, (sh_eff, sh_g, cells_csr, f_mm),
-                (f_vals, f_prcs, f_rel),
-                (pp_box, surv_box if surv_box[0] <= surv_box[1] else fg_cmfm, t_fg1, c_pp, 1, 4, max(8_192, cap_fg)),
-                scanner,
-            )
-            if surv1.shape[0] > 0:
-                surv = np.unique(np.vstack([surv, surv1]), axis=0) if surv.shape[0] > 0 else surv1
+        if sh_eff.shape[0] == 0:
+            return np.empty((0, 9), dtype=np.int32), True
+        surv_out, comp, _, _ = _certify_voronoi_bnb(
+            dual.space, dual.orig_ids, dual.mini_sig, curves, (sh_eff, sh_g, (fcstart, fcft, fcff, u_fid), f_mm),
+            (dual.values.copy(), dual.prices.copy(), f_rel),
+            (pp_box, fg_cmfm, threshold, c_pp, init_rounds, 6, survivor_cap, refine_over), scanner,
+        )
+        return surv_out, comp
 
-    all_fg = dict(seed_fg_rows)
-    outside_genomes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    if len(elig) < limit:
+        sh0, *_ = _extract_fg_surfaces(
+            bundle.frontier_idx_by_stat, pool_arrays, tl_arrays, notes, mult,
+            (*cmfm_box, *ftff_box), (dual.values, dual.prices), (0.0, c_pp),
+        )
+        if sh0.shape[0] == 0:
+            return ExactFgSolve(all_fg, empty_out, True, True)
+        _seed_fg_eligible(inputs, selection, evaluate_batch, fg_ctx, elig, all_fg, scored_eff, limit)
+
+    elig_scores = sorted((v[0] for v in elig.values()), reverse=True)
+    have_k = len(elig_scores) >= limit
+    tk = float(elig_scores[limit - 1]) - 1.0e-3 if have_k else 0.0
+    t1 = float(elig_scores[0]) - 1.0e-3 if elig_scores else 0.0
+
+    surv, cert_k = run_at_threshold(tk, 0 if have_k else 1, 400 if have_k else 0)
+    cert_1 = cert_k
+    eval_floor = elig_scores[limit - 1] if (have_k and cert_k) else 0
+    if not cert_k:
+        surv = np.empty((0, 9), dtype=np.int32)
+        if t1 > tk:
+            surv_1, cert_1 = run_at_threshold(t1, 1, 0)
+            if cert_1:
+                surv, eval_floor = surv_1, elig_scores[0]
+
     if surv.shape[0] > 0:
-        cols = [
-            0, 1, 2, COLOR_TO_STAT_INDEX[timed.fg_inputs.primary_color],
-            COLOR_TO_STAT_INDEX[timed.fg_inputs.secondary_color], 3, 4,
-        ]
-        stats_c = np.ascontiguousarray(inputs.item_stats[:, cols], dtype=np.int32)
-        fixed_c = np.ascontiguousarray(inputs.base_fixed_stats_arr[cols], dtype=np.int32)
-        totals = fixed_c + stats_c[surv].sum(axis=1)
-        g_rank, m_sig = dual.gear_rank, dual.mini_sig
-        seen_eff: set[tuple[int, ...]] = {
-            (*sorted(g_rank[g[:6]].tolist()), *sorted(m_sig[g[6:9]].tolist())) for g in selection.genomes
-        }
-        seen_k: set[tuple[int, ...]] = set(seed_fg_rows)
-        fresh_idx: list[int] = []
-        fresh_keys: list[tuple[int, ...]] = []
-        cand_rows: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
-        for idx, (g_row, t_row) in enumerate(zip(surv.tolist(), totals.tolist(), strict=True)):
-            eff_key = (*sorted(g_rank[g_row[:6]].tolist()), *sorted(m_sig[g_row[6:9]].tolist()))
-            if eff_key in seen_eff:
-                continue
-            seen_eff.add(eff_key)
-            key = tuple(t_row)
-            cand_rows.append((key, tuple(g_row)))
-            if key not in seen_k:
-                seen_k.add(key)
-                fresh_idx.append(idx)
-                fresh_keys.append(key)
-        if fresh_idx:
-            floor_v = seed_scores[-1] if (t_fgk > 0.0 and cert_k) else (seed_scores[0] if cert_1 else -1)
-            extra = score_fg_base_components(
-                base_components=np.ascontiguousarray(totals[fresh_idx], dtype=np.int32), song=timed, curves=curves,
-                selected_color=selected_color, scoring_bundle=bundle,
-                floors=np.full(len(fresh_idx), floor_v, dtype=np.int64), memo=memo,
-            )
-            all_fg.update(extra)
-        outside_genomes = [(key, g) for key, g in cand_rows if key in all_fg]
-    return ExactFgSolve(all_fg, outside_genomes, cert_1, cert_k)
+        fresh = [row for row in surv.tolist() if _eff_key(row, gear_rank, mini_sig) not in scored_eff]
+        if fresh:
+            _score_and_record_fg(np.asarray(fresh, dtype=np.int32), evaluate_batch, fg_ctx, elig, all_fg, scored_eff, eval_floor)
+
+    outside = sorted((v for ek, v in elig.items() if ek not in base_eff), key=lambda x: -x[0])
+    if not outside:
+        return ExactFgSolve(all_fg, empty_out, cert_1, cert_k)
+    # Preserve exact score ties at rank `limit` so _selected_surface breaks ties deterministically by loadout hash.
+    cutoff = outside[limit - 1][0] if len(outside) >= limit else 0
+    kept = [v for v in outside if v[0] >= cutoff]
+    out_g = np.asarray([v[2] for v in kept], dtype=np.int32)
+    out_r = np.asarray([v[3] for v in kept], dtype=np.int32)
+    out_s = np.asarray([v[4] for v in kept], dtype=np.int32)
+    return ExactFgSolve(all_fg, (out_g, out_r, out_s), cert_1, cert_k)

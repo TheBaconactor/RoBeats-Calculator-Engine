@@ -30,7 +30,7 @@ from gear_optimizer.frontier.cache_scope import ephemeral_memory_frontier_scope
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.pipeline.canonical import canonical_rows_and_traces, encode_rows_traces
 from gear_optimizer.pipeline.queue import chart_tasks_from_text
-from gear_optimizer.settings import RunSettings, paths, reasoning_search
+from gear_optimizer.settings import RunSettings, paths
 from gear_optimizer.store import boards, db, legacy
 from gear_optimizer.store.records import Traces
 
@@ -171,11 +171,10 @@ def solve(request: dict[str, Any], executor: Any) -> list[dict[str, Any]]:
     from gear_optimizer.pipeline.solve import solve_song
 
     engine_paths = paths()
-    depth, multi_start = reasoning_search(request["reasoning"])
-    run = RunSettings(search_depth=depth, multi_start=multi_start)
+    run = RunSettings()
     catalog = custom_catalog(load_catalog(engine_paths.game_export), request["customPool"])
     context = SharedRunContext(
-        multi_start=multi_start, curves=stat_curves(), gears=catalog.gears, minis=catalog.minis, ga_depth=depth
+        multi_start=run.multi_start, curves=stat_curves(), gears=catalog.gears, minis=catalog.minis, ga_depth=run.search_depth
     )
     tasks = chart_tasks_from_text(request["chartText"], run, context, source=str(request["songName"]))
     mode = tasks[0].mode  # a request solves the one mode of its Timing Mode header
