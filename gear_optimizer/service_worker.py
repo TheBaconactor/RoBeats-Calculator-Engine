@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import queue
+import sqlite3
 import sys
 import threading
 import time
@@ -36,29 +37,91 @@ logger = logging.getLogger(__name__)
 _deferred_promotions: ContextVar[list[tuple] | None] = ContextVar("service_worker_deferred_promotions", default=None)
 
 
-class _BackgroundPromoter:
-    """FIFO background writer for evolution.db promotions: keeps the reply critical path off SQLite WAL checkpoints and
-    drains cleanly when the worker exits."""
+_PROMOTE_QUEUE_MAXSIZE = 64
+_PROMOTE_RETRY_DELAYS_S = (0.05, 0.15, 0.35)
 
-    def __init__(self) -> None:
-        self._queue: queue.Queue[tuple | None] = queue.Queue()
+
+def _is_transient_sqlite_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+class _BackgroundPromoter:
+    """Bounded FIFO background writer for best-effort evolution.db catalog promotion.
+
+    Replies are already flushed and per-job leaderboards persist independently; catalog promotion
+    runs off the reply critical path, retries transient SQLite lock errors with short backoff,
+    tracks succeeded/failed counts, and drains pending work on exit.
+    """
+
+    def __init__(
+        self,
+        *,
+        maxsize: int = _PROMOTE_QUEUE_MAXSIZE,
+        retry_delays: tuple[float, ...] = _PROMOTE_RETRY_DELAYS_S,
+    ) -> None:
+        self._queue: queue.Queue[tuple | None] = queue.Queue(maxsize=maxsize)
+        self._retry_delays = retry_delays
+        self._lock = threading.Lock()
+        self._succeeded = 0
+        self._failed = 0
         self._thread = threading.Thread(target=self._run, name="service-worker-promoter", daemon=False)
         self._thread.start()
 
-    def enqueue(self, merged: list[boards.Row], decoded_traces: dict[str, Traces], target: str, mode: str, song: str, tier: str) -> None:
+    def enqueue(
+        self, merged: list[boards.Row], decoded_traces: dict[str, Traces], target: str, mode: str, song: str, tier: str
+    ) -> None:
         self._queue.put((merged, decoded_traces, target, mode, song, tier))
+
+    def _promote_with_retry(self, item: tuple) -> bool:
+        merged, decoded_traces, target, mode, song, tier = item
+        try:
+            encoded = encode_rows_traces(merged, decoded_traces)
+        except Exception:
+            logger.exception("background promotion trace encoding failed for %s (%s)", song, mode)
+            return False
+        attempts = len(self._retry_delays) + 1
+        for attempt in range(attempts):
+            try:
+                db.promote_rows(encoded, target, mode, song, tier)
+                return True
+            except sqlite3.OperationalError as exc:
+                if not _is_transient_sqlite_error(exc) or attempt + 1 >= attempts:
+                    logger.error(
+                        "background promotion failed for %s (%s) after %d attempt(s): %s",
+                        song, mode, attempt + 1, exc,
+                    )
+                    return False
+                delay = self._retry_delays[attempt]
+                logger.warning(
+                    "background promotion locked for %s (%s) (attempt %d/%d, retrying in %.2fs): %s",
+                    song, mode, attempt + 1, attempts, delay, exc,
+                )
+                time.sleep(delay)
+            except Exception:
+                logger.exception("background promotion failed for %s (%s)", song, mode)
+                return False
+        return False
 
     def _run(self) -> None:
         while True:
             item = self._queue.get()
             if item is None:
                 return
-            merged, decoded_traces, target, mode, song, tier = item
-            try:
-                encoded = encode_rows_traces(merged, decoded_traces)
-                db.promote_rows(encoded, target, mode, song, tier)
-            except Exception:
-                logger.exception("background promotion failed for %s (%s)", song, mode)
+            ok = self._promote_with_retry(item)
+            with self._lock:
+                if ok:
+                    self._succeeded += 1
+                else:
+                    self._failed += 1
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "pending": self._queue.qsize(),
+                "succeeded": self._succeeded,
+                "failed": self._failed,
+            }
 
     def drain(self) -> None:
         self._queue.put(None)
@@ -174,6 +237,12 @@ def main() -> int:
                     break
         finally:
             promoter.drain()
+            stats = promoter.stats()
+            if stats["failed"]:
+                logger.warning(
+                    "service worker exiting with %d failed background promotion(s) (%d succeeded)",
+                    stats["failed"], stats["succeeded"],
+                )
             stop = getattr(executor, "stop", None)
             if stop is not None:
                 stop()

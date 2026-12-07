@@ -181,3 +181,53 @@ def test_past_the_memory_guard_the_worker_exits_after_answering(monkeypatch):
     answers, solves = _serve(monkeypatch, [None, None])
     assert answers == [{"ok": True, "loadouts": [{"score": 1}]}]
     assert solves == 1
+
+
+def test_background_promoter_retries_transient_sqlite_lock_and_counts_success(monkeypatch):
+    import sqlite3
+
+    calls: list[str] = []
+
+    def fake_promote(_encoded, _target, _mode, song, _tier):
+        calls.append(song)
+        if len(calls) < 3:
+            raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", fake_promote)
+    promoter = worker._BackgroundPromoter(maxsize=4, retry_delays=(0.0, 0.0))
+    promoter.enqueue([], {}, "db.sqlite", "precise", "LockedSong", "T5")
+    promoter.drain()
+    assert calls == ["LockedSong", "LockedSong", "LockedSong"]
+    assert promoter.stats() == {"pending": 0, "succeeded": 1, "failed": 0}
+
+
+def test_background_promoter_counts_permanent_failures_and_keeps_draining(monkeypatch):
+    import sqlite3
+
+    calls: list[str] = []
+
+    def fake_promote(_encoded, _target, _mode, song, _tier):
+        calls.append(song)
+        if song == "AlwaysLocked":
+            raise sqlite3.OperationalError("database is locked")
+        if song == "ReadOnly":
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", fake_promote)
+    promoter = worker._BackgroundPromoter(maxsize=4, retry_delays=(0.0, 0.0))
+    promoter.enqueue([], {}, "db.sqlite", "precise", "AlwaysLocked", "T5")
+    promoter.enqueue([], {}, "db.sqlite", "precise", "ReadOnly", "T5")
+    promoter.enqueue([], {}, "db.sqlite", "precise", "Healthy", "T5")
+    promoter.drain()
+    assert calls == ["AlwaysLocked", "AlwaysLocked", "AlwaysLocked", "ReadOnly", "Healthy"]
+    assert promoter.stats() == {"pending": 0, "succeeded": 1, "failed": 2}
+
+
+def test_background_promoter_uses_bounded_queue():
+    promoter = worker._BackgroundPromoter()
+    try:
+        assert promoter._queue.maxsize == worker._PROMOTE_QUEUE_MAXSIZE
+    finally:
+        promoter.drain()
