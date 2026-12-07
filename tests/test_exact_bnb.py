@@ -505,3 +505,46 @@ def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path):
     )
     got_fg_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_fg_elig, bf_fg_elig, limit)
+
+
+def test_fg_unsorted_gear_rank_across_slots_matches_bruteforce(tmp_path):
+    """Regression: when `gear_rank` is unsorted across slots (e.g. reverse alphabetical gear names across Hat..Shoes),
+    `_eff_keys_batch` must sort `gear_rank[:6]` identically to `_eff_key` so Base top-K eligible loadouts are never
+    double-counted in `elig` and `T_limit` is never artificially inflated."""
+    inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=42, mode="precise", n_minis=5, burst_chart=True)
+    # Reverse gear_rank so every valid loadout has strictly descending `gear_rank[g[:6]]`.
+    rev_rank = (int(gear_rank.max()) - gear_rank).astype(np.int32)
+    payload = build_timeline_payload(inputs.timed_song, inputs.curves)
+    evaluate = _cpu_eval_factory(inputs)
+    limit = 10
+
+    with temporary_frontier_cache_scope(tmp_path):
+        ensure_cache(inputs.timed_song, inputs.curves)
+        bundle = load_scoring_bundle(inputs.timed_song, inputs.curves)
+
+    all_genomes = _all_legal_genomes(inputs)
+    bf_res, bf_st = evaluate(all_genomes, 0, None)
+    bf_fg_rows = score_fg_base_components(
+        base_components=bf_st, song=inputs.timed_song, curves=inputs.curves,
+        selected_color="Rush", scoring_bundle=bundle, memo=GemMemo(),
+    )
+    bf_elig = _eligible_fg_map(all_genomes, bf_res[:, 0], bf_st, bf_fg_rows, rev_rank, mini_sig)
+    assert len(bf_elig) >= limit
+
+    callbacks = ExactCallbacks(
+        seed_and_polish=cpu_seed_and_polish(inputs, evaluate, rev_rank, mini_sig, limit),
+        voronoi_scan=cpu_voronoi_scanner(inputs.curves),
+    )
+    exact_base = solve_base_exact(inputs, payload, (rev_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks)
+    fg_memo = GemMemo()
+    cpu_fg = lambda bc, fl: score_fg_base_components(
+        base_components=bc, song=inputs.timed_song, curves=inputs.curves,
+        selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=fg_memo,
+    )
+    # Pass seed_fg_rows=None so `dual.seed_pool` is fused and tested with unsorted `rev_rank`.
+    exact_fg = solve_fg_exact(
+        inputs, exact_base.selection, None, (bundle, payload),
+        limit=limit, context=(exact_base.dual, cpu_voronoi_pincer_scanner(inputs.curves, payload), evaluate, cpu_fg),
+    )
+    got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, rev_rank, mini_sig)
+    _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)

@@ -167,8 +167,7 @@ def ensure_pincer_base_dp(key: tuple | None, payload: TimelineFrontierGridPayloa
     if key is not None and key == _pincer_dp_key:
         return
     kernels.pincer_base_dp_init_kernel()
-    for step in range(1, fields.VORONOI_PINCER_K + 1):
-        kernels.pincer_base_dp_step_kernel(step)
+    kernels.pincer_base_dp_build_kernel()
     _pincer_dp_key = key
 
 

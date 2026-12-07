@@ -33,6 +33,7 @@ from .exact_dual import (
     _eval_vertex,
     _extract_base_surfaces,
     _extract_fg_pincer_cells,
+    _fg_dual_ceiling_jit,
     _initial_dual,
     _optimize_10p_at,
     _optimize_vertex_at,
@@ -42,7 +43,7 @@ from .exact_dual import (
     _worst_cell_target,
 )
 from .ga_selection import GaSelection, select_top_effective
-from .genetic_pipeline import GaInputs, one_swap_neighborhood
+from .genetic_pipeline import GaInputs
 
 _MIN_CUT_GAIN = 0.05
 _SUB_SIDE = 8
@@ -72,7 +73,7 @@ PincerScanner = Callable[
         tuple[np.ndarray, np.ndarray, np.ndarray],
         tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
         tuple[int, int, int, int],
-        tuple[float, float, float, int, int, float, float, bool, bool],
+        tuple[float, float, float, int, int, float, float, bool, bool, int],
     ],
     tuple,
 ]
@@ -99,6 +100,7 @@ class DualState:
     max_pre_pp: int
     init_values: np.ndarray
     init_prices: np.ndarray
+    seed_pool: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,17 +493,75 @@ def _eff_key(genome: list[int] | tuple[int, ...], gear_rank: np.ndarray, mini_si
     return (*sorted(gear_rank[list(genome[:6])].tolist()), *sorted(mini_sig[list(genome[6:9])].tolist()))
 
 
+@jit(nopython=True, cache=True)
+def _one_swap_batch(centers, slot_start, slot_count):
+    """Generate all valid 1-swap neighbors of `centers` with sorted mini triples."""
+    n_c = centers.shape[0]
+    per = 0
+    for s in range(6):
+        c = int(slot_count[s])
+        if c > 1:
+            per += c - 1
+    m_cnt = int(slot_count[6])
+    if m_cnt >= 3:
+        per += 3 * (m_cnt - 3)
+    out = np.empty((n_c * per, 9), dtype=np.int32)
+    w = 0
+    m_st = int(slot_start[6])
+    for ci in range(n_c):
+        c0, c1, c2, c3, c4, c5 = centers[ci, 0], centers[ci, 1], centers[ci, 2], centers[ci, 3], centers[ci, 4], centers[ci, 5]
+        m0, m1, m2 = centers[ci, 6], centers[ci, 7], centers[ci, 8]
+        if m1 < m0:
+            m0, m1 = m1, m0
+        if m2 < m1:
+            m1, m2 = m2, m1
+        if m1 < m0:
+            m0, m1 = m1, m0
+        for s in range(6):
+            st, cnt = int(slot_start[s]), int(slot_count[s])
+            cur = centers[ci, s]
+            for k in range(cnt):
+                item_id = st + k
+                if item_id != cur:
+                    out[w, 0], out[w, 1], out[w, 2] = c0, c1, c2
+                    out[w, 3], out[w, 4], out[w, 5] = c3, c4, c5
+                    out[w, s] = item_id
+                    out[w, 6], out[w, 7], out[w, 8] = m0, m1, m2
+                    w += 1
+        if m_cnt >= 3:
+            for k in range(m_cnt):
+                item_id = m_st + k
+                if item_id != m0 and item_id != m1 and item_id != m2:
+                    for rep in range(3):
+                        a = item_id if rep == 0 else m0
+                        b = item_id if rep == 1 else m1
+                        d = item_id if rep == 2 else m2
+                        if b < a:
+                            a, b = b, a
+                        if d < b:
+                            b, d = d, b
+                        if b < a:
+                            a, b = b, a
+                        out[w, 0], out[w, 1], out[w, 2] = c0, c1, c2
+                        out[w, 3], out[w, 4], out[w, 5] = c3, c4, c5
+                        out[w, 6], out[w, 7], out[w, 8] = a, b, d
+                        w += 1
+    return out[:w]
+
+
 def _expand_neighbors(
     centers: list[tuple[int, ...]] | np.ndarray, seen: set[tuple[int, ...]], slot_start: np.ndarray, slot_count: np.ndarray
-) -> list[tuple[int, ...]]:
-    fresh: list[tuple[int, ...]] = []
-    for center in centers:
-        for row in one_swap_neighborhood(np.asarray(center, dtype=np.int32), slot_start, slot_count, 9).tolist():
-            key = (*row[:6], *sorted(row[6:9]))
-            if key not in seen:
-                seen.add(key)
-                fresh.append(key)
-    return fresh
+) -> np.ndarray:
+    c_arr = np.asarray(centers, dtype=np.int32)
+    if c_arr.shape[0] == 0:
+        return np.empty((0, 9), dtype=np.int32)
+    raw = _one_swap_batch(c_arr, slot_start, slot_count)
+    keep: list[int] = []
+    for idx, key in enumerate(map(tuple, raw.tolist())):
+        if key not in seen:
+            seen.add(key)
+            keep.append(idx)
+    return raw[keep] if keep else np.empty((0, 9), dtype=np.int32)
 
 
 def _add_base_cuts(
@@ -865,52 +925,65 @@ def solve_base_exact(
         _stream_all_pieces(space, orig_ids, mini_sig, prcs, v_pieces, False, stream_chunk, lambda chunk: eval_fresh(chunk, max_phi))
 
     solve_region(shapes0, (cstart0, cft0, cff0), mm0, cmfm_box, 0)
-    dual = DualState(space, orig_ids, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs)
+    dual = DualState(space, orig_ids, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs, (all_g, all_r, all_s))
     return ExactBaseSolve(sel, dual, n_eval)
 
 
 # --- 4. Public Entry Point: Exact FG Pincer Search -----------------------------------------------------------
 
 
-def _filter_fresh_eff(
+def _eff_keys_batch(genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray) -> np.ndarray:
+    """Canonical sorted `(gear_rank(6), mini_sig(3))` effective keys matching `_eff_key` and `select_top_effective`."""
+    return np.column_stack((np.sort(gear_rank[genomes[:, :6]], axis=1), np.sort(mini_sig[genomes[:, 6:9]], axis=1)))
+
+
+def _fresh_eff_with_keys(
     genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray, scored_eff: set[tuple[int, ...]]
-) -> np.ndarray:
-    """Vectorized effective-key dedup returning only genomes whose effective key is not in `scored_eff`."""
+) -> tuple[list[int], list[tuple[int, ...]]]:
+    """Return `(indices, eff_keys)` for first-occurrence rows whose effective key is not in `scored_eff`."""
     if genomes.shape[0] == 0:
-        return genomes
-    eks = np.column_stack((gear_rank[genomes[:, :6]], np.sort(mini_sig[genomes[:, 6:9]], axis=1)))
-    keep: list[int] = []
+        return [], []
+    eks = _eff_keys_batch(genomes, gear_rank, mini_sig)
+    keep_idx: list[int] = []
+    keep_ek: list[tuple[int, ...]] = []
     batch_seen: set[tuple[int, ...]] = set()
     for idx, ek in enumerate(map(tuple, eks.tolist())):
         if ek not in scored_eff and ek not in batch_seen:
             batch_seen.add(ek)
-            keep.append(idx)
-    return genomes[keep] if keep else np.empty((0, 9), dtype=np.int32)
+            keep_idx.append(idx)
+            keep_ek.append(ek)
+    return keep_idx, keep_ek
 
 
-def _score_and_record_fg(
-    genomes: np.ndarray,
-    evaluators: tuple[BatchEvaluator, FgBatchEvaluator],
+def _refresh_tk(elig: dict, tk_box: list[float], limit: int) -> None:
+    if len(elig) >= limit:
+        tk_box[0] = float(sorted((v[0] for v in elig.values()), reverse=True)[limit - 1]) - 1.0e-3
+
+
+def _score_and_record_precomputed(
+    batch: tuple[np.ndarray, np.ndarray, np.ndarray],
+    evaluate_fg: FgBatchEvaluator,
     eff_tables: tuple[np.ndarray, np.ndarray],
-    state: tuple[dict, dict, set, dict],
+    state: tuple[dict, dict, set, dict, list[float]],
     min_fg_floor: int,
+    limit: int,
+    pre_eks: list[tuple[int, ...]] | None = None,
 ) -> None:
-    """Evaluate exact Base and eligible-floored FG scores for `genomes`, recording all `FG > Base` winners."""
+    """Score eligible-floored FG on genomes with precomputed Base `(b_res, b_st)` and update `elig` + cached `tk`."""
+    genomes, b_res, b_st = batch
     if genomes.shape[0] == 0:
         return
-    evaluate_batch, evaluate_fg = evaluators
     gear_rank, mini_sig = eff_tables
-    elig, all_fg, scored_eff, checked_floor = state
-    b_res, b_st = evaluate_batch(genomes, 0, None)
+    elig, all_fg, scored_eff, checked_floor, tk_box = state
     b_scores = b_res[:, 0].tolist()
+    st_keys = [tuple(row) for row in b_st.tolist()]
     fresh_idx: list[int] = []
     fresh_floors: list[int] = []
     batch_min_floor: dict[tuple[int, ...], int] = {}
-    for idx, (bsc, st_row) in enumerate(zip(b_scores, b_st.tolist(), strict=True)):
-        key = tuple(st_row)
+    for idx, (bsc, key) in enumerate(zip(b_scores, st_keys, strict=True)):
         if key in all_fg:
             continue
-        req = max(min_fg_floor, int(bsc) + 1)
+        req = max(min_fg_floor, bsc + 1)
         if checked_floor.get(key, 1 << 60) <= req:
             continue
         prev = batch_min_floor.get(key)
@@ -927,16 +1000,100 @@ def _score_and_record_fg(
         for key, req in batch_min_floor.items():
             if key not in all_fg and req < checked_floor.get(key, 1 << 60):
                 checked_floor[key] = req
-    eks = np.column_stack((gear_rank[genomes[:, :6]], np.sort(mini_sig[genomes[:, 6:9]], axis=1)))
-    for ek, g_row, r_row, st_row in zip(map(tuple, eks.tolist()), genomes.tolist(), b_res, b_st, strict=True):
+    eks_iter = pre_eks if pre_eks is not None else map(tuple, _eff_keys_batch(genomes, gear_rank, mini_sig).tolist())
+    # Skip dominated rows strictly below the current #limit cutoff (keeping all ties at #limit for deterministic hashing).
+    cutoff = int(tk_box[0] + 0.5) if len(elig) >= limit else 0
+    changed = False
+    for idx, (ek, bsc, key) in enumerate(zip(eks_iter, b_scores, st_keys, strict=True)):
         scored_eff.add(ek)
-        key = tuple(st_row.tolist())
         winner = all_fg.get(key)
         if winner is None:
             continue
         fsc = int(winner.inner_row[0])
-        if fsc > int(r_row[0]) and (ek not in elig or fsc > elig[ek][0]):
-            elig[ek] = (fsc, key, tuple(g_row), r_row.copy(), st_row.copy())
+        if fsc > bsc and fsc >= cutoff and (ek not in elig or fsc > elig[ek][0]):
+            elig[ek] = (fsc, key, tuple(genomes[idx].tolist()), b_res[idx].copy(), b_st[idx].copy())
+            changed = True
+    if changed:
+        _refresh_tk(elig, tk_box, limit)
+
+
+def _genomes_base_stats7(genomes: np.ndarray, inputs: GaInputs) -> np.ndarray:
+    """Compute exact pre-gem `[PP, CM, FM, primary, secondary, FT, FF]` for `(N, 9)` genomes on CPU."""
+    st = inputs.base_fixed_stats_arr[None, :] + inputs.item_stats[genomes].sum(axis=1)
+    cf = inputs.color_flags
+    p_w = np.array([cf["is_p_ft"], cf["is_p_ff"], cf["is_p_fm"], cf["is_p_cm"], cf["is_p_pp"]], dtype=np.int32)
+    s_w = np.array([cf["is_s_ft"], cf["is_s_ff"], cf["is_s_fm"], cf["is_s_cm"], cf["is_s_pp"]], dtype=np.int32)
+    out = np.empty((genomes.shape[0], 7), dtype=np.int32)
+    out[:, :3] = st[:, :3]
+    out[:, 3] = st[:, 5:10] @ p_w
+    out[:, 4] = st[:, 5:10] @ s_w
+    out[:, 5:7] = st[:, 3:5]
+    return out
+
+
+def _score_and_record_fg(
+    genomes: np.ndarray,
+    evaluators: tuple[BatchEvaluator, FgBatchEvaluator],
+    eff_tables: tuple[np.ndarray, np.ndarray],
+    state: tuple[dict, dict, set, dict, list[float]],
+    min_fg_floor: int,
+    limit: int,
+    pre_eks: list[tuple[int, ...]] | None = None,
+    inputs: GaInputs | None = None,
+) -> None:
+    """Evaluate exact Base and eligible-floored FG scores for `genomes`, recording all `FG > Base` winners.
+
+    When `min_fg_floor > 0` and `inputs` is supplied, scores floored FG first on CPU-summed `base_stats` and calls GPU
+    Base evaluation ONLY on loadouts whose exact FG score reaches `min_fg_floor` (eliminating ~90% of Base GPU work).
+    """
+    if genomes.shape[0] == 0:
+        return
+    evaluate_batch, evaluate_fg = evaluators
+    if min_fg_floor > 0 and inputs is not None:
+        gear_rank, mini_sig = eff_tables
+        elig, all_fg, scored_eff, checked_floor, tk_box = state
+        b_st = _genomes_base_stats7(genomes, inputs)
+        st_keys = [tuple(row) for row in b_st.tolist()]
+        fresh_idx: list[int] = []
+        batch_seen_k: set[tuple[int, ...]] = set()
+        for idx, key in enumerate(st_keys):
+            if key in all_fg or key in batch_seen_k or checked_floor.get(key, 1 << 60) <= min_fg_floor:
+                continue
+            batch_seen_k.add(key)
+            fresh_idx.append(idx)
+        if fresh_idx:
+            extra = evaluate_fg(
+                np.ascontiguousarray(b_st[fresh_idx], dtype=np.int32),
+                np.full(len(fresh_idx), min_fg_floor, dtype=np.int64),
+            )
+            all_fg.update(extra)
+            for key in batch_seen_k:
+                if key not in all_fg and min_fg_floor < checked_floor.get(key, 1 << 60):
+                    checked_floor[key] = min_fg_floor
+        eks_list = pre_eks if pre_eks is not None else list(map(tuple, _eff_keys_batch(genomes, gear_rank, mini_sig).tolist()))
+        cutoff = max(min_fg_floor, int(tk_box[0] + 0.5) if len(elig) >= limit else 0)
+        cand_idx: list[int] = []
+        for idx, (ek, key) in enumerate(zip(eks_list, st_keys, strict=True)):
+            scored_eff.add(ek)
+            w = all_fg.get(key)
+            if w is not None and int(w.inner_row[0]) >= cutoff:
+                cand_idx.append(idx)
+        if not cand_idx:
+            return
+        sub_g = genomes[cand_idx]
+        sub_r, sub_s = evaluate_batch(sub_g, 0, None)
+        changed = False
+        for li, idx in enumerate(cand_idx):
+            ek, key = eks_list[idx], st_keys[idx]
+            fsc = int(all_fg[key].inner_row[0])
+            if fsc > int(sub_r[li, 0]) and (ek not in elig or fsc > elig[ek][0]):
+                elig[ek] = (fsc, key, tuple(sub_g[li].tolist()), sub_r[li].copy(), sub_s[li].copy())
+                changed = True
+        if changed:
+            _refresh_tk(elig, tk_box, limit)
+        return
+    b_res, b_st = evaluate_batch(genomes, 0, None)
+    _score_and_record_precomputed((genomes, b_res, b_st), evaluate_fg, eff_tables, state, min_fg_floor, limit, pre_eks)
 
 
 def _seed_fg_eligible(
@@ -944,13 +1101,15 @@ def _seed_fg_eligible(
     selection: GaSelection,
     evaluators: tuple[BatchEvaluator, FgBatchEvaluator],
     eff_tables: tuple[np.ndarray, np.ndarray],
-    state: tuple[dict, dict, set, dict],
+    state: tuple[dict, dict, set, dict, list[float]],
     limit: int,
+    max_rounds: int = 3,
+    n_centers: int = 10,
 ) -> None:
     """Fast 1-swap FG-guided seeding to establish initial `FG > Base` incumbents."""
-    elig = state[0]
+    elig, _all_fg, scored_eff, _checked, tk_box = state
+    gear_rank, mini_sig = eff_tables
     seen_g: set[tuple[int, ...]] = {(*row[:6], *sorted(row[6:9])) for row in selection.genomes.tolist()}
-    n_centers = 10
     centers: list[tuple[int, ...]] = [v[2] for v in sorted(elig.values(), key=lambda x: -x[0])[:n_centers]]
     if len(centers) < n_centers:
         for row in selection.genomes[:n_centers].tolist():
@@ -959,14 +1118,16 @@ def _seed_fg_eligible(
                 centers.append(key)
                 if len(centers) >= n_centers:
                     break
-    prev_k = 0
-    for _ in range(3):
+    for _ in range(max_rounds):
         nb = _expand_neighbors(centers, seen_g, inputs.slot_start, inputs.slot_count)
-        if not nb:
+        keep_idx, keep_ek = _fresh_eff_with_keys(nb, gear_rank, mini_sig, scored_eff)
+        if not keep_idx:
             break
-        _score_and_record_fg(np.asarray(nb, dtype=np.int32), evaluators, eff_tables, state, prev_k)
-        es = sorted((v[0] for v in elig.values()), reverse=True)
-        prev_k = es[limit - 1] if len(es) >= limit else 0
+        old_tk = tk_box[0]
+        floor_i = int(old_tk + 0.5) if len(elig) >= limit else 0
+        _score_and_record_fg(nb[keep_idx], evaluators, eff_tables, state, floor_i, limit, keep_ek, inputs)
+        if len(elig) >= limit and tk_box[0] <= old_tk + 0.5:
+            break
         centers = [v[2] for v in sorted(elig.values(), key=lambda x: -x[0])[:n_centers]]
         if not centers:
             break
@@ -1183,6 +1344,52 @@ def _split_fg_children(
     return None
 
 
+def _cut_stride(box: tuple[int, int, int, int]) -> int:
+    cm_s, fm_s = box[1] - box[0], box[3] - box[2]
+    if cm_s >= 24 and fm_s >= 24:
+        return 4
+    if cm_s >= 8 and fm_s >= 8:
+        return 2
+    return 1
+
+
+def _inherit_pincer_cuts(
+    base_n: int,
+    pincer: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    v_sl: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Keep the base vertices plus up to 12 active learned parent cuts so split children do not restart from scratch."""
+    lams, mus, ve, vf = pincer
+    n_j = lams.shape[0]
+    if n_j <= base_n:
+        return pincer
+    diag = np.diag(v_sl)
+    extra = np.arange(base_n, n_j)
+    act = extra[diag[extra] > -1.0e17]
+    pick = act[np.argsort(-diag[act])][:12] if act.size > 0 else extra[-min(8, extra.size) :]
+    keep = np.concatenate((np.arange(base_n), pick))
+    return lams[keep], mus[keep], ve[keep], vf[keep]
+
+
+def _scan_and_compact(
+    run_pincer: Callable,
+    surfaces: tuple[np.ndarray, np.ndarray, np.ndarray],
+    dual4: tuple,
+    box: tuple[int, int, int, int],
+    flags: tuple[bool, int],
+    d_bounds: tuple[float, int, int],
+) -> tuple | None:
+    """Run one GPU Pincer scan and compact surviving surfaces + remapped worst-point indices; returns None if empty."""
+    sh_e, sh_g, u_mm = surfaces
+    do_sub, stride = flags
+    p_out = run_pincer((sh_e, sh_g, u_mm), dual4, box, (do_sub, True, stride), d_bounds)
+    cur_box, alive = p_out[6], p_out[7]
+    if cur_box[0] > cur_box[1] or not np.any(alive):
+        return None
+    _remap_wpt(p_out[1], alive)
+    return p_out, (sh_e[alive], sh_g[alive], u_mm[alive]), cur_box, stride > 1
+
+
 def _solve_fg_region(
     region: tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]],
     dual: DualState,
@@ -1197,108 +1404,135 @@ def _solve_fg_region(
     sh_e, sh_g, u_mm, box = region
     run_pincer, current_tk, eval_fg_fresh = ops
     points = curves.f64["Perfect Points"]
-    # Exact domain propagation on split nodes: eliminate items unable to fit inside this child's `(u_mm, box)`.
     if depth > 0:
         filtered = _filter_fg_dual(dual, u_mm, box)
         if filtered is None:
             return
         if filtered is not dual:
             dual = filtered
-            sub_mn, sub_mx = dual.min_s.tolist(), dual.max_s.tolist()
-            pp_box = (sub_mn[0], sub_mx[0])
-            _, base_pincer = _init_pincer_dual(dual, points, pp_box)
+            pp_box = (int(dual.min_s[0]), int(dual.max_s[0]))
+            b_ve, b_vf = _eval_10p_caps_batch(dual.space, points, pp_box, dual.max_pre_pp, base_pincer[0], base_pincer[1])
+            base_pincer = (base_pincer[0], base_pincer[1], b_ve, b_vf)
     base_lams, base_mus, base_ve, base_vf = base_pincer
-    d_mn = dual.min_s.tolist()
-    d_bounds = ((2.0 / 3.0) * float(points[pp_box[0]]) - 150.0, d_mn[3], d_mn[4])
+    root_base_n = min(11, base_lams.shape[0])
+    d_bounds = ((2.0 / 3.0) * float(points[pp_box[0]]) - 150.0, int(dual.min_s[3]), int(dual.min_s[4]))
     probe_lim = min(_PROBE_CHUNK, stream_chunk)
+    lams, mus, ve, vf = base_lams.copy(), base_mus.copy(), base_ve.copy(), base_vf.copy()
+    pending_wins: list[tuple[int, ...]] = []
+    cur_box, subs, is_coarse = box, None, False
 
-    def scan(s_pack: tuple, d4: tuple, bx: tuple[int, int, int, int], do_sub: bool):
-        return run_pincer(s_pack, d4, bx, (do_sub, True), d_bounds)
+    def flush_wins() -> None:
+        if pending_wins:
+            eval_fg_fresh(np.asarray(pending_wins, dtype=np.int32), _max_fg_phi(sh_e, cur_box, curves))
+            pending_wins.clear()
+
+    def try_probe(p_out_cur: tuple) -> bool:
+        v_pieces = (p_out_cur[0], p_out_cur[4], p_out_cur[5], *p_out_cur[8])
+        surv, ok = _probe_all_pieces(dual.space, dual.orig_ids, dual.mini_sig, lams + mus, v_pieces, True, probe_lim)
+        if ok and surv.shape[0] > 0:
+            eval_fg_fresh(surv, _max_fg_phi(sh_e, cur_box, curves))
+        return ok
 
     for restart in range(3):
-        lams, mus = base_lams.copy(), base_mus.copy()
-        ve, vf = base_ve.copy(), base_vf.copy()
-        p_out = scan((sh_e, sh_g, u_mm), (lams, mus, ve, vf), box, False)
-        v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, cur_box, alive, subs = p_out
-        if cur_box[0] > cur_box[1] or not np.any(alive):
+        box_area = (box[1] - box[0] + 1) * (box[3] - box[2] + 1)
+        init_sub = sh_e.shape[0] <= 2048 and box_area <= 3500
+        res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), box, (init_sub, 1 if init_sub else _cut_stride(box)), d_bounds)
+        if res is None:
             return
-        sh_e, sh_g, u_mm = sh_e[alive], sh_g[alive], u_mm[alive]
-        _remap_wpt(v_wpt, alive)
+        p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
+        subs = p_out[8]
         cut_keys: set[tuple[int, ...]] = set()
-        prev_max_sl = 1.0e18
+        prev_max_sl, probed_nj = 1.0e18, 0
 
         while True:
-            diag = np.diag(v_sl)
+            diag = np.diag(p_out[0])
             act_sl = diag[diag > -1.0e17]
-            if act_sl.size == 0:
+            if act_sl.size == 0 and not is_coarse:
                 return
-            max_sl = float(act_sl.max())
-            # Stalled huge integrality gap (e.g. high-stat custom item): branch immediately to trigger domain propagation.
-            stalled_gap = max_sl > 150.0 and max_sl > prev_max_sl * 0.99 and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0
-            if stalled_gap:
+            max_sl = float(act_sl.max()) if act_sl.size > 0 else 0.0
+            if max_sl > 150.0 and max_sl > prev_max_sl * 0.99 and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
+                flush_wins()
                 break
             prev_max_sl = max_sl
-            if current_tk() <= 0.0 or lams.shape[0] >= _MAX_VERTICES or max_sl <= 55.0:
+            ready_probe = (
+                act_sl.size == 0 or current_tk() <= 0.0 or lams.shape[0] >= _MAX_VERTICES
+                or (max_sl <= 55.0 and (probed_nj == 0 or lams.shape[0] >= probed_nj + 6))
+            )
+            if ready_probe:
+                flush_wins()
                 if lams.shape[0] >= _MAX_VERTICES and max_sl > 150.0 and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
                     break
-                if subs is None:
-                    p_out = scan((sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, True)
-                    v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, cur_box, alive, subs = p_out
-                    if cur_box[0] > cur_box[1] or not np.any(alive):
+                if subs is None or is_coarse:
+                    res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, 1), d_bounds)
+                    if res is None:
                         return
-                    sh_e, sh_g, u_mm = sh_e[alive], sh_g[alive], u_mm[alive]
-                    _remap_wpt(v_wpt, alive)
-                tot_p = lams + mus
-                v_pieces = (v_sl, v_cp, v_pmn, subs[0], subs[1], subs[2], subs[3])
-                surv, ok = _probe_all_pieces(dual.space, dual.orig_ids, dual.mini_sig, tot_p, v_pieces, True, probe_lim)
-                if ok:
-                    if surv.shape[0] > 0:
-                        eval_fg_fresh(surv, _max_fg_phi(sh_e, cur_box, curves))
+                    p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
+                    subs = p_out[8]
+                if try_probe(p_out):
                     return
+                probed_nj = lams.shape[0]
                 if lams.shape[0] >= _MAX_VERTICES:
                     break
             lams, mus, ve, vf, dual_wins, added = _add_pincer_cuts(
                 dual.space, dual.orig_ids, curves, pp_box, u_mm,
-                (lams, mus, ve, vf), (v_sl, v_wpt, v_wpre, v_wk), (6, dual.max_pre_pp, cut_keys),
+                (lams, mus, ve, vf), p_out[:4], (8, dual.max_pre_pp, cut_keys),
             )
             if dual_wins:
-                eval_fg_fresh(np.asarray(dual_wins, dtype=np.int32), _max_fg_phi(sh_e, cur_box, curves))
+                pending_wins.extend(dual_wins)
+                if len(pending_wins) >= 16 or current_tk() <= 0.0:
+                    flush_wins()
             if added == 0:
+                flush_wins()
+                if max_sl <= 150.0:
+                    if subs is None or is_coarse:
+                        res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, 1), d_bounds)
+                        if res is None:
+                            return
+                        p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
+                        subs = p_out[8]
+                    if try_probe(p_out):
+                        return
                 break
-            p_out = scan((sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, False)
-            v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, cur_box, alive, subs = p_out
-            if cur_box[0] > cur_box[1] or not np.any(alive):
+            res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (False, _cut_stride(cur_box)), d_bounds)
+            if res is None:
                 return
-            sh_e, sh_g, u_mm = sh_e[alive], sh_g[alive], u_mm[alive]
-            _remap_wpt(v_wpt, alive)
+            p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
+            subs = p_out[8]
 
+        flush_wins()
         old_tk = current_tk()
-        if restart < 2 and subs is not None:
+        if restart < 2 and subs is not None and not is_coarse:
             max_phi = _max_fg_phi(sh_e, cur_box, curves)
             _fg_dual_seed_chunk(dual, dual.mini_sig, lams + mus, p_out, lambda arr: eval_fg_fresh(arr, max_phi))
             if current_tk() > old_tk + 1.0:
+                lams, mus, ve, vf = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out[0])
                 box = cur_box
                 continue
         break
 
     if depth < _MAX_SPLIT_DEPTH:
-        diag = np.diag(v_sl)
-        wm = int(np.argmax(diag))
-        wpt_m = tuple(int(v) for v in v_wpt[wm].tolist())
-        children = _split_fg_children(sh_e, sh_g, u_mm, cur_box, dual, lams[wm] + mus[wm], wpt_m)
+        if is_coarse and float(np.diag(p_out[0]).max()) <= -1.0e17:
+            res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (False, 1), d_bounds)
+            if res is None:
+                return
+            p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
+            subs = p_out[8]
+        wm = int(np.argmax(np.diag(p_out[0])))
+        children = _split_fg_children(sh_e, sh_g, u_mm, cur_box, dual, lams[wm] + mus[wm], tuple(int(v) for v in p_out[1][wm].tolist()))
         if children is not None:
-            _solve_fg_region(children[0], dual, base_pincer, curves, pp_box, ops, stream_chunk, depth + 1)
-            _solve_fg_region(children[1], dual, base_pincer, curves, pp_box, ops, stream_chunk, depth + 1)
+            child_pincer = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out[0])
+            _solve_fg_region(children[0], dual, child_pincer, curves, pp_box, ops, stream_chunk, depth + 1)
+            _solve_fg_region(children[1], dual, child_pincer, curves, pp_box, ops, stream_chunk, depth + 1)
             return
 
-    if subs is None:
-        p_out = scan((sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, True)
-        v_sl, _v_wpt, _v_wpre, _v_wk, v_cp, v_pmn, cur_box, alive, subs = p_out
-        if cur_box[0] > cur_box[1] or not np.any(alive):
+    if subs is None or is_coarse:
+        res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, 1), d_bounds)
+        if res is None:
             return
-        sh_e = sh_e[alive]
+        p_out, (sh_e, sh_g, u_mm), cur_box, _ = res
+        subs = p_out[8]
     max_phi = _max_fg_phi(sh_e, cur_box, curves)
-    v_pieces = (v_sl, v_cp, v_pmn, subs[0], subs[1], subs[2], subs[3])
+    v_pieces = (p_out[0], p_out[4], p_out[5], *subs)
     _stream_all_pieces(
         dual.space, dual.orig_ids, dual.mini_sig, lams + mus, v_pieces, True, stream_chunk,
         lambda chunk: eval_fg_fresh(chunk, max_phi),
@@ -1374,23 +1608,12 @@ def _fg_dual_ceiling(sh_e: np.ndarray, u_mm: np.ndarray, box: tuple[int, int, in
     if sh_e.shape[0] == 0 or box[0] > box[1]:
         return 0.0
     nn = np.all(base_lams >= 0.0, axis=1)
-    lams_nn, ve_nn = base_lams[nn], base_ve[nn, GEM_BUDGET]
-    cm_pts = np.unique(np.linspace(box[0], box[1], 5, dtype=np.int32))
-    fm_pts = np.unique(np.linspace(box[2], box[3], 5, dtype=np.int32))
-    combo, fever = curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"]
-    ft_f, ff_f = u_mm[:, 0].astype(np.float64), u_mm[:, 2].astype(np.float64)
-    base_u = ve_nn[None, :] - ft_f[:, None] * lams_nn[None, :, 3] - ff_f[:, None] * lams_nn[None, :, 4]
-    best = 0.0
-    for cm in cm_pts.tolist():
-        c = float(combo[cm])
-        al, be = sh_e[:, 0] * c + sh_e[:, 2], sh_e[:, 1] * c + sh_e[:, 3]
-        b_cm = base_u - float(cm) * lams_nn[None, :, 1]
-        for fm in fm_pts.tolist():
-            b_u = (b_cm - float(fm) * lams_nn[None, :, 2]).min(axis=1)
-            sc = float((b_u * (al * float(fever[fm]) + be)).max())
-            if sc > best:
-                best = sc
-    return best
+    return float(
+        _fg_dual_ceiling_jit(
+            sh_e, u_mm, box, base_lams[nn], base_ve[nn, GEM_BUDGET],
+            curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"],
+        )
+    )
 
 
 def _init_pincer_dual(dual: DualState, points: np.ndarray, pp_box: tuple[int, int]):
@@ -1404,6 +1627,7 @@ def _init_pincer_dual(dual: DualState, points: np.ndarray, pp_box: tuple[int, in
         np.array([
             [0.0, 0.0, 0.0, 0.0, 0.0],
             [0.8, 1.5, 1.5, 0.8, 0.8],
+            [0.8, z_cm, z_fm, 0.0, 0.0],
             [0.8, z_cm, z_fm, z_ft, z_ff],
             [0.0, z_cm, z_fm, z_ft, z_ff],
         ], dtype=np.float64),
@@ -1453,10 +1677,57 @@ def _pack_outside_fg(
     )
 
 
+def _prepare_fg_seed_state(
+    selection: GaSelection,
+    dual: DualState,
+    seed_fg_rows: dict[tuple[int, ...], Any] | None,
+    evaluate_fg: FgBatchEvaluator,
+    limit: int,
+) -> tuple[set[tuple[int, ...]], tuple[dict, dict, set, dict, list[float]]]:
+    """Score initial `selection` + top-640 Base `seed_pool` in one batched FG call and build mutable FG search state."""
+    gear_rank, mini_sig = dual.gear_rank, dual.mini_sig
+    eff_tables = (gear_rank, mini_sig)
+    top_seed_pool: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    if dual.seed_pool is not None and dual.seed_pool[0].shape[0] > 0:
+        sp_g, sp_r, sp_s = dual.seed_pool
+        if sp_g.shape[0] > 640:
+            pick = np.argpartition(-sp_r[:, 0], 640)[:640]
+            top_seed_pool = (sp_g[pick], sp_r[pick], sp_s[pick])
+        else:
+            top_seed_pool = (sp_g, sp_r, sp_s)
+    if seed_fg_rows is None:
+        if top_seed_pool is not None:
+            all_fg = evaluate_fg(
+                np.vstack((selection.base_stats, top_seed_pool[2])),
+                np.concatenate((selection.scores.astype(np.int64) + 1, top_seed_pool[1][:, 0].astype(np.int64) + 1)),
+            )
+        else:
+            all_fg = evaluate_fg(selection.base_stats, selection.scores.astype(np.int64) + 1)
+    else:
+        all_fg = dict(seed_fg_rows)
+    base_eff, scored_eff, elig, checked_floor = _seed_elig_from_base(selection, all_fg, gear_rank, mini_sig)
+    tk_box = [0.0]
+    _refresh_tk(elig, tk_box, limit)
+    fg_state = (elig, all_fg, scored_eff, checked_floor, tk_box)
+    if top_seed_pool is not None:
+        sp_g, sp_r, sp_s = top_seed_pool
+        keep_idx, keep_ek = _fresh_eff_with_keys(sp_g, gear_rank, mini_sig, scored_eff)
+        if keep_idx:
+            if seed_fg_rows is None:
+                for bsc, key in zip(sp_r[keep_idx, 0].tolist(), map(tuple, sp_s[keep_idx].tolist()), strict=True):
+                    if key not in all_fg and bsc + 1 < checked_floor.get(key, 1 << 60):
+                        checked_floor[key] = bsc + 1
+            _score_and_record_precomputed(
+                (sp_g[keep_idx], sp_r[keep_idx], sp_s[keep_idx]), evaluate_fg, eff_tables, fg_state,
+                int(tk_box[0]) if tk_box[0] > 0.0 else 0, limit, keep_ek,
+            )
+    return base_eff, fg_state
+
+
 def solve_fg_exact(
     inputs: GaInputs,
     selection: GaSelection,
-    seed_fg_rows: dict[tuple[int, ...], Any],
+    seed_fg_rows: dict[tuple[int, ...], Any] | None,
     frontiers: tuple[FgResponseFrontierScoringBundle, TimelineFrontierGridPayload],
     *,
     limit: int,
@@ -1468,13 +1739,11 @@ def solve_fg_exact(
     dual, pincer_scan, evaluate_batch, evaluate_fg = context
     timed, curves = inputs.timed_song, inputs.curves
     tl_ctx = (timed.timeline_key, None)
-
     empty_out = (np.empty((0, 9), dtype=np.int32), np.empty((0, 7), dtype=np.int32), np.empty((0, 7), dtype=np.int32))
-    all_fg = dict(seed_fg_rows)
     gear_rank, mini_sig = dual.gear_rank, dual.mini_sig
     evaluators, eff_tables = (evaluate_batch, evaluate_fg), (gear_rank, mini_sig)
-    base_eff, scored_eff, elig, checked_floor = _seed_elig_from_base(selection, all_fg, gear_rank, mini_sig)
-    fg_state = (elig, all_fg, scored_eff, checked_floor)
+    base_eff, fg_state = _prepare_fg_seed_state(selection, dual, seed_fg_rows, evaluate_fg, limit)
+    elig, all_fg, scored_eff, _checked_floor, tk_box = fg_state
 
     total_notes = timed.fg_inputs.total_notes
     notes = (min(total_notes, 100), max(0, total_notes - 100))
@@ -1485,8 +1754,7 @@ def solve_fg_exact(
     c_pp = (2.0 / 3.0) * float(points[pp_box[0]]) - 150.0
     mult = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
 
-    pool = bundle.pool
-    used_n = int(payload.frontier_pool_used)
+    pool, used_n = bundle.pool, int(payload.frontier_pool_used)
     tl_arrays = (
         payload.grid_frontier_offset[0], payload.grid_frontier_count[0],
         payload.grid_frontier_body_fever_pool[0, :used_n], payload.grid_frontier_body_normal_pool[0, :used_n],
@@ -1498,20 +1766,26 @@ def solve_fg_exact(
     )
     fgrid_pack = (bundle.frontier_idx_by_stat, _reachable_post_ftff_mask(inputs.ftff_shortlist.count))
 
-    def extract_at(thresh: float) -> tuple:
+    def extract_at(thresh: float, ext_dual: tuple[np.ndarray, np.ndarray] | None = None) -> tuple:
+        d_pair = ext_dual if ext_dual is not None else (dual.init_values, dual.init_prices)
         return _extract_fg_pincer_cells(
-            fgrid_pack, pool_arrays, tl_arrays, notes, mult,
-            (*cmfm_box, *ftff_box), (dual.init_values, dual.init_prices), (thresh, c_pp),
+            fgrid_pack, pool_arrays, tl_arrays, notes, mult, (*cmfm_box, *ftff_box), d_pair, (thresh, c_pp),
         )
 
     cached_zero: tuple | None = None
-    if len(elig) < limit:
+    if len(elig) == 0:
         cached_zero = extract_at(0.0)
         if cached_zero[0].shape[0] == 0:
             return ExactFgSolve(all_fg, empty_out)
-        _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit)
+    if len(elig) < limit:
+        _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, max_rounds=3, n_centers=10)
+        if len(elig) < limit and cached_zero is None:
+            cached_zero = extract_at(0.0)
+            if cached_zero[0].shape[0] == 0:
+                return ExactFgSolve(all_fg, empty_out)
+    elif dual.seed_pool is not None:
+        _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, max_rounds=1, n_centers=6)
 
-    # Filter out items that cannot reach ANY surviving FG cell (e.g. `stat=999` items when `(160,160)` has `FG==Base`).
     fg_dual = dual
     if cached_zero is not None:
         filtered = _filter_fg_dual(dual, cached_zero[2], cached_zero[3])
@@ -1525,70 +1799,64 @@ def solve_fg_exact(
     (cost_e, cost_f, w_ov_m_ff, w_ov_m_ft), base_pincer = _init_pincer_dual(fg_dual, points, pp_box)
     base_lams, base_mus, base_ve, base_vf = base_pincer
 
-    def current_tk() -> float:
-        if len(elig) < limit:
-            return 0.0
-        return float(sorted((v[0] for v in elig.values()), reverse=True)[limit - 1]) - 1.0e-3
-
     def eval_fg_fresh(genomes: np.ndarray, max_phi: float) -> float:
-        fresh = _filter_fresh_eff(genomes, gear_rank, mini_sig, scored_eff)
-        if fresh.shape[0] == 0:
+        keep_idx, keep_ek = _fresh_eff_with_keys(genomes, gear_rank, mini_sig, scored_eff)
+        if not keep_idx:
             return 0.0
-        old_tk = current_tk()
-        _score_and_record_fg(fresh, evaluators, eff_tables, fg_state, int(old_tk) if old_tk > 0.0 else 0)
-        new_tk = current_tk()
+        old_tk = tk_box[0]
+        floor_i = int(old_tk + 0.5) if len(elig) >= limit else 0
+        _score_and_record_fg(genomes[keep_idx], evaluators, eff_tables, fg_state, floor_i, limit, keep_ek, inputs)
+        new_tk = tk_box[0]
         return max(0.0, (new_tk - old_tk) / max_phi) if new_tk > old_tk and max_phi > 0.0 else 0.0
 
-    base1 = float(selection.scores[0]) if selection.scores.shape[0] > 0 else 0.0
-    seed_ref = _fg_dual_ceiling(cached_zero[0], cached_zero[2], cached_zero[3], base_lams, base_ve, curves) if cached_zero is not None else base1
-    if seed_ref <= 0.0:
-        seed_ref = base1
     large_pool = _pool_cardinality(inputs.slot_count) > min(_PROBE_CHUNK, stream_chunk)
-    if len(elig) < limit and large_pool and cached_zero is not None:
-        _pincer_dual_seed(
-            seed_ref, cached_zero,
-            lambda surf, bx, th: pincer_scan(
-                tl_ctx, surf, (base_lams, base_mus, base_ve, base_vf, cost_e, cost_f), bx,
-                (th, c_pp, margin, mn[3], mn[4], w_ov_m_ff, w_ov_m_ft, False, False),
-            ),
-            fg_dual, points, pp_box, base_lams,
-            (
-                lambda arr: _score_and_record_fg(arr, evaluators, eff_tables, fg_state, 0),
-                lambda: _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit),
-                lambda: len(elig), limit,
-            ),
-        )
+    seed_ref = 0.0
+    if len(elig) < limit and large_pool:
+        base1 = float(selection.scores[0]) if selection.scores.shape[0] > 0 else 0.0
+        seed_ref = _fg_dual_ceiling(cached_zero[0], cached_zero[2], cached_zero[3], base_lams, base_ve, curves) if cached_zero is not None else base1
+        seed_ref = seed_ref if seed_ref > 0.0 else base1
+        if cached_zero is not None:
+            _pincer_dual_seed(
+                seed_ref, cached_zero,
+                lambda surf, bx, th: pincer_scan(
+                    tl_ctx, surf, (base_lams, base_mus, base_ve, base_vf, cost_e, cost_f), bx,
+                    (th, c_pp, margin, mn[3], mn[4], w_ov_m_ff, w_ov_m_ft, False, False, 4),
+                ),
+                fg_dual, points, pp_box, base_lams,
+                (
+                    lambda arr: _score_and_record_fg(arr, evaluators, eff_tables, fg_state, 0, limit),
+                    lambda: _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit),
+                    lambda: len(elig), limit,
+                ),
+            )
 
-    # Top-down exact slab descent when `< limit` eligible seeds exist on large pools; single exact solve otherwise.
     slabs = (
-        [current_tk()]
-        if (len(elig) >= limit or not large_pool)
+        [tk_box[0]] if (len(elig) >= limit or not large_pool)
         else ([seed_ref * f for f in (0.92, 0.80, 0.65, 0.45, 0.20) if seed_ref > 0.0] + [0.0])
     )
     for slab_t in slabs:
-        if len(elig) >= limit and current_tk() >= slab_t and slab_t > 0.0 and len(slabs) > 1:
+        if len(elig) >= limit and tk_box[0] >= slab_t and slab_t > 0.0 and len(slabs) > 1:
             break
-        eff_tk = lambda st=slab_t: max(st, current_tk())
+        eff_tk = lambda st=slab_t: max(st, tk_box[0])
         t_start = eff_tk()
-        sh_e0, sh_g0, u_mm0, fg_cmfm = cached_zero if (t_start == 0.0 and cached_zero is not None) else extract_at(t_start)
+        ext_pair = (np.ascontiguousarray(base_ve[:, GEM_BUDGET], dtype=np.float64), base_lams)
+        sh_e0, sh_g0, u_mm0, fg_cmfm = cached_zero if (t_start == 0.0 and cached_zero is not None) else extract_at(t_start, ext_pair)
         if sh_e0.shape[0] > 0:
-            def run_pincer(
-                surfaces: tuple,
-                dual4: tuple,
-                box: tuple[int, int, int, int],
-                flags: tuple[bool, bool],
-                d_bounds: tuple[float, int, int],
-                _tk=eff_tk,
-            ):
-                lams, mus, ve, vf = dual4
-                do_sub, want_alive = flags
-                sub_cpp, sub_mft, sub_mff = d_bounds
-                return pincer_scan(
-                    tl_ctx, surfaces, (lams, mus, ve, vf, cost_e, cost_f), box,
-                    (_tk(), sub_cpp, margin, sub_mft, sub_mff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive),
-                )
-            _solve_fg_region((sh_e0, sh_g0, u_mm0, fg_cmfm), fg_dual, base_pincer, curves, pp_box, (run_pincer, eff_tk, eval_fg_fresh), stream_chunk, 0)
-        if len(elig) >= limit and current_tk() >= slab_t:
+            reg_dual, reg_pincer, reg_pp = fg_dual, base_pincer, pp_box
+            reg_costs = (cost_e, cost_f, w_ov_m_ff, w_ov_m_ft)
+            if cached_zero is None:
+                filtered = _filter_fg_dual(fg_dual, u_mm0, fg_cmfm)
+                if filtered is None:
+                    continue
+                if filtered is not fg_dual:
+                    reg_dual = filtered
+                    reg_pp = (int(reg_dual.min_s[0]), int(reg_dual.max_s[0]))
+                    reg_costs, reg_pincer = _init_pincer_dual(reg_dual, points, reg_pp)
+            run_pincer = lambda surf, d4, bx, fl, db, _tk=eff_tk, _c=reg_costs: pincer_scan(
+                tl_ctx, surf, (*d4, _c[0], _c[1]), bx, (_tk(), db[0], margin, db[1], db[2], _c[2], _c[3], *fl),
+            )
+            _solve_fg_region((sh_e0, sh_g0, u_mm0, fg_cmfm), reg_dual, reg_pincer, curves, reg_pp, (run_pincer, eff_tk, eval_fg_fresh), stream_chunk, 0)
+        if len(elig) >= limit and tk_box[0] >= slab_t:
             break
 
     return ExactFgSolve(all_fg, _pack_outside_fg(elig, base_eff, limit))

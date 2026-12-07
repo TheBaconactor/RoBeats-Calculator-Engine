@@ -283,9 +283,14 @@ def _fg_all_cells_and_box(frontier_idx_by_stat, post_mask, pool_arrays, notes, m
             if fid >= 0:
                 f_cnt[fid] += 1
                 for j in range(n_j):
-                    rv = -prices[j, 3] * ft - prices[j, 4] * ff
-                    if rv > f_rel[fid, j]:
-                        f_rel[fid, j] = rv
+                    if ((ft <= 0 or ft >= MAX_STAT) and prices[j, 3] < 0.0) or (
+                        (ff <= 0 or ff >= MAX_STAT) and prices[j, 4] < 0.0
+                    ):
+                        f_rel[fid, j] = 1.0e18
+                    elif f_rel[fid, j] < 1.0e17:
+                        rv = -prices[j, 3] * ft - prices[j, 4] * ff
+                        if rv > f_rel[fid, j]:
+                            f_rel[fid, j] = rv
                 c_fid[n_cells], c_ft[n_cells], c_ff[n_cells] = fid, ft, ff
                 n_cells += 1
 
@@ -336,7 +341,15 @@ def _fg_all_cells_and_box(frontier_idx_by_stat, post_mask, pool_arrays, notes, m
                 sh = al * fever[fm1] + be
                 b_hi = 1.0e18
                 for j in range(n_j):
-                    bv = b_vr[b, j] - prices[j, 1] * cm - prices[j, 2] * fm
+                    if b_vr[b, j] >= 1.0e17:
+                        continue
+                    if ((cm <= 0 or cm1 >= MAX_STAT) and prices[j, 1] < 0.0) or (
+                        (fm <= 0 or fm1 >= MAX_STAT) and prices[j, 2] < 0.0
+                    ):
+                        continue
+                    cm_e = cm if prices[j, 1] >= 0.0 else cm1
+                    fm_e = fm if prices[j, 2] >= 0.0 else fm1
+                    bv = b_vr[b, j] - prices[j, 1] * cm_e - prices[j, 2] * fm_e
                     if bv < b_hi:
                         b_hi = bv
                 if b_hi * sh >= th:
@@ -369,15 +382,73 @@ def _grow_fg_cells(sh_e, sh_g, u_mm, n_u):
     return ne, ng, nm
 
 
+@jit(inline="always")
+def _fg_cell_tiles_box(eff_t, grt_t, base_pack, boxes_pack, mult, cell_dual, fg_ctx):
+    """Test 16x16 tiles for dual + k=0 Base dominance, expanding `t_box` with every surviving tile."""
+    ae, ee, fe, ge = eff_t
+    ag, eg, fg, gg = grt_t
+    ba, be, bf, bg, has_base = base_pack
+    box4, t_box = boxes_pack
+    min_cm, max_cm, min_fm, max_fm = box4
+    t_lo_cm, t_hi_cm, t_lo_fm, t_hi_fm = t_box
+    combo, fever = mult
+    cell_v, cell_ok, prices, n_j = cell_dual
+    threshold, c_pp, pos_c, margin = fg_ctx
+    ok_tile = False
+    for cc0 in range(min_cm, max_cm + 1, 16):
+        cc1 = min(cc0 + 15, max_cm)
+        c0v, c1v = combo[cc0], combo[cc1]
+        ac_t, bc_t = ae * c1v + fe, ee * c1v + ge
+        cg_n = c0v if pos_c else c1v
+        ag_n, bg_n = ag * cg_n + fg, eg * cg_n + gg
+        ba_t, bb_t = ba * c0v + bf, be * c0v + bg
+        for cf0 in range(min_fm, max_fm + 1, 16):
+            cf1 = min(cf0 + 15, max_fm)
+            if ok_tile and cc0 >= t_lo_cm and cc1 <= t_hi_cm and cf0 >= t_lo_fm and cf1 <= t_hi_fm:
+                continue
+            f0v, f1v = fever[cf0], fever[cf1]
+            phi_hi = ac_t * f1v + bc_t
+            fg_n = f0v if pos_c else f1v
+            c_psi_lo = c_pp * (ag_n * fg_n + bg_n)
+            rq = (threshold + c_psi_lo) / phi_hi
+            ok = True
+            t_b_hi = 1.0e30
+            for j in range(n_j):
+                if not cell_ok[j]:
+                    continue
+                if ((cc0 <= 0 or cc1 >= MAX_STAT) and prices[j, 1] < 0.0) or (
+                    (cf0 <= 0 or cf1 >= MAX_STAT) and prices[j, 2] < 0.0
+                ):
+                    continue
+                cc_e = cc0 if prices[j, 1] >= 0.0 else cc1
+                cf_e = cf0 if prices[j, 2] >= 0.0 else cf1
+                bv = cell_v[j] - prices[j, 1] * cc_e - prices[j, 2] * cf_e
+                if bv < rq:
+                    ok = False
+                    break
+                if bv < t_b_hi:
+                    t_b_hi = bv
+            if ok and has_base:
+                bp_lo = (ba_t * f0v + bb_t) * 0.999999
+                dk = phi_hi * 1.000001 - bp_lo
+                b_use = (t_b_hi + 0.1) if dk > 0.0 else max(0.0, rq - 0.1)
+                c_psi_s = c_psi_lo * (0.999999 if c_psi_lo >= 0.0 else 1.000001)
+                if dk * b_use - c_psi_s + margin <= 0.0:
+                    ok = False
+            if ok:
+                ok_tile = True
+                t_lo_cm, t_hi_cm = min(t_lo_cm, cc0), max(t_hi_cm, cc1)
+                t_lo_fm, t_hi_fm = min(t_lo_fm, cf0), max(t_hi_fm, cf1)
+                if t_lo_cm == min_cm and t_hi_cm == max_cm and t_lo_fm == min_fm and t_hi_fm == max_fm:
+                    return True, t_lo_cm, t_hi_cm, t_lo_fm, t_hi_fm
+    return ok_tile, t_lo_cm, t_hi_cm, t_lo_fm, t_hi_fm
+
+
 @jit(nopython=True, cache=True)
 def _extract_fg_pincer_cells(
     frontier_grid_pack, pool_arrays, tl_arrays, notes, multipliers, boxes, dual_base, fg_params
 ):
-    """Extract surviving exact-cell `(eff, great, [ft, ft, ff, ff])` FG entries for point-wise GPU Pincer scanning.
-
-    Applies exact post-gem `(ft, ff)` reachability masking, 16-bucket CM/FM box tightening, per-frontier dual
-    screening, per-cell same-cell Base dominance, and stride-16 dual tile filtering.
-    """
+    """Extract surviving exact-cell `(eff, great, [ft, ft, ff, ff])` FG entries and tightened surviving tile box."""
     frontier_idx_by_stat, post_mask = frontier_grid_pack
     f_offsets, f_lengths, pattern_ids, pattern_words, counts, head_coeffs = pool_arrays
     tl_off, tl_cnt, tl_bf, tl_bn, tl_hc = tl_arrays
@@ -386,8 +457,7 @@ def _extract_fg_pincer_cells(
     _c0, _c1, _f0, _f1, min_ft, max_ft, min_ff, max_ff = boxes
     values, prices = dual_base
     threshold, c_pp = fg_params
-    n_f, n_j = f_offsets.shape[0], values.shape[0]
-    pos_c = c_pp >= 0.0
+    n_f, n_j, pos_c = f_offsets.shape[0], values.shape[0], c_pp >= 0.0
     margin = float(head_len + body_total) + 4.0
 
     f_cnt, f_rel, f_max_bf, (fc_start, fc_ft, fc_ff), box4 = _fg_all_cells_and_box(
@@ -403,34 +473,36 @@ def _extract_fg_pincer_cells(
     c_max, f_max = corners[1], corners[3]
     pat_has_g, head_gc = _pattern_head_greats(pattern_words, head_len)
 
-    # Precompute exact per-cell Base best 4-corners over reachable [min_ft..max_ft] x [min_ff..max_ff].
     base4 = np.full((MAX_STAT + 1, MAX_STAT + 1, 4), -1.0, dtype=np.float64)
+    base_sh = np.zeros((MAX_STAT + 1, MAX_STAT + 1, 4), dtype=np.float64)
     tmp = np.empty(4, dtype=np.float64)
     for ft in range(min_ft, max_ft + 1):
         for ff in range(min_ff, max_ff + 1):
+            if not post_mask[ft, ff] or frontier_idx_by_stat[ft, ff] < 0:
+                continue
             off, cnt = tl_off[ft, ff], tl_cnt[ft, ff]
             best_c3 = -1.0
             for k in range(off, off + cnt):
                 rf, rn = tl_hc[k, 3] * 0.01, tl_hc[k, 2] * 0.01
-                _fill_corners(
-                    float(tl_bf[k]) + rf, float(tl_bn[k]) + rn,
-                    float(tl_hc[k, 1]) - rf, float(tl_hc[k, 0]) - rn, corners, tmp,
-                )
+                ba, be = float(tl_bf[k]) + rf, float(tl_bn[k]) + rn
+                bf_c, bg_c = float(tl_hc[k, 1]) - rf, float(tl_hc[k, 0]) - rn
+                _fill_corners(ba, be, bf_c, bg_c, corners, tmp)
                 if tmp[3] > best_c3:
                     best_c3 = tmp[3]
                     base4[ft, ff, :] = tmp
+                    base_sh[ft, ff, 0], base_sh[ft, ff, 1], base_sh[ft, ff, 2], base_sh[ft, ff, 3] = ba, be, bf_c, bg_c
 
-    cap = 4096
-    sh_eff = np.empty((cap, 4), dtype=np.float64)
-    sh_g = np.empty((cap, 4), dtype=np.float64)
-    u_mm = np.empty((cap, 4), dtype=np.int32)
+    sh_eff = np.empty((4096, 4), dtype=np.float64)
+    sh_g = np.empty((4096, 4), dtype=np.float64)
+    u_mm = np.empty((4096, 4), dtype=np.int32)
     n_u = 0
-
+    t_lo_cm, t_hi_cm, t_lo_fm, t_hi_fm = MAX_STAT, -1, MAX_STAT, -1
     s_head = head_len * (head_len + 1) / 200.0
     f_h = float(head_len) - s_head
-    fid_v = np.empty(n_j, dtype=np.float64)
     cell_v = np.empty(n_j, dtype=np.float64)
+    cell_ok = np.empty(n_j, dtype=np.bool_)
     up_tmp, uq_tmp = np.empty(4, dtype=np.float64), np.empty(4, dtype=np.float64)
+    fg_ctx = (threshold, c_pp, pos_c, margin)
 
     for fid in range(n_f):
         c0, c1 = fc_start[fid], fc_start[fid + 1]
@@ -438,9 +510,15 @@ def _extract_fg_pincer_cells(
             continue
         b_fid = 1.0e30
         for j in range(n_j):
-            fv_j = values[j] + f_rel[fid, j]
-            fid_v[j] = fv_j
-            bv = fv_j - prices[j, 1] * min_cm - prices[j, 2] * min_fm
+            if f_rel[fid, j] >= 1.0e17:
+                continue
+            if ((min_cm <= 0 or max_cm >= MAX_STAT) and prices[j, 1] < 0.0) or (
+                (min_fm <= 0 or max_fm >= MAX_STAT) and prices[j, 2] < 0.0
+            ):
+                continue
+            cm_e = min_cm if prices[j, 1] >= 0.0 else max_cm
+            fm_e = min_fm if prices[j, 2] >= 0.0 else max_fm
+            bv = values[j] + f_rel[fid, j] - prices[j, 1] * cm_e - prices[j, 2] * fm_e
             if bv < b_fid:
                 b_fid = bv
         if b_fid <= 0.0:
@@ -470,38 +548,36 @@ def _extract_fg_pincer_cells(
                 ft, ff = fc_ft[ci], fc_ff[ci]
                 b_cell = 1.0e30
                 for j in range(n_j):
+                    v_ok = not (
+                        ((ft <= 0 or ft >= MAX_STAT) and prices[j, 3] < 0.0)
+                        or ((ff <= 0 or ff >= MAX_STAT) and prices[j, 4] < 0.0)
+                    )
+                    cell_ok[j] = v_ok
+                    if not v_ok:
+                        continue
                     cv_j = values[j] - prices[j, 3] * ft - prices[j, 4] * ff
                     cell_v[j] = cv_j
-                    bv = cv_j - prices[j, 1] * min_cm - prices[j, 2] * min_fm
+                    if ((min_cm <= 0 or max_cm >= MAX_STAT) and prices[j, 1] < 0.0) or (
+                        (min_fm <= 0 or max_fm >= MAX_STAT) and prices[j, 2] < 0.0
+                    ):
+                        continue
+                    cm_e = min_cm if prices[j, 1] >= 0.0 else max_cm
+                    fm_e = min_fm if prices[j, 2] >= 0.0 else max_fm
+                    bv = cv_j - prices[j, 1] * cm_e - prices[j, 2] * fm_e
                     if bv < b_cell:
                         b_cell = bv
                 if req_all > b_cell:
                     continue
                 bp4 = base4[ft, ff]
-                if bp4[3] > 0.0 and _base_beats_fg(bp4, up_tmp, uq_tmp, req_all, b_cell, margin):
+                has_base = bp4[3] > 0.0
+                if has_base and _base_beats_fg(bp4, up_tmp, uq_tmp, req_all, b_cell, margin):
                     continue
-                ok_tile = False
-                for cc0 in range(min_cm, max_cm + 1, 16):
-                    cc1 = min(cc0 + 15, max_cm)
-                    c1v = combo[cc1]
-                    ac_t, bc_t = ae * c1v + fe, ee * c1v + ge
-                    cg_n = combo[cc0] if pos_c else c1v
-                    ag_n, bg_n = ag * cg_n + fg, eg * cg_n + gg
-                    for cf0 in range(min_fm, max_fm + 1, 16):
-                        cf1 = min(cf0 + 15, max_fm)
-                        f1v = fever[cf1]
-                        fg_n = fever[cf0] if pos_c else f1v
-                        rq = (threshold + c_pp * (ag_n * fg_n + bg_n)) / (ac_t * f1v + bc_t)
-                        ok = True
-                        for j in range(n_j):
-                            if cell_v[j] - prices[j, 1] * cc0 - prices[j, 2] * cf0 < rq:
-                                ok = False
-                                break
-                        if ok:
-                            ok_tile = True
-                            break
-                    if ok_tile:
-                        break
+                bpack = (base_sh[ft, ff, 0], base_sh[ft, ff, 1], base_sh[ft, ff, 2], base_sh[ft, ff, 3], has_base)
+                ok_tile, t_lo_cm, t_hi_cm, t_lo_fm, t_hi_fm = _fg_cell_tiles_box(
+                    (ae, ee, fe, ge), (ag, eg, fg, gg), bpack,
+                    (box4, (t_lo_cm, t_hi_cm, t_lo_fm, t_hi_fm)),
+                    multipliers, (cell_v, cell_ok, prices, n_j), fg_ctx,
+                )
                 if not ok_tile:
                     continue
                 if n_u == sh_eff.shape[0]:
@@ -511,7 +587,8 @@ def _extract_fg_pincer_cells(
                 u_mm[n_u, 0], u_mm[n_u, 1], u_mm[n_u, 2], u_mm[n_u, 3] = ft, ft, ff, ff
                 n_u += 1
 
-    return sh_eff[:n_u], sh_g[:n_u], u_mm[:n_u], box4
+    out_box = (t_lo_cm, t_hi_cm, t_lo_fm, t_hi_fm) if n_u > 0 else (MAX_STAT, -1, MAX_STAT, -1)
+    return sh_eff[:n_u], sh_g[:n_u], u_mm[:n_u], out_box
 
 
 # --- 2. Priced Loadout Space, 5-Price Dual, and 10-Price Gem-Capped Pincer Dual -------------------------------
@@ -1001,6 +1078,50 @@ def _tighten_box_2d(vr_max, prices, max_shape, multipliers, box4, num_floor):
                 lo_cm, hi_cm = min(lo_cm, cm), max(hi_cm, cm)
                 lo_fm, hi_fm = min(lo_fm, fm), max(hi_fm, fm)
     return lo_cm, hi_cm, lo_fm, hi_fm
+
+
+@jit(nopython=True, cache=True)
+def _fg_dual_ceiling_jit(sh_e, u_mm, box4, lams_nn, ve_nn, combo, fever):
+    """Fast scale-invariant upper bound on FG #1 in the filtered FG space (immune to eliminated custom-item outliers)."""
+    n_u = sh_e.shape[0]
+    n_j = lams_nn.shape[0]
+    min_cm, max_cm, min_fm, max_fm = box4
+    if n_u == 0 or n_j == 0 or min_cm > max_cm or min_fm > max_fm:
+        return 0.0
+    cm_pts = np.empty(5, dtype=np.int32)
+    fm_pts = np.empty(5, dtype=np.int32)
+    for k in range(5):
+        cm_pts[k] = min_cm + ((max_cm - min_cm) * k) // 4
+        fm_pts[k] = min_fm + ((max_fm - min_fm) * k) // 4
+    best = 0.0
+    for u in range(n_u):
+        a, e, f, g = sh_e[u, 0], sh_e[u, 1], sh_e[u, 2], sh_e[u, 3]
+        ft_f, ff_f = float(u_mm[u, 0]), float(u_mm[u, 2])
+        for ci in range(5):
+            if ci > 0 and cm_pts[ci] == cm_pts[ci - 1]:
+                continue
+            cm = cm_pts[ci]
+            c = combo[cm]
+            al, be = a * c + f, e * c + g
+            for fi in range(5):
+                if fi > 0 and fm_pts[fi] == fm_pts[fi - 1]:
+                    continue
+                fm = fm_pts[fi]
+                b_u = 1.0e30
+                for j in range(n_j):
+                    bv = (
+                        ve_nn[j]
+                        - lams_nn[j, 1] * cm
+                        - lams_nn[j, 2] * fm
+                        - lams_nn[j, 3] * ft_f
+                        - lams_nn[j, 4] * ff_f
+                    )
+                    if bv < b_u:
+                        b_u = bv
+                sc = b_u * (al * fever[fm] + be)
+                if sc > best:
+                    best = sc
+    return best
 
 
 def _seed_dual_vertices(space: tuple, orig_ids: np.ndarray, points: np.ndarray, pp_box: tuple[int, int]):

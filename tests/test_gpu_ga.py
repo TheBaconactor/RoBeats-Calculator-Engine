@@ -152,7 +152,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     cost_e[k_max + 1], cost_e[k_max + 2] = k_st * 12.0, k_st * 12.0
     cost_f[k_max + 1], cost_f[k_max + 2] = k_st * 15.0, k_st * 15.0
     box = (20, 160, 20, 160)
-    params = (40_000.0, 120.0, 64.0, 0, 0, 6.0, 6.0, True, True)
+    params = (40_000.0, 120.0, 64.0, 0, 0, 6.0, 6.0, True, True, 1)
 
     cpu_pincer = cpu_voronoi_pincer_scanner(curves, payload)
     c_sl, _cwpt, _cwpre, _cwk, c_cp, c_pmn, c_box, c_alive, (cb_sl, cb_cp, cb_mn, cb_pmn) = cpu_pincer(
@@ -179,6 +179,16 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     assert np.all(gb_cp[active_b] >= cb_cp[active_b])
     assert np.all(gb_mn[active_b] <= cb_mn[active_b])
     assert np.all(gb_pmn[active_b] <= cb_pmn[active_b])
+
+    # Sound tile-compacting coarse stride (`stride=4, do_sub=False`) must also enclose exact CPU `c_alive` and `c_box`.
+    params_s4 = (*params[:7], False, True, 4)
+    _s4_sl, _s4_wpt, _s4_wpre, _s4_wk, _s4_cp, _s4_pmn, g4_box, g4_alive, g4_subs = ga.voronoi_pincer_scan(
+        (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params_s4, lambda: False
+    )
+    assert g4_subs is None
+    assert np.all(g4_alive[c_alive]), "coarse stride=4 tile compaction must never drop a CPU-surviving surface"
+    assert g4_box[0] <= c_box[0] and g4_box[1] >= c_box[1]
+    assert g4_box[2] <= c_box[2] and g4_box[3] >= c_box[3]
 
 
 def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():

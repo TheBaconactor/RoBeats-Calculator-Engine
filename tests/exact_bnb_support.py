@@ -435,7 +435,7 @@ def cpu_voronoi_pincer_scanner(curves: StatCurves, payload: TimelineFrontierGrid
 
     def scan(_tl_ctx, surfaces, dual_tables, box, params):
         eff, grt, mm = surfaces
-        threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive = params
+        threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive, _stride = params
         v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn = _cpu_pincer_ref(
             eff, grt, mm, dp_pack, dual_tables, multipliers, box,
             (float(threshold), float(c_pp), float(margin), int(min_ft), int(min_ff), float(w_ov_m_ff), float(w_ov_m_ft), bool(do_sub)),

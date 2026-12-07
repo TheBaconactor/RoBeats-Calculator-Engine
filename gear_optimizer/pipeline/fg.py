@@ -66,13 +66,12 @@ def fg_turn(
     inputs = song.gpu_inputs
     timed, curves = inputs.timed_song, inputs.curves
     fg_scoring_bundle = song.runtime.fg.fg_response_scoring_bundle
-
-    fg_rows = evaluate_fg(selection.base_stats, selection.scores.astype(np.int64) + 1)
     tl_payload = payload if payload is not None else build_or_load_timeline_frontier_payload(timed, curves).payload
+
     fg_exact = solve_fg_exact(
         inputs,
         selection,
-        fg_rows,
+        None,
         (fg_scoring_bundle, tl_payload),
         limit=LOADOUTS_PER_SONG_LIMIT,
         context=(dual, pincer_scan, evaluate_batch, evaluate_fg),

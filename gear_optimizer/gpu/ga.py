@@ -38,6 +38,7 @@ from .scoring import gpu_color_flags
 
 _BATCH_GENOMES = MAX_GENOMES
 _DUMMY_F32_2D = np.zeros((1, 4), dtype=np.float32)
+_DUMMY_I32_1D = np.zeros(1, dtype=np.int32)
 _DUMMY_I32_2D = np.zeros((1, 1), dtype=np.int32)
 
 
@@ -246,7 +247,7 @@ def voronoi_pincer_scan(
     surfaces: tuple[np.ndarray, np.ndarray, np.ndarray],
     dual_tables: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     box: tuple[int, int, int, int],
-    params: tuple[float, float, float, int, int, float, float, bool, bool],
+    params: tuple[float, float, float, int, int, float, float, bool, bool, int],
     abort_requested: Callable[[], bool],
 ) -> tuple:
     """Run exact point-wise GPU FG Pincer Voronoi scan (Step-Up + Step-Down Base dominance + 10-price dual)."""
@@ -254,7 +255,7 @@ def voronoi_pincer_scan(
     eff_arr, great_arr, mm_arr = surfaces
     lams, mus, v_elem, v_free, cost_e, cost_f = dual_tables
     min_cm, max_cm, min_fm, max_fm = box
-    threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive = params
+    threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive, stride = params
     n_u, n_j = eff_arr.shape[0], lams.shape[0]
     if n_j > MAX_VORONOI_VERTICES:
         raise ValueError(f"voronoi_pincer_scan supports at most {MAX_VORONOI_VERTICES} vertices, got {n_j}")
@@ -262,6 +263,8 @@ def voronoi_pincer_scan(
         raise RuntimeError("GpuExecutor aborted: before voronoi_pincer_scan")
 
     do_sub_i = 1 if do_sub else 0
+    need_pre_i = 1 if (do_sub or bool(np.any(mus != 0.0))) else 0
+    stride_i = max(1, int(stride))
     cm_step = max(1, (max_cm - min_cm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
     fm_step = max(1, (max_fm - min_fm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
     lams32 = np.ascontiguousarray(lams, dtype=np.float32)
@@ -274,9 +277,9 @@ def voronoi_pincer_scan(
     def run():
         device.ensure_ready()
         device.ensure_pincer_base_dp(tl_key, tl_payload)
-        kernels.voronoi_reset_kernel(n_j, do_sub_i)
-        kernels.upload_pincer_dual_kernel(n_j, lams32, mus32, ve32, vf32, ce32, cf32)
+        kernels.pincer_prep_kernel(n_j, do_sub_i, lams32, mus32, ve32, vf32, ce32, cf32)
         alive = np.empty(n_u, dtype=np.int32) if want_alive else None
+        last_off, last_cnt = 0, 0
         for off in range(0, n_u, MAX_VORONOI_SURFACES):
             if abort_requested():
                 raise RuntimeError(f"GpuExecutor aborted: voronoi_pincer_scan chunk {off}")
@@ -292,21 +295,44 @@ def voronoi_pincer_scan(
                 threshold=float(threshold), c_pp=float(c_pp), margin=float(margin),
                 w_ov_minus_ff=float(w_ov_m_ff), w_ov_minus_ft=float(w_ov_m_ft),
                 w_ov_minus_ff_pos=float(max(0.0, w_ov_m_ff)), w_ov_minus_ft_pos=float(max(0.0, w_ov_m_ft)),
-                do_sub=do_sub_i, cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
+                do_sub=do_sub_i, need_pre=need_pre_i, stride=stride_i,
+                cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
             )
             kernels.voronoi_pincer_chunk_kernel(spec)
-            if alive is not None:
+            last_off, last_cnt = off, cnt
+            if alive is not None and off + cnt < n_u:
                 chunk_alive = np.empty(cnt, dtype=np.int32)
                 kernels.read_voronoi_alive_kernel(cnt, chunk_alive)
                 alive[off : off + cnt] = chunk_alive
-        sl_f, wpt, cp, sbox, base_subs = _read_voronoi_tables(n_j, do_sub)
-        wpre = np.empty((n_j, 2), dtype=np.int32)
-        wk = np.empty((n_j, 2), dtype=np.int32)
-        v_pmn = np.empty((n_j, 2), dtype=np.int32)
-        b_pmn = np.empty((n_j * VORONOI_SUB_BINS, 2), dtype=np.int32) if do_sub else _DUMMY_I32_2D
-        kernels.read_pincer_pre_kernel(n_j, do_sub_i, wpre, wk, v_pmn, b_pmn)
-        subs = (*base_subs, b_pmn) if base_subs is not None else None
-        return sl_f, wpt, wpre, wk, cp, v_pmn, sbox, (alive != 0 if alive is not None else None), subs
+        sl_i = np.empty((n_j, n_j), dtype=np.int32)
+        v_meta = np.empty((n_j, 14), dtype=np.int32)
+        bx = np.empty(4, dtype=np.int32)
+        tot_b = n_j * VORONOI_SUB_BINS
+        b_sl_i = np.empty((tot_b, n_j), dtype=np.int32) if do_sub else _DUMMY_I32_2D
+        b_meta = np.empty((tot_b, 11), dtype=np.int32) if do_sub else _DUMMY_I32_2D
+        fuse_alive = last_cnt if (alive is not None and last_cnt > 0) else 0
+        tail_alive = np.empty(fuse_alive, dtype=np.int32) if fuse_alive > 0 else _DUMMY_I32_1D
+        kernels.read_pincer_kernel(
+            ti.Vector([n_j, do_sub_i, fuse_alive, 0]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive
+        )
+        if fuse_alive > 0 and alive is not None:
+            alive[last_off : last_off + fuse_alive] = tail_alive
+        subs = (
+            (_decode_voronoi_slacks(b_sl_i), b_meta[:, :5].copy(), b_meta[:, 5:9].copy(), b_meta[:, 9:11].copy())
+            if do_sub
+            else None
+        )
+        return (
+            _decode_voronoi_slacks(sl_i),
+            v_meta[:, 0:3].copy(),
+            v_meta[:, 3:5].copy(),
+            v_meta[:, 5:7].copy(),
+            v_meta[:, 7:12].copy(),
+            v_meta[:, 12:14].copy(),
+            (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3])),
+            (alive != 0 if alive is not None else None),
+            subs,
+        )
 
     return device.with_vulkan_retry(run)
 
@@ -400,7 +426,7 @@ def warmup() -> None:
             np.zeros((fields.VORONOI_PINCER_COST_ROWS, fields.VORONOI_PINCER_K + 1), dtype=np.float64),
         ),
         (0, 10, 0, 10),
-        (1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, True, True),
+        (1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, True, True, 1),
         lambda: False,
     )
     fg_scoring.eval_fg_batch(

@@ -20,7 +20,7 @@ GA_WINNER_COLS = 6  # score + 1 (0: none), FT/FF combo, PP, CM, FM and element g
 GA_RESULT_COLS = 7  # score, FT, FF, PP, CM, FM and element gems
 
 # Dual-ceiling Voronoi + 8x8 sub-box + FG Pincer scan tables (Base and FG).
-MAX_VORONOI_SURFACES = 16384
+MAX_VORONOI_SURFACES = 32768
 MAX_VORONOI_VERTICES = 32
 VORONOI_SUB_SIDE = 8
 VORONOI_SUB_BINS = VORONOI_SUB_SIDE * VORONOI_SUB_SIDE
@@ -127,6 +127,9 @@ _FIELDS = {
     "vor_base_up": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
     "vor_base_ft": (ti.f32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1), 4),
     "vor_base_ff": (ti.f32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1), 4),
+    "vor_sd_ff_ub": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
+    "vor_sd_ft_ub": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
+    "vor_su_ub": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
     "vor_v_sl": (ti.i32, (MAX_VORONOI_VERTICES, MAX_VORONOI_VERTICES)),
     "vor_v_wsl": (ti.i32, MAX_VORONOI_VERTICES),
     "vor_v_wpt": (ti.i32, MAX_VORONOI_VERTICES, 3),
@@ -142,6 +145,7 @@ _FIELDS = {
     # Song-level and batch-level GPU FG exact gem scorer tables.
     "fg_meta": (ti.i32, 4),  # head_len, body_total, n_frontiers, n_surfaces
     "fg_song_totals": (ti.f32, 2),  # s_ae, s_fg
+    "fg_row_totals": (ti.f32, (GRID_SIZE, 2)),
     "fg_frontier_idx": (ti.i32, (GRID_SIZE, GRID_SIZE)),
     "fg_cell_a": (ti.f32, (GRID_SIZE, GRID_SIZE)),
     "fg_cell_f": (ti.f32, (GRID_SIZE, GRID_SIZE)),

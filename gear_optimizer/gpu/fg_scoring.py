@@ -8,7 +8,7 @@ against a song's resident `FgResponseFrontierScoringBundle` in full GPU parallel
      per-cell `reference_bound` compaction into `fg_work_items`.
   4. `fg_score_work_kernel` (1 GPU thread per surviving cell): O(1) Great-loss surface rejection + 2-level 8x8 -> 4x2 tiled
      `(CM, FM)` search with Great-loss pruning and exact float64 per-note floors (`_score_note`).
-  5. `fg_reduce_winners_kernel` + `fg_write_winners_kernel`: race-free deterministic winner reduction in triangular `(a, b)` order.
+  5. `fg_finish_winners_kernel`: fused deterministic winner reduction and host readback in triangular `(a, b)` order.
 """
 
 from collections.abc import Callable
@@ -156,33 +156,39 @@ def upload_fg_bundle_kernel(
 
 @ti.kernel
 def upload_fg_grid_bounds_kernel():
-    """Populate per-cell `(a, f)`, song totals `(s_ae, s_fg)`, and 2D prefix maxima `(pref_a, pref_f)` on GPU."""
-    for x, y in ti.ndrange(GRID_SIZE, GRID_SIZE):
-        f = fields.fg_frontier_idx[x, y]
-        a, fv = ti.f32(0.0), ti.f32(0.0)
-        if f >= 0:
-            sh = fields.fg_f_shape[f]
-            a, fv = sh[0], sh[2]
-        fields.fg_cell_a[x, y] = a
-        fields.fg_cell_f[x, y] = fv
+    """Populate per-cell `(a, f)`, song totals `(s_ae, s_fg)`, and 2D prefix maxima `(pref_a, pref_f)` in parallel."""
+    for x in range(GRID_SIZE):
+        row_ae, row_fg = ti.f32(0.0), ti.f32(0.0)
+        pa, pf = ti.f32(0.0), ti.f32(0.0)
+        for y in range(GRID_SIZE):
+            f = fields.fg_frontier_idx[x, y]
+            a, fv = ti.f32(0.0), ti.f32(0.0)
+            if f >= 0:
+                sh = fields.fg_f_shape[f]
+                a, fv = sh[0], sh[2]
+                row_ae = ti.max(row_ae, sh[0] + sh[1])
+                row_fg = ti.max(row_fg, sh[2] + sh[3])
+            fields.fg_cell_a[x, y] = a
+            fields.fg_cell_f[x, y] = fv
+            pa = ti.max(pa, a)
+            pf = ti.max(pf, fv)
+            fields.fg_pref_a[x, y] = pa
+            fields.fg_pref_f[x, y] = pf
+        fields.fg_row_totals[x, 0] = row_ae
+        fields.fg_row_totals[x, 1] = row_fg
+    for y in range(GRID_SIZE):
+        pa = fields.fg_pref_a[0, y]
+        pf = fields.fg_pref_f[0, y]
+        for x in range(1, GRID_SIZE):
+            pa = ti.max(pa, fields.fg_pref_a[x, y])
+            pf = ti.max(pf, fields.fg_pref_f[x, y])
+            fields.fg_pref_a[x, y] = pa
+            fields.fg_pref_f[x, y] = pf
     for _ in range(1):
         s_ae, s_fg = ti.f32(0.0), ti.f32(0.0)
         for x in range(GRID_SIZE):
-            for y in range(GRID_SIZE):
-                f = fields.fg_frontier_idx[x, y]
-                if f >= 0:
-                    sh = fields.fg_f_shape[f]
-                    s_ae = ti.max(s_ae, sh[0] + sh[1])
-                    s_fg = ti.max(s_fg, sh[2] + sh[3])
-                pa, pf = fields.fg_cell_a[x, y], fields.fg_cell_f[x, y]
-                if x > 0:
-                    pa = ti.max(pa, fields.fg_pref_a[x - 1, y])
-                    pf = ti.max(pf, fields.fg_pref_f[x - 1, y])
-                if y > 0:
-                    pa = ti.max(pa, fields.fg_pref_a[x, y - 1])
-                    pf = ti.max(pf, fields.fg_pref_f[x, y - 1])
-                fields.fg_pref_a[x, y] = pa
-                fields.fg_pref_f[x, y] = pf
+            s_ae = ti.max(s_ae, fields.fg_row_totals[x, 0])
+            s_fg = ti.max(s_fg, fields.fg_row_totals[x, 1])
         fields.fg_song_totals[0] = s_ae
         fields.fg_song_totals[1] = s_fg
 
@@ -720,19 +726,14 @@ def fg_score_work_kernel(
 
 
 @ti.kernel
-def fg_reduce_winners_kernel(w_cnt: ti.i32):
-    """Pass 1 of race-free deterministic winner reduction: find minimum triangular tie key among top-scoring cells."""
+def fg_finish_winners_kernel(w_cnt: ti.i32, n_batch: ti.i32, out_win: _I32_2D):
+    """Fused deterministic winner reduction + readback in one GPU launch."""
     for w in range(w_cnt):
         res = fields.fg_work_res[w]
         if res[0] >= 0:
             c = fields.fg_work_items[w][0]
             if res[0] == fields.fg_best_score[c]:
                 ti.atomic_min(fields.fg_win_tie[c], res[3])
-
-
-@ti.kernel
-def fg_write_winners_kernel(w_cnt: ti.i32):
-    """Pass 2 of deterministic reduction: unique winning cell per loadout writes `[score, ls, pp, cm, fm, a, b, fid]`."""
     for w in range(w_cnt):
         res = fields.fg_work_res[w]
         if res[0] >= 0:
@@ -748,10 +749,6 @@ def fg_write_winners_kernel(w_cnt: ti.i32):
                 fields.fg_out_win[c, 5] = it[1]
                 fields.fg_out_win[c, 6] = it[2]
                 fields.fg_out_win[c, 7] = it[3]
-
-
-@ti.kernel
-def read_fg_winners_kernel(n_batch: ti.i32, out_win: _I32_2D):
     for c, d in ti.ndrange(n_batch, 8):
         out_win[c, d] = fields.fg_out_win[c, d]
 
@@ -836,7 +833,7 @@ def _run_fg_chunk(
         fg_seed_loadouts_kernel(0, spec, gpu_flags, surf_buf, pw_buf, pm_buf)
     fg_collect_cells_kernel(spec)
     w_cnt = int(fields.fg_work_count[0])
-    if not has_unfloored and w_cnt > 16 * n:
+    if not has_unfloored and w_cnt > max(2048, 16 * n):
         fg_seed_loadouts_kernel(1, spec, gpu_flags, surf_buf, pw_buf, pm_buf)
         seeded = True
         fg_collect_cells_kernel(spec)
@@ -852,10 +849,9 @@ def _run_fg_chunk(
     out = np.full((n, 8), -1, dtype=np.int32)
     if w_cnt > 0:
         fg_score_work_kernel(w_cnt, spec, gpu_flags, surf_buf, pw_buf, pm_buf)
-        fg_reduce_winners_kernel(w_cnt)
-        fg_write_winners_kernel(w_cnt)
-    if w_cnt > 0 or seeded:
-        read_fg_winners_kernel(n, out)
+        fg_finish_winners_kernel(w_cnt, n, out)
+    elif seeded:
+        fg_finish_winners_kernel(0, n, out)
     return out
 
 
@@ -918,13 +914,18 @@ def eval_fg_batch(
     rows = device.with_vulkan_retry(run)
     pool = scoring_bundle.pool
     out: dict[tuple[int, ...], GemWinner] = {}
+    win_idx = np.flatnonzero((rows[:, 0] >= 0) & ((uniq_floors < 0) | (rows[:, 0] >= uniq_floors)))
+    if win_idx.size == 0:
+        return out
     keys_list = list(pos_of)
-    for idx in np.flatnonzero(rows[:, 0] >= 0).tolist():
-        sc, ls, g_pp, g_cm, g_fm, a, b, fid = rows[idx].tolist()
-        if uniq_floors[idx] >= 0 and sc < int(uniq_floors[idx]):
-            continue
+    win_rows = rows[win_idx]
+    surf_rows = pool.frontier_offsets[win_rows[:, 7]] + win_rows[:, 1]
+    pids = pool.pattern_ids[surf_rows]
+    pw_list = pool.pattern_words[pids].tolist()
+    cnt_list = pool.counts[surf_rows].tolist()
+    for i, idx in enumerate(win_idx.tolist()):
+        sc, ls, g_pp, g_cm, g_fm, a, b, _fid = win_rows[i].tolist()
         r_bud = budget - a - b
-        surf_row = int(pool.frontier_offsets[fid]) + ls
         key = keys_list[idx]
         out[key] = GemWinner(
             ft=a,
@@ -932,6 +933,6 @@ def eval_fg_batch(
             ft_stat=min(max(key[5] + a * STAT_GEM_GAIN_FEVER, 0), MAX_STAT),
             ff_stat=min(max(key[6] + b * STAT_GEM_GAIN_FEVER, 0), MAX_STAT),
             inner_row=(sc, ls, g_pp, g_cm, g_fm, r_bud - g_pp - g_cm - g_fm),
-            surface=tuple(int(v) for v in (*pool.pattern_words[pool.pattern_ids[surf_row]], *pool.counts[surf_row])),
+            surface=(*pw_list[i], *cnt_list[i]),
         )
     return out
