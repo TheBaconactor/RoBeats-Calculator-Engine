@@ -545,21 +545,20 @@ def _expand_centers_1swap(c_start: ti.i32, c_end: ti.i32):
                         ms = _sort3_i32(fields.swap_centers[c, 6], fields.swap_centers[c, 7], fields.swap_centers[c, 8])
                         fields.population_indices[row, 6], fields.population_indices[row, 7], fields.population_indices[row, 8] = ms[0], ms[1], ms[2]
         m_st, m_cnt = fields.slot_start[6], fields.slot_count[6]
-        if m_cnt >= 3:
-            m0, m1, m2 = fields.swap_centers[c, 6], fields.swap_centers[c, 7], fields.swap_centers[c, 8]
-            for k in range(m_cnt):
-                item_id = m_st + k
-                if item_id != m0 and item_id != m1 and item_id != m2:
-                    for ms_idx in ti.static(range(3)):
-                        row = ti.atomic_add(fields.swap_count[0], 1)
-                        if row < MAX_GENOMES:
-                            for j in ti.static(range(6)):
-                                fields.population_indices[row, j] = fields.swap_centers[c, j]
-                            a = item_id if ms_idx == 0 else m0
-                            b = item_id if ms_idx == 1 else m1
-                            d = item_id if ms_idx == 2 else m2
-                            ms = _sort3_i32(a, b, d)
-                            fields.population_indices[row, 6], fields.population_indices[row, 7], fields.population_indices[row, 8] = ms[0], ms[1], ms[2]
+        m0, m1, m2 = fields.swap_centers[c, 6], fields.swap_centers[c, 7], fields.swap_centers[c, 8]
+        for k in range(m_cnt):
+            item_id = m_st + k
+            if item_id != m0 and item_id != m1 and item_id != m2:
+                for ms_idx in ti.static(range(3)):
+                    row = ti.atomic_add(fields.swap_count[0], 1)
+                    if row < MAX_GENOMES:
+                        for j in ti.static(range(6)):
+                            fields.population_indices[row, j] = fields.swap_centers[c, j]
+                        a = item_id if ms_idx == 0 else m0
+                        b = item_id if ms_idx == 1 else m1
+                        d = item_id if ms_idx == 2 else m2
+                        ms = _sort3_i32(a, b, d)
+                        fields.population_indices[row, 6], fields.population_indices[row, 7], fields.population_indices[row, 8] = ms[0], ms[1], ms[2]
 
 
 @ti.func

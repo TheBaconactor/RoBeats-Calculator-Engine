@@ -3,7 +3,9 @@
 Every mini ascends at level 10. The in-game fixtures below (issue #127) pin the two-component model.
 """
 
-from gear_optimizer.data.game_export import load_catalog
+import pytest
+
+from gear_optimizer.data.game_export import Catalog, custom_catalog, load_catalog
 from gear_optimizer.gamedata import ascended_mini_stats, ascension_element_bonus, song_minis
 from gear_optimizer.pipeline.pools import initialize_pools
 from gear_optimizer.settings import paths
@@ -68,6 +70,8 @@ def test_targeted_nonmatching_mini_survives_initial_pool_filter():
     minis = song_minis(
         [
             _target_mini("Targeted Chill Mini", Chill=50),
+            make_mini("Rush Mini", Rush=50),
+            make_mini("Flow Mini", Flow=50),
             make_mini("Untargeted Chill Mini", level1={"Chill": 50}, song_targets=["Other Song by Artist"], Chill=50),
         ],
         TARGET_SONG,
@@ -75,7 +79,21 @@ def test_targeted_nonmatching_mini_survives_initial_pool_filter():
         "Flow",
     )
     _gear_pool, mini_pool = initialize_pools(gears, minis, "Rush", slots, s_color="Flow")
-    assert [mini.name for mini in mini_pool] == ["Targeted Chill Mini"]
+    assert [mini.name for mini in mini_pool] == ["Targeted Chill Mini", "Rush Mini", "Flow Mini"]
+
+
+@pytest.mark.parametrize("eligible_count", [0, 1, 2])
+def test_pool_rejects_fewer_than_three_eligible_minis_after_custom_exclusions(eligible_count):
+    eligible = [make_mini(f"Rush Mini {i}", Rush=50) for i in range(3)]
+    off_color = [make_mini(f"Chill Mini {i}", Chill=50) for i in range(3)]
+    catalog = Catalog({}, {mini.name: mini for mini in eligible + off_color}, {})
+    catalog = custom_catalog(catalog, {
+        "customGear": [], "customMinis": [], "excludeGear": [],
+        "excludeMinis": [mini.name for mini in eligible[eligible_count:]],
+    })
+    minis = song_minis(catalog.minis.values(), TARGET_SONG, "Rush", "Flow")
+    with pytest.raises(ValueError, match="At least three eligible minis are required"):
+        initialize_pools(catalog.gears, minis, "Rush", [], s_color="Flow")
 
 
 def test_real_export_8_bit_alien_flagged_song_gets_base_pp_and_elemental_bonus():

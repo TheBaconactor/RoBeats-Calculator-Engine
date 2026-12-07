@@ -92,8 +92,7 @@ def _eval_seed_and_polish(
     eff_pol2 = min(MAX_SWAP_CENTERS, max(0, n_pol2))
     eff_pol3 = min(MAX_SWAP_CENTERS - eff_pol2, max(0, n_pol3))
     gear_hood = sum(max(0, int(inputs.slot_count[s]) - 1) for s in range(6))
-    m_cnt = int(inputs.slot_count[6])
-    mini_hood = 3 * max(0, m_cnt - 3) if m_cnt >= 3 else 0
+    mini_hood = 3 * (int(inputs.slot_count[6]) - 3)
     hood_per = gear_hood + mini_hood
     n1_bound = min(MAX_GENOMES, n_c + eff_exp * hood_per)
     n2_bound = min(MAX_GENOMES, n1_bound + eff_pol2 * hood_per)

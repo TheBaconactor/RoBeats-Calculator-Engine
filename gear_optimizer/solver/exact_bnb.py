@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import comb
 from typing import Any
 
 import numpy as np
@@ -503,8 +504,7 @@ def _one_swap_batch(centers, slot_start, slot_count):
         if c > 1:
             per += c - 1
     m_cnt = int(slot_count[6])
-    if m_cnt >= 3:
-        per += 3 * (m_cnt - 3)
+    per += 3 * (m_cnt - 3)
     out = np.empty((n_c * per, 9), dtype=np.int32)
     w = 0
     m_st = int(slot_start[6])
@@ -528,24 +528,23 @@ def _one_swap_batch(centers, slot_start, slot_count):
                     out[w, s] = item_id
                     out[w, 6], out[w, 7], out[w, 8] = m0, m1, m2
                     w += 1
-        if m_cnt >= 3:
-            for k in range(m_cnt):
-                item_id = m_st + k
-                if item_id != m0 and item_id != m1 and item_id != m2:
-                    for rep in range(3):
-                        a = item_id if rep == 0 else m0
-                        b = item_id if rep == 1 else m1
-                        d = item_id if rep == 2 else m2
-                        if b < a:
-                            a, b = b, a
-                        if d < b:
-                            b, d = d, b
-                        if b < a:
-                            a, b = b, a
-                        out[w, 0], out[w, 1], out[w, 2] = c0, c1, c2
-                        out[w, 3], out[w, 4], out[w, 5] = c3, c4, c5
-                        out[w, 6], out[w, 7], out[w, 8] = a, b, d
-                        w += 1
+        for k in range(m_cnt):
+            item_id = m_st + k
+            if item_id != m0 and item_id != m1 and item_id != m2:
+                for rep in range(3):
+                    a = item_id if rep == 0 else m0
+                    b = item_id if rep == 1 else m1
+                    d = item_id if rep == 2 else m2
+                    if b < a:
+                        a, b = b, a
+                    if d < b:
+                        b, d = d, b
+                    if b < a:
+                        a, b = b, a
+                    out[w, 0], out[w, 1], out[w, 2] = c0, c1, c2
+                    out[w, 3], out[w, 4], out[w, 5] = c3, c4, c5
+                    out[w, 6], out[w, 7], out[w, 8] = a, b, d
+                    w += 1
     return out[:w]
 
 
@@ -1183,9 +1182,7 @@ def _pool_cardinality(slot_count: np.ndarray) -> int:
         if c > 1:
             n *= c
     m = int(slot_count[6])
-    if m > 3:
-        n *= (m * (m - 1) * (m - 2)) // 6
-    return n
+    return n * comb(m, 3)
 
 
 def _pincer_dual_seed(

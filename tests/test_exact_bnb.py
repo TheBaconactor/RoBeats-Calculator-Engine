@@ -1,7 +1,7 @@
 """Tests for Capless Exact Voronoi & GPU Pincer Branch-and-Cut (`gear_optimizer.solver.exact_bnb`).
 
 Verifies mathematical soundness against brute-force enumeration for BOTH Base and Force Greats:
-- multi-seed Base top-K effective leaderboard identity (1-color & 2-color, precise & non-precise, empty slots, < 3 minis,
+- multi-seed Base top-K effective leaderboard identity (1-color & 2-color, precise & non-precise, empty gear slots,
   duplicate mini signatures, > 160 custom gear stats, and pools smaller than `limit`);
 - multi-seed eligible FG leaderboard (`FG > Base`) identity through the full Pincer + 10-price dual;
 - explicit counterexample where every Base top-K loadout is non-eligible (`FG == Base`) while true FG winners score
@@ -131,7 +131,7 @@ def _synthetic_inputs(
                 r[0], r[1], r[3] = 350, 220, 210  # stats > MAX_STAT=160
             rows.append(r)
 
-    m_start = len(rows) if n_minis > 0 else 0
+    m_start = len(rows)
     for s in (6, 7, 8):
         slot_start[s] = m_start
         slot_count[s] = n_minis
@@ -176,10 +176,7 @@ def _all_legal_genomes(inputs: GaInputs) -> np.ndarray:
     ]
     n_m = int(inputs.slot_count[6])
     mini_ids = list(range(int(inputs.slot_start[6]), int(inputs.slot_start[6]) + n_m))
-    if n_m < 3:
-        mini_combos = [tuple(sorted([0] * (3 - n_m) + mini_ids))]
-    else:
-        mini_combos = list(combinations(mini_ids, 3))
+    mini_combos = list(combinations(mini_ids, 3))
     return np.asarray([(*g, *m) for g in product(*gear_choices) for m in mini_combos], dtype=np.int32)
 
 
@@ -227,9 +224,6 @@ def _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank: np.ndarray, mini
         (42, "Flow", "Vibe", "non-precise", False, False, 7, 15),
         (42, "Rush", "Chill", "precise", True, False, 7, 15),
         (7, "Vibe", "Vibe", "precise", False, True, 7, 15),
-        (42, "Rush", "Chill", "precise", False, False, 2, 15),
-        (42, "Rush", "Chill", "precise", False, False, 1, 15),
-        (42, "Rush", "Chill", "precise", False, False, 0, 15),
         # Pool smaller than `limit` (only 16 total loadouts < 51): certifies exhaustively at T = 0.
         (7, "Rush", "Chill", "precise", False, False, 3, 51),
     ],
@@ -458,13 +452,14 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path):
 
 
 @pytest.mark.gpu
-def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path):
+@pytest.mark.parametrize("n_minis", [3, 5])
+def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path, n_minis):
     """End-to-end production GPU parity: runs solve_base_exact and solve_fg_exact through the real GPU callbacks
     (`eval_genomes`, `eval_seed_and_polish`, `voronoi_scan`, `voronoi_pincer_scan`, `eval_fg_batch`) vs brute force."""
     from gear_optimizer.gpu.fg_scoring import eval_fg_batch
     from gear_optimizer.gpu.ga import eval_genomes, eval_seed_and_polish, voronoi_pincer_scan, voronoi_scan
 
-    inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=1337, mode="precise", n_minis=5, burst_chart=True)
+    inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=1337, mode="precise", n_minis=n_minis, burst_chart=True)
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
     cpu_eval = _cpu_eval_factory(inputs)
     limit = 10

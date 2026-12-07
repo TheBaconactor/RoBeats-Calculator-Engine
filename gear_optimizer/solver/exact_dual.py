@@ -612,16 +612,11 @@ def _build_priced_space(inputs: GaInputs):
     s_starts, s_counts = inputs.slot_start.tolist(), inputs.slot_count.tolist()
     for s in range(7):
         st, cnt = s_starts[s], s_counts[s]
-        min_needed = 3 if s == 6 else 1
-        rows = to_row6(inputs.item_stats[st : st + cnt]) if cnt > 0 else np.empty((0, 6), dtype=np.int64)
-        ids = np.arange(st, st + cnt, dtype=np.int32) if cnt > 0 else np.empty(0, dtype=np.int32)
-        if cnt < min_needed:
-            pad = min_needed - cnt
-            rows = np.vstack((rows, np.zeros((pad, 6), dtype=np.int64))) if cnt > 0 else np.zeros((pad, 6), dtype=np.int64)
-            ids = np.concatenate((ids, np.zeros(pad, dtype=np.int32))) if cnt > 0 else np.zeros(pad, dtype=np.int32)
-        slot_rows.append(rows)
-        slot_ids.append(ids)
-        starts.append(starts[-1] + rows.shape[0])
+        if s < 6 and cnt == 0:
+            st, cnt = 0, 1  # Reserved empty gear row.
+        slot_rows.append(to_row6(inputs.item_stats[st : st + cnt]))
+        slot_ids.append(np.arange(st, st + cnt, dtype=np.int32))
+        starts.append(starts[-1] + cnt)
     items6 = np.concatenate(slot_rows, axis=0)
     orig_ids = np.concatenate(slot_ids, axis=0)
     starts_arr = np.asarray(starts, dtype=np.int64)

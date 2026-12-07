@@ -252,6 +252,6 @@ def initialize_pools(
     secondary = song_secondary(p_color, s_color)
     mini_pool = [m for m in minis if _mini_matches_song(m, p_color, secondary)]
     mini_pool = prune_mini_pool_lossless_for_song(mini_pool, p_color, s_color)
-    if not mini_pool:
-        raise ValueError(f"no mini matches the song colors {p_color!r}/{s_color!r}")
+    if len(mini_pool) < 3:
+        raise ValueError("At least three eligible minis are required")
     return _get_pruned_gear_pool(gears, slots, p_color, s_color, gears_digest=gears_digest), mini_pool
