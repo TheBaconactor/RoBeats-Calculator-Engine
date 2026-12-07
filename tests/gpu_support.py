@@ -1,4 +1,4 @@
-"""A small GA setup for the GPU tests: a registry of real shape, a chart and the GA's inputs for them."""
+"""A small solver setup for GPU tests: a registry of real shape, a chart, and GaInputs for them."""
 
 import numpy as np
 
@@ -7,7 +7,7 @@ from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_fronti
 from gear_optimizer.gamedata import empty_stats, stat_curves
 from gear_optimizer.solver.base_stats import build_stats_array
 from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_keys
-from gear_optimizer.solver.genetic_pipeline import GA_INIT_HEURISTIC_K, GaInputs, build_ga_init_heuristic_topk
+from gear_optimizer.solver.genetic_pipeline import GaInputs
 from gear_optimizer.solver.item_registry import ItemRegistry
 from tests.items_support import make_gear, make_song_mini
 from tests.songs_support import make_song
@@ -52,9 +52,19 @@ def song(*, n_notes: int = 400, name: str = "GPU test song"):
     )
 
 
-def ga_inputs(
-    timed=None, *, num_runs: int = 2, n_genomes: int = 64, generations: int = 3, multipliers: int = 1, elements: int = 1
-) -> GaInputs:
+def sample_genomes(inputs: GaInputs, n: int = 24, seed: int = 20260612) -> np.ndarray:
+    """Deterministic sample of `n` valid genomes from `inputs`'s pools (distinct sorted minis)."""
+    rng = np.random.default_rng(seed)
+    out = np.empty((n, 9), dtype=np.int32)
+    for s in range(6):
+        out[:, s] = rng.integers(int(inputs.slot_start[s]), int(inputs.slot_start[s] + inputs.slot_count[s]), size=n)
+    m_pool = np.arange(int(inputs.slot_start[6]), int(inputs.slot_start[6] + inputs.slot_count[6]), dtype=np.int32)
+    for i in range(n):
+        out[i, 6:9] = np.sort(rng.choice(m_pool, size=3, replace=False))
+    return out
+
+
+def ga_inputs(timed=None, *, num_runs: int = 2, multipliers: int = 1, elements: int = 1) -> GaInputs:
     timed = timed if timed is not None else song()
     curves = stat_curves()
     arrays = registry(multipliers, elements).to_gpu_arrays()
@@ -68,18 +78,11 @@ def ga_inputs(
         timed_song=timed,
         curves=curves,
         color_flags=flags,
-        gens_per_run=generations,
         num_runs=num_runs,
-        n_genomes=n_genomes,
         item_stats=item_stats,
         slot_start=slot_start,
         slot_count=slot_count,
         base_fixed_stats_arr=base_fixed,
-        init_heuristic_topk=build_ga_init_heuristic_topk(
-            item_stats=item_stats, slot_start=slot_start, slot_count=slot_count, primary_color=PRIMARY,
-            secondary_color=SECONDARY, heuristic_k=GA_INIT_HEURISTIC_K,
-        ),
-        init_heuristic_copies=8,
         ftff_shortlist=ftff_shortlist(
             payload, reach=reachable_ftff_keys(item_stats, slot_start, slot_count, base_fixed), color_flags=flags
         ),

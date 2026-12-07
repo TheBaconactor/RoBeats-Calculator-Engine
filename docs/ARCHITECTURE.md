@@ -13,9 +13,11 @@ The repository has two supported runtime surfaces:
 - the HTTP service, which isolates each optimization request and launches the
   command-line optimizer in a child process.
 
-The outer genetic search is heuristic and budget-bounded. Exactness claims apply
-to evaluation of supported score and timing surfaces and to canonical rescore,
-not to exhaustive enumeration of every possible loadout.
+The outer Base and Force Greats search (`gear_optimizer/solver/exact_bnb.py`) uses
+exact Voronoi multi-vertex dual-ceiling Branch-and-Bound accelerated on the GPU.
+When the survivor budget does not cap out, it certifies exact `#1..#51` loadouts
+across the entire pool (both Base and Force Greats) and passes every retained
+loadout through canonical integer rescore.
 
 ## Command-line optimizer
 
@@ -79,7 +81,11 @@ The main execution owners are:
 - `gear_optimizer/pipeline/solve.py` for a song's stages;
 - `gear_optimizer/pipeline/song.py` for the state of a song being solved and
   `pipeline/prepare.py` for its preparation;
-- `gear_optimizer/gpu/ga.py` for the GA on the GPU and `gear_optimizer/solver/ga_selection.py` for the loadouts it hands on;
+- `gear_optimizer/solver/exact_bnb.py` for the unified Exact Voronoi Multi-Vertex
+  Dual-Ceiling Branch-and-Bound solver (Base and Force Greats),
+  `gear_optimizer/gpu/ga.py` for its GPU operations (exact batch scoring, fused
+  2-wave 1-swap seeding/polish, and Voronoi/sub-box scanning), and
+  `gear_optimizer/solver/ga_selection.py` for effective-loadout selection;
 - `gear_optimizer/pipeline/fg.py` for Force Great preparation, planning and
   results;
 - `gear_optimizer/pipeline/storing.py` for storing a solved song;
@@ -91,11 +97,14 @@ thread; it never initializes or accesses the GPU.
 
 ## Search, scoring, and Force Great frontiers
 
-### Genetic search
+### Exact Voronoi dual-ceiling search
 
-- `gear_optimizer/solver/genetic_pipeline.py` constructs native GA requests; the
-  FG stage (`gear_optimizer/pipeline/fg.py`) reads the selected payload it returns.
-- `gear_optimizer/gpu/ga.py` runs a song's GA; `gear_optimizer/gpu/device.py` holds a process's GPU state and a song's uploads.
+- `gear_optimizer/solver/exact_bnb.py` runs the unified exact dual-ceiling
+  Branch-and-Bound solver for both Base and Force Greats; `gear_optimizer/solver/genetic_pipeline.py`
+  holds the song-level `GaInputs` and 1-swap helper.
+- `gear_optimizer/gpu/ga.py` executes exact batch scoring, fused 2-wave 1-swap
+  seeding/polish, and contention-free Voronoi + 8x8 sub-box scanning on the GPU;
+  `gear_optimizer/gpu/device.py` holds a process's GPU state and a song's uploads.
 - `gear_optimizer/gpu/fields.py` declares the device fields; `gear_optimizer/gpu/kernels.py` and `gear_optimizer/gpu/scoring.py` run on them.
 
 Only `gear_optimizer/gpu/` and `gear_optimizer/reverse/gpu_lines.py` import Taichi; the solver, frontier, trace, and

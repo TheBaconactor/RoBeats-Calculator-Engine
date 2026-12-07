@@ -152,15 +152,6 @@ def upload_items(item_stats: np.ndarray, slot_start: np.ndarray, slot_count: np.
     _uploads_commit("items", arrays)
 
 
-def upload_init_topk(topk: np.ndarray) -> None:
-    """The heuristic seed items on the device, skipped while the pool's topk is unchanged."""
-    array = np.ascontiguousarray(topk, dtype=np.int32)
-    if _uploads_unchanged("topk", (array,)):
-        return
-    fields.ga_init_heuristic_topk.from_numpy(array)
-    _uploads_commit("topk", (array,))
-
-
 def upload_shortlist(shortlist: FtffShortlist) -> tuple:
     """A song's FT/FF combo shortlist on the device: evaluate_kernel's trailing argument. Writes start/count into fixed
     fields and copies combos asynchronously into a grow-only device buffer; unchanged read-only shortlists skip."""

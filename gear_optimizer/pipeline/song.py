@@ -17,7 +17,6 @@ from gear_optimizer.solver.timing_envelope import TimedSong
 class NativeSongConfig:
     song_name: str = ""
     task_key: str = ""
-    ga_seed: int | None = None
     db_key: str = ""
 
 
@@ -52,15 +51,11 @@ class NativeSongGPUInputs(GaInputs):
             timed_song=slim_timed,
             curves=self.curves,
             color_flags=self.color_flags,
-            gens_per_run=self.gens_per_run,
             num_runs=self.num_runs,
-            n_genomes=self.n_genomes,
             item_stats=self.item_stats,
             slot_start=self.slot_start,
             slot_count=self.slot_count,
             base_fixed_stats_arr=self.base_fixed_stats_arr,
-            init_heuristic_topk=self.init_heuristic_topk,
-            init_heuristic_copies=self.init_heuristic_copies,
             ftff_shortlist=self.ftff_shortlist,
         )
 

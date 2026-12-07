@@ -27,7 +27,7 @@ Use this page to find the current owner of a behavior. The
 - A song end to end (preparation, GA and FG turn, finish): `gear_optimizer/pipeline/solve.py`
 - A song being solved and its preparation: `gear_optimizer/pipeline/song.py`,
   `gear_optimizer/pipeline/prepare.py`
-- The GA of a song: `gear_optimizer/gpu/ga.py`, its inputs and host half `gear_optimizer/solver/genetic_pipeline.py`, its selection `gear_optimizer/solver/ga_selection.py`
+- Exact Base and Force Greats search: `gear_optimizer/solver/exact_bnb.py`, its GPU operations `gear_optimizer/gpu/ga.py`, its inputs `gear_optimizer/solver/genetic_pipeline.py`, and its effective-loadout selection `gear_optimizer/solver/ga_selection.py`
 - Force Great stage (scoring bundle, the payload's FG scores, the stored surface and its FG results):
   `gear_optimizer/pipeline/fg.py`
 - Progress and the NEW-record counter: `gear_optimizer/ui/runtime_ui.py`
@@ -37,7 +37,8 @@ Use this page to find the current owner of a behavior. The
 
 ## Solver and exact scoring
 
-- Genetic pipeline: `gear_optimizer/solver/genetic_pipeline.py`
+- Unified Exact Voronoi BnB solver (Base and FG): `gear_optimizer/solver/exact_bnb.py`
+- Song inputs and 1-swap helper: `gear_optimizer/solver/genetic_pipeline.py`
 - Scoring package: `gear_optimizer/solver/scoring/`
 - Fever timeline: `gear_optimizer/solver/fever_timeline.py`
 - Exact timing frontier:

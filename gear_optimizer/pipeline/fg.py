@@ -20,8 +20,9 @@ from gear_optimizer.data.loadout_hashing import loadout_hash_from_sig_strings
 from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
 from gear_optimizer.pipeline.results import SolvedLoadout, SongSolve, solved_fg
 from gear_optimizer.pipeline.song import NativeSong
-from gear_optimizer.solver.base_stats import COLOR_TO_STAT_INDEX, build_stats_dict, loadout_totals
-from gear_optimizer.solver.fg_search import search_fg_loadouts
+from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
+from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
+from gear_optimizer.solver.exact_bnb import DualState, VoronoiScanner, solve_fg_exact
 from gear_optimizer.solver.ga_selection import GaSelection
 from gear_optimizer.solver.gem_search import GemMemo
 from gear_optimizer.trace.materialize import (
@@ -35,8 +36,6 @@ from gear_optimizer.solver.fg_scoring import bundle_without_surface, fg_solve_re
 from gear_optimizer.stats import GEM_KINDS, apply_gems, gems
 
 logger = logging.getLogger(__name__)
-# The FG search's beam: this many loadouts per GA run (the reasoning level sets the runs: 5 / 10 / 20).
-FG_SEARCH_BEAM_PER_GA_RUN = 1
 # A loadout's FG plans tried before it goes without a result: a surface with no frames is rare, and its neighbours may be too.
 FG_PLAN_TRIES = 8
 
@@ -53,47 +52,65 @@ def prepare_fg_static(song: NativeSong) -> None:
     )
 
 
-def fg_turn(song: NativeSong, selection: GaSelection) -> tuple[GaSelection, dict]:
-    """After the GA, on the host: the GA's selection and its FG score rows, with the FG search's board candidates added
-    to both: the best LOADOUTS_PER_SONG_LIMIT loadouts the search scored outside the selection whose FG score beats their
-    own Base score (re-solved on the GPU). A candidate whose Base score beats the selection's best becomes its best. The
-    search widens with the GA's runs, i.e. the reasoning level."""
+def fg_turn(
+    song: NativeSong,
+    selection: GaSelection,
+    *,
+    dual: DualState | None = None,
+    payload: Any | None = None,
+    voronoi_scan: VoronoiScanner,
+) -> tuple[GaSelection, dict]:
+    """Exact Force Greats search reusing Base's dual state: scores Base's selected loadouts on FG, certifies exact
+    >0-Great FG contenders via Voronoi Multi-Vertex BnB, and merges the best LOADOUTS_PER_SONG_LIMIT outside loadouts
+    whose FG score strictly beats their own Base score."""
     inputs = song.gpu_inputs
     timed, curves, selected_color = inputs.timed_song, inputs.curves, inputs.meta_primary_color
     fg_scoring_bundle = song.runtime.fg.fg_response_scoring_bundle
     memo = GemMemo()
 
-    def score(rows: np.ndarray, floors: np.ndarray | None = None) -> dict:
-        return score_fg_base_components(base_components=rows, song=timed, curves=curves, selected_color=selected_color,
-                                        scoring_bundle=fg_scoring_bundle, floors=floors, memo=memo)
-
-    fg_rows = score(selection.base_stats) if selection.scores.shape[0] else {}
+    fg_rows = (
+        score_fg_base_components(
+            base_components=selection.base_stats, song=timed, curves=curves,
+            selected_color=selected_color, scoring_bundle=fg_scoring_bundle, memo=memo,
+        )
+        if selection.scores.shape[0]
+        else {}
+    )
     if not fg_rows:
         return selection, fg_rows
-    stats, fixed = inputs.item_stats.astype(np.int64), inputs.base_fixed_stats_arr.astype(np.int64)
-    columns = [0, 1, 2, COLOR_TO_STAT_INDEX[timed.fg_inputs.primary_color],
-               COLOR_TO_STAT_INDEX[timed.fg_inputs.secondary_color], 3, 4]
-    stats_cols = np.ascontiguousarray(stats[:, columns], dtype=np.int32)
-    fixed_cols = np.ascontiguousarray(fixed[columns], dtype=np.int32)
-    found = search_fg_loadouts(seeds=selection.genomes, seed_rows=fg_rows,
-                               totals=lambda genomes: fixed_cols + stats_cols[genomes].sum(axis=1), score=score,
-                               slot_start=inputs.slot_start, slot_count=inputs.slot_count,
-                               beam_width=FG_SEARCH_BEAM_PER_GA_RUN * inputs.num_runs)
-    seeded = {tuple(row) for row in selection.base_stats.tolist()}
-    outside = sorted((key for key in found if key not in seeded), key=lambda key: -found[key][1].inner_row[0])
-    genomes = [found[key][0] for key in outside]
-    bases = solve_best_fever_combination_batch(
-        [build_stats_dict(fixed + stats[list(genome)].sum(axis=0)) for genome in genomes], timed, curves,
+    tl_payload = payload if payload is not None else build_or_load_timeline_frontier_payload(timed, curves).payload
+    fg_exact = solve_fg_exact(
+        inputs,
+        selection,
+        fg_rows,
+        (fg_scoring_bundle, tl_payload),
         selected_color=selected_color,
-    ) if genomes else []
+        memo=memo,
+        limit=LOADOUTS_PER_SONG_LIMIT,
+        context=(dual, voronoi_scan),
+    )
+    outside = sorted(fg_exact.outside_genomes, key=lambda pair: -fg_exact.fg_rows[pair[0]].inner_row[0])
+    if not outside:
+        return selection, fg_exact.fg_rows
+    stats, fixed = inputs.item_stats.astype(np.int64), inputs.base_fixed_stats_arr.astype(np.int64)
     added = []
-    for key, genome, base in zip(outside, genomes, bases, strict=True):
-        if found[key][1].inner_row[0] > base.score and len(added) < LOADOUTS_PER_SONG_LIMIT:
-            gem = dict(zip(GEM_KINDS, base.gems, strict=True))
-            added.append((base.score, genome, (base.score, gem["Fever Time"], gem["Fever Fill Rate"], gem["Perfect Points"],
-                                               gem["Combo Multiplier"], gem["Fever Multiplier"], gem["Element"]), key))
+    for off in range(0, len(outside), 64):
+        chunk = outside[off : off + 64]
+        bases = solve_best_fever_combination_batch(
+            [build_stats_dict(fixed + stats[list(genome)].sum(axis=0)) for _key, genome in chunk], timed, curves,
+            selected_color=selected_color,
+        )
+        for (key, genome), base in zip(chunk, bases, strict=True):
+            if fg_exact.fg_rows[key].inner_row[0] > base.score:
+                gem = dict(zip(GEM_KINDS, base.gems, strict=True))
+                added.append((base.score, genome, (base.score, gem["Fever Time"], gem["Fever Fill Rate"], gem["Perfect Points"],
+                                                   gem["Combo Multiplier"], gem["Fever Multiplier"], gem["Element"]), key))
+                if len(added) >= LOADOUTS_PER_SONG_LIMIT:
+                    break
+        if len(added) >= LOADOUTS_PER_SONG_LIMIT:
+            break
     if not added:
-        return selection, fg_rows
+        return selection, fg_exact.fg_rows
     scores, new_genomes, results, keys = (np.asarray(column, dtype=np.int32) for column in zip(*added))
     top = int(np.argmax(scores))
     merged = GaSelection(
@@ -101,9 +118,9 @@ def fg_turn(song: NativeSong, selection: GaSelection) -> tuple[GaSelection, dict
         np.concatenate([selection.scores, scores]), np.concatenate([selection.genomes, new_genomes]),
         np.concatenate([selection.results, results]), np.concatenate([selection.base_stats, keys]),
     )
-    if scores[top] > selection.best_score:  # the search found a better Base loadout than the GA
+    if scores[top] > selection.best_score:
         merged = merged._replace(best_score=int(scores[top]), best_genome=new_genomes[top], best_results=results[top])
-    return merged, {**fg_rows, **{key: found[key][1] for key in outside}}
+    return merged, fg_exact.fg_rows
 
 
 def _selected_surface(song: NativeSong, selection: GaSelection, fg_rows: dict) -> list[tuple]:

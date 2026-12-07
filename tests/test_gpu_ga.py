@@ -1,5 +1,8 @@
-"""The GPU GA through gpu.ga.run_ga, and its kernels' invariants. Everything here is checked to the bit: the gate proves
-equality across commits, these prove what it does not (no comparison against a former self)."""
+"""GPU solver operations (eval_genomes, eval_seed_and_polish, voronoi_scan) and kernel invariants.
+
+Every test verifies exact device semantics (memo collision safety, exhaustive shortlist parity, upload caching,
+CPU/GPU Voronoi soundness parity, and fused 2-wave on-device 1-swap polish).
+"""
 
 import numpy as np
 import pytest
@@ -19,109 +22,116 @@ from gear_optimizer.gpu.scoring import (
 )
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT
 from gear_optimizer.solver.base_stats import COLOR_TO_STAT_INDEX
-from gear_optimizer.solver.ga_selection import select_ga_loadouts
-from tests.gpu_support import PRIMARY, SECONDARY, ga_inputs, registry, song
+from gear_optimizer.solver.ga_selection import effective_tables, select_top_effective
+from tests.exact_bnb_support import cpu_voronoi_scanner
+from tests.gpu_support import PRIMARY, SECONDARY, ga_inputs, registry, sample_genomes, song
 
 pytestmark = pytest.mark.gpu
 
 
-def _run(inputs, seed: int = 7) -> np.ndarray:
-    return ga.run_ga(inputs, seed, lambda: False)
-
-
-def test_a_table_repeats_exactly_and_holds_what_the_host_computes():
-    inputs = ga_inputs(num_runs=3)
-    table = _run(inputs)
-    np.testing.assert_array_equal(_run(inputs), table)
-    assert table.shape == (3, fields.GA_FG_CANDIDATES_PER_RUN + 1, fields.GA_FG_CANDIDATE_COLS)
-    columns = [0, 1, 2, COLOR_TO_STAT_INDEX[PRIMARY], COLOR_TO_STAT_INDEX[SECONDARY], 3, 4]
-    rows = table.reshape(-1, table.shape[-1])
-    rows = rows[rows[:, 0] > 0]
-    assert len(rows) > 3
-    np.testing.assert_array_equal(rows[:, 10], rows[:, 0])  # the result row's score
-    np.testing.assert_array_equal(
-        rows[:, 17:24], (inputs.base_fixed_stats_arr + inputs.item_stats[rows[:, 1:10]].sum(axis=1))[:, columns]
-    )
-    assert np.all(np.diff(rows[:, 7:10], axis=1) >= 0), "minis sorted"
-    assert np.all(rows[:, 11:17].sum(axis=1) == GEM_BUDGET), "every gem spent"
-    for run in table:
-        assert run[0, 0] >= run[1:, 0].max(), "row 0 is the run's best"
-        assert np.all(np.diff(run[1:, 0]) <= 0), "the population rows go down in score"
-
-
-def test_the_batch_width_changes_nothing(monkeypatch):
-    inputs = ga_inputs(num_runs=6, n_genomes=32)
-    monkeypatch.setattr(ga, "_BATCH_GENOMES", 6 * 32)
-    whole = _run(inputs)
-    monkeypatch.setattr(ga, "_BATCH_GENOMES", 2 * 32)
-    np.testing.assert_array_equal(_run(inputs), whole)
-
-
-def test_a_seed_changes_the_search():
+def test_eval_genomes_repeats_and_matches_batch_splitting(monkeypatch):
     inputs = ga_inputs()
-    assert not np.array_equal(_run(inputs, seed=1), _run(inputs, seed=2))
+    genomes = sample_genomes(inputs, n=48, seed=17)
+    res, stats = ga.eval_genomes(inputs, genomes, lambda: False)
+    res2, stats2 = ga.eval_genomes(inputs, genomes, lambda: False)
+    np.testing.assert_array_equal(res2, res)
+    np.testing.assert_array_equal(stats2, stats)
+
+    columns = [0, 1, 2, COLOR_TO_STAT_INDEX[PRIMARY], COLOR_TO_STAT_INDEX[SECONDARY], 3, 4]
+    expected_stats = (inputs.base_fixed_stats_arr + inputs.item_stats[genomes].sum(axis=1))[:, columns]
+    np.testing.assert_array_equal(stats, expected_stats)
+    assert np.all(res[:, 0] > 0)
+    assert np.all(res[:, 1:7].sum(axis=1) == GEM_BUDGET), "every gem spent"
+
+    monkeypatch.setattr(ga, "_BATCH_GENOMES", 16)
+    res_split, stats_split = ga.eval_genomes(inputs, genomes, lambda: False)
+    np.testing.assert_array_equal(res_split, res)
+    np.testing.assert_array_equal(stats_split, stats)
+
+
+def test_eval_seed_and_polish_expands_two_waves_and_matches_eval_genomes():
+    inputs = ga_inputs()
+    centers = sample_genomes(inputs, n=4, seed=99)
+    seed_res, _ = ga.eval_genomes(inputs, centers, lambda: False)
+    genomes, res, stats = ga.eval_seed_and_polish(inputs, centers, lambda: False, n_expand=2, n_polish=3)
+    assert genomes.shape[0] > centers.shape[0]
+    assert np.all(np.diff(genomes[:, 6:9], axis=1) >= 0), "minis sorted"
+    assert int(res[:, 0].max()) >= int(seed_res[:, 0].max()), "polish cannot worsen seed best"
+    ref_res, ref_stats = ga.eval_genomes(inputs, genomes, lambda: False)
+    np.testing.assert_array_equal(res, ref_res)
+    np.testing.assert_array_equal(stats, ref_stats)
+
+    rank, sig = effective_tables(registry(), PRIMARY, SECONDARY)
+    selection = select_top_effective(genomes, res, stats, rank, sig, 51)
+    assert selection.best_score == selection.scores.max()
+    assert len(selection.scores) == len({
+        (tuple(sorted(rank[row[:6]].tolist())), tuple(sorted(sig[row[6:9]].tolist()))) for row in selection.genomes
+    })
+
+
+@pytest.mark.parametrize("has_great", [False, True])
+def test_voronoi_scan_bounds_cpu_reference_on_base_and_fg(monkeypatch, has_great):
+    curves = ga.stat_curves()
+    rng = np.random.default_rng(20261207 if has_great else 20261208)
+    n_u, n_j = 12, 4
+    eff = np.column_stack([
+        rng.uniform(80.0, 220.0, n_u),
+        rng.uniform(40.0, 120.0, n_u),
+        rng.uniform(0.0, 10.0, n_u),
+        rng.uniform(0.0, 10.0, n_u),
+    ])
+    grt = rng.uniform(0.0, 15.0, (n_u, 4)) if has_great else None
+    mm = np.column_stack([
+        rng.integers(0, 60, n_u),
+        rng.integers(80, 161, n_u),
+        rng.integers(0, 60, n_u),
+        rng.integers(80, 161, n_u),
+    ]).astype(np.int32)
+    relief = rng.uniform(-120.0, 0.0, (n_u, n_j))
+    values = rng.uniform(1400.0, 1750.0, n_j)
+    prices = rng.uniform(0.5, 4.0, (n_j, 5))
+    box = (20, 120, 15, 115)
+    params = (120_000.0, 150.0 if has_great else 0.0, True)
+
+    cpu_scan = cpu_voronoi_scanner(curves)
+    c_sl, _c_wpt, c_cp, c_box, (cb_sl, cb_cp, cb_mn) = cpu_scan((eff, grt, mm), relief, (values, prices), box, params)
+    # Exercise multi-chunk scanning as well as normal single-chunk scanning.
+    monkeypatch.setattr(ga, "MAX_VORONOI_SURFACES", 5)
+    g_sl, _g_wpt, g_cp, g_box, (gb_sl, gb_cp, gb_mn) = ga.voronoi_scan(
+        (eff, grt, mm), relief, (values, prices), box, params, lambda: False
+    )
+
+    assert c_box[0] <= c_box[1], "test instance must have surviving points"
+    assert g_box[0] <= c_box[0] and g_box[1] >= c_box[1]
+    assert g_box[2] <= c_box[2] and g_box[3] >= c_box[3]
+    for m in range(n_j):
+        if c_sl[m, m] > -1.0e17:
+            assert g_sl[m, m] >= c_sl[m, m] - 1.0e-3
+            assert np.all(g_sl[m] >= c_sl[m] - 1.0e-3)
+            assert np.all(g_cp[m] >= c_cp[m])
+    active_b = cb_sl.max(axis=1) > -1.0e17
+    assert np.any(active_b)
+    assert np.all(gb_sl[active_b] >= cb_sl[active_b] - 1.0e-3)
+    assert np.all(gb_cp[active_b] >= cb_cp[active_b])
+    assert np.all(gb_mn[active_b] <= cb_mn[active_b])
 
 
 def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():
     first, second = ga_inputs(song(name="First")), ga_inputs(song(n_notes=80, name="Second"))
+    genomes = sample_genomes(second, n=16, seed=7)
     device.ensure_ready()
     fields.ga_eval_cache_results.fill(0)
     device.hard_reset("a fresh memo")
-    fresh = _run(second)
-    _run(first)
-    np.testing.assert_array_equal(_run(second), fresh)
+    fresh = ga.eval_genomes(second, genomes, lambda: False)
+    ga.eval_genomes(first, sample_genomes(first, n=16, seed=8), lambda: False)
+    again = ga.eval_genomes(second, genomes, lambda: False)
+    np.testing.assert_array_equal(again[0], fresh[0])
+    np.testing.assert_array_equal(again[1], fresh[1])
     flags = gpu_color_flags(second.color_flags)
     shortlist = device.upload_shortlist(second.ftff_shortlist)
-    kernels.evaluate_kernel(16, flags, *shortlist)
-    kernels.evaluate_kernel(16, flags, *shortlist)
+    kernels.evaluate_kernel(16, flags, *shortlist, 0)
+    kernels.evaluate_kernel(16, flags, *shortlist, 0)
     assert int(fields.ga_search_count[0]) == 0
-
-
-def test_a_clone_population_breeds_children_and_keeps_its_elite():
-    device.ensure_ready()
-    n_genomes = 32
-    row = np.asarray([1, 10, 20, 30, 40, 50, 60, 61, 62], dtype=np.int32)
-    device.upload_items(
-        np.zeros((128, fields.ITEM_STAT_DIM), dtype=np.int32),
-        np.asarray([1, 10, 20, 30, 40, 50, 60, 60, 60], dtype=np.int32),
-        np.asarray([8, 8, 8, 8, 8, 8, 20, 20, 20], dtype=np.int32),
-        np.zeros(fields.ITEM_STAT_DIM, dtype=np.int32),
-    )
-    kernels.start_batch_kernel(0, 1, n_genomes, 123, 0)
-    kernels.load_population_kernel(np.tile(row, (n_genomes, 1)), n_genomes)
-    winners = np.zeros((fields.MAX_GENOMES, fields.GA_WINNER_COLS), dtype=np.int32)
-    winners[:n_genomes, 0] = np.arange(n_genomes + 1, 1, -1)
-    fields.chunk_best_results.from_numpy(winners)
-    fields.ga_run_best.fill(0)
-    kernels.next_generation_kernel(0, 1, n_genomes)
-    population = fields.population_indices.to_numpy()[:n_genomes]
-    np.testing.assert_array_equal(population[0], row)
-    assert len({tuple(genome) for genome in population.tolist()}) > 1
-
-
-def test_each_run_breeds_its_elite_from_its_own_best():
-    device.ensure_ready()
-    n_genomes = 32
-    device.upload_items(
-        np.zeros((128, fields.ITEM_STAT_DIM), dtype=np.int32),
-        np.asarray([1, 10, 20, 30, 40, 50, 60, 60, 60], dtype=np.int32),
-        np.asarray([8, 8, 8, 8, 8, 8, 20, 20, 20], dtype=np.int32),
-        np.zeros(fields.ITEM_STAT_DIM, dtype=np.int32),
-    )
-    kernels.start_batch_kernel(0, 2, n_genomes, 123, 0)
-    population = np.tile(np.asarray([1, 10, 20, 30, 40, 50, 60, 61, 62], dtype=np.int32), (2 * n_genomes, 1))
-    population[1] = np.asarray([2, 11, 21, 31, 41, 51, 61, 62, 63], dtype=np.int32)  # run 0's best
-    population[n_genomes + 2] = np.asarray([3, 12, 22, 32, 42, 52, 62, 63, 64], dtype=np.int32)  # run 1's
-    kernels.load_population_kernel(population, 2 * n_genomes)
-    winners = np.zeros((fields.MAX_GENOMES, fields.GA_WINNER_COLS), dtype=np.int32)
-    winners[: 2 * n_genomes, 0] = 10
-    winners[1, 0], winners[n_genomes + 2, 0] = 30, 20
-    fields.chunk_best_results.from_numpy(winners)
-    fields.ga_run_best.fill(0)
-    kernels.next_generation_kernel(0, 2, n_genomes)
-    bred = fields.population_indices.to_numpy()[: 2 * n_genomes]
-    np.testing.assert_array_equal(bred[0], population[1])
-    np.testing.assert_array_equal(bred[n_genomes], population[n_genomes + 2])
 
 
 @ti.kernel
@@ -272,59 +282,70 @@ def test_a_runtime_reset_discards_the_memo():
     assert not np.any(fields.ga_eval_cache_results.to_numpy())
 
 
-class _CountingTopk:
-    """ga_init_heuristic_topk's stand-in: a from_numpy that counts its transfers, like the real field's."""
-
-    def __init__(self, wrapped):
-        self.wrapped, self.calls = wrapped, 0
-
-    def from_numpy(self, array):
-        self.calls += 1
-        return self.wrapped.from_numpy(array)
+def _item_upload_args(fill: int = 0):
+    return (
+        np.full((8, fields.ITEM_STAT_DIM), fill, dtype=np.int32),
+        np.zeros(fields.MAX_SLOTS, dtype=np.int32),
+        np.ones(fields.MAX_SLOTS, dtype=np.int32),
+        np.full(fields.ITEM_STAT_DIM, fill, dtype=np.int32),
+    )
 
 
 def test_an_unchanged_upload_is_not_transferred_again(monkeypatch):
     device.ensure_ready()
-    topk = _CountingTopk(fields.ga_init_heuristic_topk)
-    monkeypatch.setattr(fields, "ga_init_heuristic_topk", topk)
-    array = np.zeros((fields.MAX_SLOTS, fields.GA_INIT_HEURISTIC_K), dtype=np.int32)
-    device.upload_init_topk(array)
-    device.upload_init_topk(array)
-    assert topk.calls == 1
-    device.upload_init_topk(np.ones((fields.MAX_SLOTS, fields.GA_INIT_HEURISTIC_K), dtype=np.int32))
-    assert topk.calls == 2
+    device._ga_uploads.clear()
+    calls = 0
+    real_kernel = kernels.upload_items_kernel
+
+    def counting_kernel(*args):
+        nonlocal calls
+        calls += 1
+        return real_kernel(*args)
+
+    monkeypatch.setattr(kernels, "upload_items_kernel", counting_kernel)
+    args = _item_upload_args(0)
+    device.upload_items(*args)
+    device.upload_items(*args)
+    assert calls == 1
+    device.upload_items(*_item_upload_args(1))
+    assert calls == 2
 
 
 def test_a_failed_upload_is_not_remembered(monkeypatch):
     device.ensure_ready()
-    array = np.zeros((fields.MAX_SLOTS, fields.GA_INIT_HEURISTIC_K), dtype=np.int32)
-    device.upload_init_topk(array)
-    real_field = fields.ga_init_heuristic_topk
+    args = _item_upload_args(0)
+    device.upload_items(*args)
+    real_kernel = kernels.upload_items_kernel
 
-    class Failing:
-        def from_numpy(self, a):
-            raise RuntimeError("boom")
+    def failing(*_args):
+        raise RuntimeError("boom")
 
-    monkeypatch.setattr(fields, "ga_init_heuristic_topk", Failing())
+    monkeypatch.setattr(kernels, "upload_items_kernel", failing)
     with pytest.raises(RuntimeError):
-        device.upload_init_topk(np.ones((fields.MAX_SLOTS, fields.GA_INIT_HEURISTIC_K), dtype=np.int32))
-    assert "topk" not in device._ga_uploads  # the miss invalidated the stale copy before the failed transfer
-    topk = _CountingTopk(real_field)
-    monkeypatch.setattr(fields, "ga_init_heuristic_topk", topk)
-    device.upload_init_topk(array)  # the array the lost snapshot held still transfers: no false hit on undelivered data
-    assert topk.calls == 1
+        device.upload_items(*_item_upload_args(1))
+    assert "items" not in device._ga_uploads
+    calls = 0
+
+    def counting(*a):
+        nonlocal calls
+        calls += 1
+        return real_kernel(*a)
+
+    monkeypatch.setattr(kernels, "upload_items_kernel", counting)
+    device.upload_items(*args)
+    assert calls == 1
 
 
 def test_a_hard_reset_forgets_uploaded_copies():
     device.ensure_ready()
-    array = np.zeros((fields.MAX_SLOTS, fields.GA_INIT_HEURISTIC_K), dtype=np.int32)
-    device.upload_init_topk(array)
-    assert "topk" in device._ga_uploads
+    args = _item_upload_args(0)
+    device.upload_items(*args)
+    assert "items" in device._ga_uploads
     device.hard_reset("test")
-    assert "topk" not in device._ga_uploads  # the reset forgot the device copies
+    assert "items" not in device._ga_uploads
     device.ensure_ready()
-    device.upload_init_topk(array)
-    assert "topk" in device._ga_uploads  # so the same upload transfers and commits again
+    device.upload_items(*args)
+    assert "items" in device._ga_uploads
 
 
 def test_shortlist_upload_reuses_and_grows_device_buffer_and_handles_empty_and_mutations(monkeypatch):
@@ -346,11 +367,9 @@ def test_shortlist_upload_reuses_and_grows_device_buffer_and_handles_empty_and_m
                 a.setflags(write=False)
         return FtffShortlist(*arrs)
 
-    # Empty shortlist succeeds cleanly and allocates the reusable buffer.
     (buf0,) = device.upload_shortlist(make_sl(np.empty(0, dtype=np.int32)))
     assert buf0.shape[0] >= device._SHORTLIST_MIN_CAPACITY
 
-    # Read-only shortlist uploads once, then skips on repeat; shrinking reuses the same device buffer.
     calls = 0
     real_kernel = kernels.upload_shortlist_kernel
 
@@ -364,16 +383,14 @@ def test_shortlist_upload_reuses_and_grows_device_buffer_and_handles_empty_and_m
     (buf1,) = device.upload_shortlist(small)
     assert buf1 is buf0 and calls == 1
     (buf2,) = device.upload_shortlist(small)
-    assert buf2 is buf0 and calls == 1  # read-only cache hit skipped the upload
+    assert buf2 is buf0 and calls == 1
 
-    # Growing past capacity reallocates once; a smaller shortlist after it reuses the larger buffer.
     big_n = buf0.shape[0] + 64
     big_vals = np.arange(big_n, dtype=np.int32)
     (buf3,) = device.upload_shortlist(make_sl(big_vals))
     assert buf3 is not buf0 and buf3.shape[0] >= big_n and calls == 2
     np.testing.assert_array_equal(buf3.to_numpy()[:big_n], big_vals)
 
-    # Mutating a writable shortlist in place never gets a false hit.
     writable = make_sl(np.array([10, 20, 30], dtype=np.int32), readonly=False)
     (buf4,) = device.upload_shortlist(writable)
     assert buf4 is buf3 and calls == 3
@@ -423,8 +440,7 @@ def _reference_bounds(n_genomes: ti.i32, n_combos: ti.i32, flags: GpuColorFlags,
 
 
 def _exhaustive_winners(n_genomes: int, flags, shortlist) -> np.ndarray:
-    """Each genome's winner over its key's shortlist: the highest score, then the lowest combo index. The reference each
-    genome was searched with must bound every combo of it, not only its winner's."""
+    """Each genome's winner over its key's shortlist: the highest score, then the lowest combo index."""
     out = np.zeros((n_genomes, fields.MAX_FTFF_COMBOS, 5), dtype=np.int32)
     _score_every_pair(n_genomes, fields.MAX_FTFF_COMBOS, flags, out)
     bounds = np.zeros((n_genomes, fields.MAX_FTFF_COMBOS), dtype=np.float32)
@@ -442,7 +458,6 @@ def _exhaustive_winners(n_genomes: int, flags, shortlist) -> np.ndarray:
     return winners
 
 
-# Loadouts without CM or FM and with high element stats spend every gem on them: the residual budget binds.
 @pytest.mark.parametrize("n_notes, multipliers, elements", [(400, 1, 1), (40, 1, 1), (400, 0, 1), (400, 0, 60), (2000, 0, 60)])
 def test_the_culled_shortlist_search_finds_the_exhaustive_winners_every_time(n_notes, multipliers, elements):
     inputs = ga_inputs(song(n_notes=n_notes, name=f"Exhaustive {n_notes}"), multipliers=multipliers, elements=elements)
@@ -450,14 +465,13 @@ def test_the_culled_shortlist_search_finds_the_exhaustive_winners_every_time(n_n
     device.ensure_ready()
     device.upload_timeline(inputs.timed_song.timeline_key, ga.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload)
     device.upload_items(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr)
-    fields.ga_init_heuristic_topk.from_numpy(np.ascontiguousarray(inputs.init_heuristic_topk, dtype=np.int32))
-    kernels.start_batch_kernel(0, 1, n_genomes, 20260612, 0)
+    kernels.load_population_kernel(sample_genomes(inputs, n_genomes), n_genomes)
     flags = gpu_color_flags(inputs.color_flags)
     shortlist = device.upload_shortlist(inputs.ftff_shortlist)
 
     def search() -> np.ndarray:
         fields.ga_eval_cache_results.fill(0)
-        kernels.evaluate_kernel(n_genomes, flags, *shortlist)
+        kernels.evaluate_kernel(n_genomes, flags, *shortlist, 0)
         return fields.chunk_best_results.to_numpy()[:n_genomes].copy()
 
     winners = search()
@@ -466,23 +480,10 @@ def test_the_culled_shortlist_search_finds_the_exhaustive_winners_every_time(n_n
     np.testing.assert_array_equal(winners, _exhaustive_winners(n_genomes, flags, inputs.ftff_shortlist))
 
 
-def test_a_table_selects_like_the_stored_surface_would():
-    inputs = ga_inputs(num_runs=3)
-    table = _run(inputs)
-    from gear_optimizer.solver.ga_selection import effective_tables
-
-    rank, sig = effective_tables(registry(), PRIMARY, SECONDARY)
-    selection = select_ga_loadouts(table, rank, sig, 51)
-    assert selection.best_score == selection.scores.max()
-    assert len(selection.scores) == len({
-        (tuple(sorted(rank[row[:6]].tolist())), tuple(sorted(sig[row[6:9]].tolist()))) for row in selection.genomes
-    })
-
-
 @ti.kernel
 def _surface_rows(result: ti.types.ndarray(dtype=ti.i32, ndim=1)):
     stats = ti.Vector([0, 0, 0, 0, 0, 0, 0], dt=ti.i32)
-    for _ in range(1):  # the search's own loops must not be the kernel's top level
+    for _ in range(1):
         result[0] = exact_gem_search(
             ti.Vector([0, 2, 0, 0]), stats, GpuColorFlags(*[0] * 12), 0, fields.ga_gem_reference[0]
         )[0]

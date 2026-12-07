@@ -1,4 +1,4 @@
-"""The loadouts a song's GA hands to the FG stage: the best candidates by Base score, one per effective loadout.
+"""The loadouts a song's Base search hands to the FG stage: the best candidates by Base score, one per effective loadout.
 
 Two loadouts are the same effective loadout when their gears share names and their minis fold to the same signature in
 the song's colors (loadout_equivalence), the hash the stored surface dedups by (pipeline.fg._selected_surface), on dense
@@ -16,7 +16,7 @@ from gear_optimizer.solver.item_registry import MINI_SLOT_INDICES, ItemRegistry
 
 
 class GaSelection(NamedTuple):
-    """The loadouts the GA selected. A loadout's `results` are its Base score and gems: [score, FT, FF, PP, CM, FM,
+    """The selected Base loadouts. A loadout's `results` are its Base score and gems: [score, FT, FF, PP, CM, FM,
     element]; its `base_stats` its pre-gem [PP, CM, FM, primary, secondary, FT, FF]."""
 
     best_score: int
@@ -50,20 +50,41 @@ def effective_tables(registry: ItemRegistry, primary: str, secondary: str) -> tu
     return rank, sig_id
 
 
-def select_ga_loadouts(table: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray, limit: int) -> GaSelection:
-    """The `limit` best of a candidate table (gpu.ga.run_ga: rows [score, ids(9), results(7), base stats(7)], minis
-    sorted) by Base score, one row per effective loadout: the row with its highest score, the earliest on a tie. Equal
-    scores rank by item ids, descending, then by which loadout the table met first."""
-    rows = table.reshape(-1, table.shape[-1])
-    rows = rows[rows[:, 0] > 0]
-    keys = np.hstack([np.sort(gear_rank[rows[:, 1:7]], axis=1), np.sort(mini_sig[rows[:, 7:10]], axis=1)])
-    scores, ids = rows[:, 0].tolist(), (-rows[:, 1:10]).tolist()
-    kept: dict[tuple, int] = {}
-    for index, key in enumerate(map(tuple, keys.tolist())):
-        if key not in kept or scores[index] > scores[kept[key]]:
-            kept[key] = index
-    order = sorted(enumerate(kept.values()), key=lambda stub: (-scores[stub[1]], ids[stub[1]], stub[0]))
-    selected = rows[[index for _stub, index in order[:limit]]]
-    best = selected[0]
-    return GaSelection(int(best[0]), best[1:10], best[10:17], selected[:, 0], selected[:, 1:10], selected[:, 10:17],
-                       selected[:, 17:24])
+def select_top_effective(
+    genomes: np.ndarray,
+    results: np.ndarray,
+    base_stats: np.ndarray,
+    gear_rank: np.ndarray,
+    mini_sig: np.ndarray,
+    limit: int,
+) -> GaSelection:
+    """Top `limit` distinct effective loadouts by Base score (rows with score <= 0 dropped). Equal effective loadouts
+    keep their highest score (earliest on a tie); equal scores rank by item ids descending, then first seen."""
+    valid = results[:, 0] > 0
+    g, r, b = genomes[valid], results[valid], base_stats[valid]
+    scores_arr = r[:, 0]
+    order = np.argsort(-scores_arr, kind="stable")
+    scores_list = scores_arr.tolist()
+    g_list = g.tolist()
+    rank_list = gear_rank.tolist()
+    sig_list = mini_sig.tolist()
+
+    kept: dict[tuple[int, ...], int] = {}
+    cutoff = -1
+    for idx in order.tolist():
+        sc = scores_list[idx]
+        if cutoff >= 0 and sc < cutoff:
+            break
+        row = g_list[idx]
+        key = (
+            *sorted((rank_list[row[0]], rank_list[row[1]], rank_list[row[2]], rank_list[row[3]], rank_list[row[4]], rank_list[row[5]])),
+            *sorted((sig_list[row[6]], sig_list[row[7]], sig_list[row[8]])),
+        )
+        if key not in kept:
+            kept[key] = idx
+            if len(kept) == limit:
+                cutoff = sc
+
+    pick = sorted(kept.values(), key=lambda idx: (-scores_list[idx], [-x for x in g_list[idx]], idx))[:limit]
+    sg, sr, sb = g[pick], r[pick], b[pick]
+    return GaSelection(int(sr[0, 0]), sg[0], sr[0], sr[:, 0], sg, sr, sb)
