@@ -29,7 +29,12 @@ from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_key
 from gear_optimizer.solver.gem_search import GemMemo, gem_winners
 from gear_optimizer.solver.genetic_pipeline import GaInputs
 from gear_optimizer.solver.scoring.fever_solver import _base_surface_pool
-from tests.exact_bnb_support import cpu_seed_and_polish, cpu_voronoi_pincer_scanner, cpu_voronoi_scanner
+from tests.exact_bnb_support import (
+    cpu_fg_pincer_extractor,
+    cpu_seed_and_polish,
+    cpu_voronoi_pincer_scanner,
+    cpu_voronoi_scanner,
+)
 from tests.fg_cache_support import ensure_cache, load_scoring_bundle
 from tests.songs_support import make_song
 
@@ -300,7 +305,7 @@ def test_exact_fg_eligible_leaderboard_matches_bruteforce(tmp_path, seed, primar
 
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, seed_fg, (bundle, payload),
-        limit=limit, context=(exact_base.dual, pincer, evaluate, cpu_fg),
+        limit=limit, context=(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg),
     )
     got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
@@ -395,7 +400,7 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     )
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, seed_fg, (bundle, payload),
-        limit=limit, context=(exact_base.dual, pincer, evaluate, cpu_fg),
+        limit=limit, context=(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg),
     )
     got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
@@ -445,7 +450,7 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path):
     )
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, seed_fg, (bundle, payload),
-        limit=limit, context=(exact_base.dual, pincer, evaluate, cpu_fg), stream_chunk=16,
+        limit=limit, context=(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg), stream_chunk=16,
     )
     got_fg_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_fg_elig, bf_fg_elig, limit)
@@ -456,7 +461,7 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path):
 def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path, n_minis):
     """End-to-end production GPU parity: runs solve_base_exact and solve_fg_exact through the real GPU callbacks
     (`eval_genomes`, `eval_seed_and_polish`, `voronoi_scan`, `voronoi_pincer_scan`, `eval_fg_batch`) vs brute force."""
-    from gear_optimizer.gpu.fg_scoring import eval_fg_batch
+    from gear_optimizer.gpu.fg_scoring import eval_fg_batch, extract_fg_pincer_gpu
     from gear_optimizer.gpu.ga import eval_genomes, eval_seed_and_polish, voronoi_pincer_scan, voronoi_scan
 
     inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=1337, mode="precise", n_minis=n_minis, burst_chart=True)
@@ -493,10 +498,11 @@ def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path, n_minis):
     _assert_ranked_leaderboard_matches(got_base_by_eff, bf_base_by_eff, limit)
 
     gpu_fg = lambda bc, fl: eval_fg_batch(bc, inputs.timed_song, "Rush", bundle, floors=fl, abort_requested=never_abort)
+    gpu_extract = lambda fr, sl, nt, bx, dp, fp: extract_fg_pincer_gpu(fr, sl, nt, bx, dp, fp, never_abort)
     seed_fg = gpu_fg(exact_base.selection.base_stats, exact_base.selection.scores.astype(np.int64) + 1)
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, seed_fg, (bundle, payload),
-        limit=limit, context=(exact_base.dual, gpu_pincer, gpu_eval, gpu_fg),
+        limit=limit, context=(exact_base.dual, gpu_pincer, gpu_extract, gpu_eval, gpu_fg),
     )
     got_fg_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_fg_elig, bf_fg_elig, limit)
@@ -539,7 +545,14 @@ def test_fg_unsorted_gear_rank_across_slots_matches_bruteforce(tmp_path):
     # Pass seed_fg_rows=None so `dual.seed_pool` is fused and tested with unsorted `rev_rank`.
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, None, (bundle, payload),
-        limit=limit, context=(exact_base.dual, cpu_voronoi_pincer_scanner(inputs.curves, payload), evaluate, cpu_fg),
+        limit=limit,
+        context=(
+            exact_base.dual,
+            cpu_voronoi_pincer_scanner(inputs.curves, payload),
+            cpu_fg_pincer_extractor(inputs.curves),
+            evaluate,
+            cpu_fg,
+        ),
     )
     got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, rev_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)

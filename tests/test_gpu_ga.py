@@ -158,7 +158,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     c_sl, _cwpt, _cwpre, _cwk, c_cp, c_pmn, c_box, c_alive, (cb_sl, cb_cp, cb_mn, cb_pmn) = cpu_pincer(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params
     )
-    monkeypatch.setattr(ga, "MAX_VORONOI_SURFACES", 5)
+    monkeypatch.setattr(ga, "MAX_PINCER_SURFACES", 5)
     g_sl, _gwpt, _gwpre, _gwk, g_cp, g_pmn, g_box, g_alive, (gb_sl, gb_cp, gb_mn, gb_pmn) = ga.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params, lambda: False
     )
@@ -189,6 +189,24 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     assert np.all(g4_alive[c_alive]), "coarse stride=4 tile compaction must never drop a CPU-surviving surface"
     assert g4_box[0] <= c_box[0] and g4_box[1] >= c_box[1]
     assert g4_box[2] <= c_box[2] and g4_box[3] >= c_box[3]
+
+    # Sound tile-level `do_sub=True, stride=2` must upper-bound exact CPU piece & sub-box slacks/caps/mins.
+    params_s2 = (*params[:7], True, True, 2)
+    g2_sl, _g2wpt, _g2wpre, _g2wk, g2_cp, g2_pmn, g2_box, g2_alive, (g2b_sl, g2b_cp, g2b_mn, g2b_pmn) = ga.voronoi_pincer_scan(
+        (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params_s2, lambda: False
+    )
+    assert np.all(g2_alive[c_alive])
+    assert g2_box[0] <= c_box[0] and g2_box[1] >= c_box[1]
+    assert g2_box[2] <= c_box[2] and g2_box[3] >= c_box[3]
+    for m in range(n_j):
+        if c_sl[m, m] > -1.0e17:
+            assert np.all(g2_sl[m] >= c_sl[m] - 1.0e-2)
+            assert np.all(g2_cp[m] >= c_cp[m])
+            assert np.all(g2_pmn[m] <= c_pmn[m])
+    assert np.all(g2b_sl[active_b] >= cb_sl[active_b] - 1.0e-2)
+    assert np.all(g2b_cp[active_b] >= cb_cp[active_b])
+    assert np.all(g2b_mn[active_b] <= cb_mn[active_b])
+    assert np.all(g2b_pmn[active_b] <= cb_pmn[active_b])
 
 
 def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():
@@ -652,3 +670,41 @@ def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, se
         assert set(sub_cpu) == set(gpu_split)
         for key, cw in sub_cpu.items():
             assert gpu_split[key].inner_row[0] == cw.inner_row[0]
+
+
+def test_gpu_extract_fg_pincer_bounds_cpu_reference(tmp_path):
+    """GPU `extract_fg_pincer_gpu` must soundly enclose every CPU-surviving FG Pincer surface and CM/FM box."""
+    from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+    from gear_optimizer.gpu import fg_scoring
+    from tests.exact_bnb_support import cpu_fg_pincer_extractor
+    from tests.fg_cache_support import ensure_cache, load_scoring_bundle
+    from tests.songs_support import make_song
+
+    ts = np.concatenate([np.linspace(0.2, 14.0, 40), np.linspace(14.15, 22.0, 80)])
+    timed = make_song(tuple(np.round(ts, 3).tolist()), mode="precise", name="ExtParity", difficulty="Hard", primary="Rush", secondary="Chill")
+    curves = ga.stat_curves()
+    inputs = ga_inputs(timed)
+    payload = build_timeline_payload(timed, curves)
+    with temporary_frontier_cache_scope(tmp_path):
+        ensure_cache(timed, curves)
+        bundle = load_scoring_bundle(timed, curves)
+
+    values = np.array([2200.0, 2350.0, 2100.0], dtype=np.float64)
+    prices = np.array([[0.8, 1.5, 1.5, 0.8, 0.8], [0.8, 0.0, 0.0, 0.0, 0.0], [0.8, -1.0, -1.0, -0.5, -0.5]], dtype=np.float64)
+    boxes = (10, 160, 10, 160, 0, 160, 0, 160)
+    notes = (100, 20)
+    fg_params = (800_000.0, 120.0)
+    frontiers = (bundle, (timed.timeline_key, payload))
+
+    c_eff, c_grt, c_mm, c_box = cpu_fg_pincer_extractor(curves)(frontiers, inputs.ftff_shortlist, notes, boxes, (values, prices), fg_params)
+    g_eff, g_grt, g_mm, g_box = fg_scoring.extract_fg_pincer_gpu(
+        frontiers, inputs.ftff_shortlist, notes, boxes, (values, prices), fg_params, lambda: False
+    )
+    assert c_eff.shape[0] > 0 and c_box[0] <= c_box[1]
+    assert g_box[0] <= c_box[0] and g_box[1] >= c_box[1]
+    assert g_box[2] <= c_box[2] and g_box[3] >= c_box[3]
+    gpu_cells = {(int(r[0]), int(r[2])) for r in g_mm.tolist()}
+    cpu_cells = {(int(r[0]), int(r[2])) for r in c_mm.tolist()}
+    assert cpu_cells <= gpu_cells
+    assert g_eff.shape[0] >= c_eff.shape[0]

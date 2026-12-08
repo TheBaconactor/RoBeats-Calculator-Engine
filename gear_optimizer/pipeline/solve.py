@@ -61,6 +61,23 @@ def _gpu_pincer_scan(
     return voronoi_pincer_scan(timeline_ctx, surfaces, dual_tables, box, params, get_gpu_executor().abort_requested)
 
 
+def _gpu_extract_fg_pincer(
+    frontiers: tuple[Any, tuple[tuple | None, Any]],
+    shortlist: Any,
+    notes: tuple[int, int],
+    boxes: tuple[int, int, int, int, int, int, int, int],
+    dual_pair: tuple[np.ndarray, np.ndarray],
+    fg_params: tuple[float, float],
+):
+    """On the GPU owner thread: parallel FG Pincer surface extraction from resident VRAM tables."""
+    from gear_optimizer.gpu.executor import get_gpu_executor
+    from gear_optimizer.gpu.fg_scoring import extract_fg_pincer_gpu
+
+    return extract_fg_pincer_gpu(
+        frontiers, shortlist, notes, boxes, dual_pair, fg_params, get_gpu_executor().abort_requested
+    )
+
+
 def _gpu_eval_fg_batch(
     base_components: np.ndarray,
     song: Any,
@@ -111,6 +128,9 @@ def run_ga(song: Any, executor: Any) -> tuple:
     def scan_pincer(tl_ctx, surfaces, dual_tables, box, params):
         return executor.call(_gpu_pincer_scan, tl_ctx, surfaces, dual_tables, box, params)
 
+    def extract_fg_pincer(frontiers, shortlist, notes, boxes, dual_pair, fg_params):
+        return executor.call(_gpu_extract_fg_pincer, frontiers, shortlist, notes, boxes, dual_pair, fg_params)
+
     def evaluate_fg(base_components: np.ndarray, floors: np.ndarray | None) -> dict:
         return executor.call(
             _gpu_eval_fg_batch,
@@ -135,7 +155,7 @@ def run_ga(song: Any, executor: Any) -> tuple:
         prepare_fg_static(song)
     return fg_turn(
         song, exact.selection, dual=exact.dual, payload=payload,
-        pincer_scan=scan_pincer, evaluate_batch=evaluate_batch, evaluate_fg=evaluate_fg,
+        pincer_scan=scan_pincer, extract_fg=extract_fg_pincer, evaluate_batch=evaluate_batch, evaluate_fg=evaluate_fg,
     )
 
 

@@ -13,6 +13,7 @@ from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
 from gear_optimizer.solver.exact_bnb import (
     BatchEvaluator,
+    FgPincerExtractor,
     PincerScanner,
     SeedPolishEvaluator,
     VoronoiScanner,
@@ -478,3 +479,172 @@ def cpu_seed_and_polish(
         return np.vstack([g1, g2]), np.vstack([r1, r2]), np.vstack([s1, s2])
 
     return run
+
+
+@jit(nopython=True, cache=True)
+def _cpu_fg_extract_cells(frontier_idx, shortlist_count, pool_arrays, tl_arrays, notes, multipliers, boxes, dual_pair, fg_params):
+    """Reference CPU FG Pincer surface extractor for GPU-free brute-force tests and GPU-vs-CPU parity."""
+    f_offsets, f_lengths, pattern_ids, pattern_words, counts, head_coeffs = pool_arrays
+    tl_off, tl_cnt, tl_bf, tl_bn, tl_hc = tl_arrays
+    head_len, body_total = notes
+    combo, fever = multipliers
+    min_cm, max_cm, min_fm, max_fm, min_ft, max_ft, min_ff, max_ff = boxes
+    values, prices = dual_pair
+    threshold, c_pp = fg_params
+    n_j, pos_c, margin = values.shape[0], c_pp >= 0.0, float(head_len + body_total) + 4.0
+
+    side = MAX_STAT + 1
+    cost = np.full((side, side), GEM_BUDGET + 1, dtype=np.int32)
+    for ft in range(side):
+        for ff in range(side):
+            if shortlist_count[ft * side + ff] > 0:
+                cost[ft, ff] = 0
+    for ft in range(side):
+        for ff in range(side):
+            c = cost[ft, ff]
+            if c < GEM_BUDGET:
+                nff = min(MAX_STAT, ff + STAT_GEM_GAIN_FEVER)
+                if c + 1 < cost[ft, nff]:
+                    cost[ft, nff] = c + 1
+    for ff in range(side):
+        for ft in range(side):
+            c = cost[ft, ff]
+            if c < GEM_BUDGET:
+                nft = min(MAX_STAT, ft + STAT_GEM_GAIN_FEVER)
+                if c + 1 < cost[nft, ff]:
+                    cost[nft, ff] = c + 1
+
+    n_pat, h = pattern_words.shape[0], min(head_len, 100)
+    head_gc = np.zeros((n_pat, 4), dtype=np.int32)
+    for p in range(n_pat):
+        if (pattern_words[p, 4] | pattern_words[p, 5] | pattern_words[p, 6] | pattern_words[p, 7]) != 0:
+            n_gn = n_gf = s_gn = s_gf = 0
+            for bi in range(h):
+                w, b = bi >> 5, bi & 31
+                if ((pattern_words[p, 4 + w] >> b) & 1) != 0:
+                    if ((pattern_words[p, w] >> b) & 1) != 0:
+                        n_gf += 1
+                        s_gf += bi + 1
+                    else:
+                        n_gn += 1
+                        s_gn += bi + 1
+            head_gc[p, 0], head_gc[p, 1], head_gc[p, 2], head_gc[p, 3] = n_gn, n_gf, s_gn, s_gf
+
+    cap = 4096
+    sh_eff = np.empty((cap, 4), dtype=np.float64)
+    sh_g = np.empty((cap, 4), dtype=np.float64)
+    u_mm = np.empty((cap, 4), dtype=np.int32)
+    n_u = 0
+    t_lo_cm, t_hi_cm, t_lo_fm, t_hi_fm = MAX_STAT, -1, MAX_STAT, -1
+    c_lo, c_hi, f_lo, f_hi = combo[min_cm], combo[max_cm], fever[min_fm], fever[max_fm]
+    cg_all = c_lo if pos_c else c_hi
+    fg_all = f_lo if pos_c else f_hi
+
+    for ft in range(min_ft, max_ft + 1):
+        for ff in range(min_ff, max_ff + 1):
+            if cost[ft, ff] > GEM_BUDGET:
+                continue
+            fid = frontier_idx[ft, ff]
+            if fid < 0:
+                continue
+            off_tl, cnt_tl = tl_off[ft, ff], tl_cnt[ft, ff]
+            ba = be = bf_c = bg_c = 0.0
+            best_v = -1.0
+            for k in range(off_tl, off_tl + cnt_tl):
+                rf, rn = tl_hc[k, 3] * 0.01, tl_hc[k, 2] * 0.01
+                a0, e0 = float(tl_bf[k]) + rf, float(tl_bn[k]) + rn
+                f0, g0 = float(tl_hc[k, 1]) - rf, float(tl_hc[k, 0]) - rn
+                v = (a0 * c_hi + f0) * f_hi + (e0 * c_hi + g0)
+                if v > best_v:
+                    best_v, ba, be, bf_c, bg_c = v, a0, e0, f0, g0
+            has_base = best_v > 0.0
+            for r in range(f_offsets[fid], f_offsets[fid] + f_lengths[fid]):
+                pid, bf, bg, bfg = pattern_ids[r], counts[r, 0], counts[r, 1], counts[r, 2]
+                gc = head_gc[pid]
+                if bg == 0 and gc[0] == 0 and gc[1] == 0:
+                    continue
+                hc = head_coeffs[pid]
+                rf, rn, rgf, rgn = hc[3] * 0.01, hc[2] * 0.01, gc[3] * 0.01, gc[2] * 0.01
+                ag, eg, fg, gg = float(bfg) + rgf, float(bg - bfg) + rgn, float(gc[1]) - rgf, float(gc[0]) - rgn
+                ae, ee = float(bf) + rf - ag / 3.0, float(body_total - bf) + rn - eg / 3.0
+                fe, ge = float(hc[1]) - rf - fg / 3.0, float(hc[0]) - rn - gg / 3.0
+                ok_tile = False
+                for cc0 in range(min_cm, max_cm + 1, 16):
+                    cc1 = min(cc0 + 15, max_cm)
+                    c0v, c1v = combo[cc0], combo[cc1]
+                    ac_t, bc_t = ae * c1v + fe, ee * c1v + ge
+                    cg_n = c0v if pos_c else c1v
+                    ag_n, bg_n = ag * cg_n + fg, eg * cg_n + gg
+                    ba_t, bb_t = ba * c0v + bf_c, be * c0v + bg_c
+                    for cf0 in range(min_fm, max_fm + 1, 16):
+                        cf1 = min(cf0 + 15, max_fm)
+                        f0v, f1v = fever[cf0], fever[cf1]
+                        phi_hi = ac_t * f1v + bc_t
+                        fg_n = f0v if pos_c else f1v
+                        c_psi_lo = c_pp * (ag_n * fg_n + bg_n)
+                        rq = (threshold + c_psi_lo) / phi_hi
+                        ok = True
+                        t_b_hi = 1.0e30
+                        for j in range(n_j):
+                            if (
+                                ((ft <= 0 or ft >= MAX_STAT) and prices[j, 3] < 0.0)
+                                or ((ff <= 0 or ff >= MAX_STAT) and prices[j, 4] < 0.0)
+                                or ((cc0 <= 0 or cc1 >= MAX_STAT) and prices[j, 1] < 0.0)
+                                or ((cf0 <= 0 or cf1 >= MAX_STAT) and prices[j, 2] < 0.0)
+                            ):
+                                continue
+                            cc_e = cc0 if prices[j, 1] >= 0.0 else cc1
+                            cf_e = cf0 if prices[j, 2] >= 0.0 else cf1
+                            bv = values[j] - prices[j, 3] * ft - prices[j, 4] * ff - prices[j, 1] * cc_e - prices[j, 2] * cf_e
+                            if bv < rq:
+                                ok = False
+                                break
+                            if bv < t_b_hi:
+                                t_b_hi = bv
+                        if ok and has_base:
+                            bp_lo = (ba_t * f0v + bb_t) * 0.999999
+                            dk = phi_hi * 1.000001 - bp_lo
+                            b_use = (t_b_hi + 0.1) if dk > 0.0 else max(0.0, rq - 0.1)
+                            c_psi_s = c_psi_lo * (0.999999 if c_psi_lo >= 0.0 else 1.000001)
+                            if dk * b_use - c_psi_s + margin <= 0.0:
+                                ok = False
+                        if ok:
+                            ok_tile = True
+                            t_lo_cm, t_hi_cm = min(t_lo_cm, cc0), max(t_hi_cm, cc1)
+                            t_lo_fm, t_hi_fm = min(t_lo_fm, cf0), max(t_hi_fm, cf1)
+                if ok_tile:
+                    if n_u == sh_eff.shape[0]:
+                        nc = sh_eff.shape[0] * 2
+                        ne, ng, nm = np.empty((nc, 4), dtype=np.float64), np.empty((nc, 4), dtype=np.float64), np.empty((nc, 4), dtype=np.int32)
+                        ne[:n_u], ng[:n_u], nm[:n_u] = sh_eff[:n_u], sh_g[:n_u], u_mm[:n_u]
+                        sh_eff, sh_g, u_mm = ne, ng, nm
+                    sh_eff[n_u, 0], sh_eff[n_u, 1], sh_eff[n_u, 2], sh_eff[n_u, 3] = ae, ee, fe, ge
+                    sh_g[n_u, 0], sh_g[n_u, 1], sh_g[n_u, 2], sh_g[n_u, 3] = ag, eg, fg, gg
+                    u_mm[n_u, 0], u_mm[n_u, 1], u_mm[n_u, 2], u_mm[n_u, 3] = ft, ft, ff, ff
+                    n_u += 1
+    out_box = (t_lo_cm, t_hi_cm, t_lo_fm, t_hi_fm) if n_u > 0 else (MAX_STAT, -1, MAX_STAT, -1)
+    return sh_eff[:n_u], sh_g[:n_u], u_mm[:n_u], out_box
+
+
+def cpu_fg_pincer_extractor(curves: StatCurves) -> FgPincerExtractor:
+    """Reference CPU FG Pincer surface extractor for GPU-free tests and GPU-vs-CPU parity."""
+    mult = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
+
+    def extract(frontiers, shortlist, notes, boxes, dual_pair, fg_params):
+        bundle, (_tl_key, payload) = frontiers
+        pool = bundle.pool
+        used_n = int(payload.frontier_pool_used)
+        tl_arrays = (
+            payload.grid_frontier_offset[0], payload.grid_frontier_count[0],
+            payload.grid_frontier_body_fever_pool[0, :used_n], payload.grid_frontier_body_normal_pool[0, :used_n],
+            payload.grid_frontier_head_coeffs_pool[0, :used_n],
+        )
+        pool_arrays = (
+            pool.frontier_offsets, pool.frontier_lengths, pool.pattern_ids,
+            pool.pattern_words, pool.counts, pool.head_coeffs,
+        )
+        return _cpu_fg_extract_cells(
+            bundle.frontier_idx_by_stat, shortlist.count, pool_arrays, tl_arrays, notes, mult, boxes, dual_pair, fg_params
+        )
+
+    return extract

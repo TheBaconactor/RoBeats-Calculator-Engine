@@ -23,6 +23,7 @@ from gear_optimizer.solver.timing_envelope import TimedSong
 from . import device, fg_scoring, fields, kernels
 from .fields import (
     MAX_GENOMES,
+    MAX_PINCER_SURFACES,
     MAX_SLOTS,
     MAX_SWAP_CENTERS,
     MAX_VORONOI_SURFACES,
@@ -262,7 +263,7 @@ def voronoi_pincer_scan(
         raise RuntimeError("GpuExecutor aborted: before voronoi_pincer_scan")
 
     do_sub_i = 1 if do_sub else 0
-    need_pre_i = 1 if (do_sub or bool(np.any(mus != 0.0))) else 0
+    need_pre_i = (1 if bool(np.any(mus[:, 3] != 0.0)) else 0) | (2 if bool(np.any(mus[:, 4] != 0.0)) else 0)
     stride_i = max(1, int(stride))
     cm_step = max(1, (max_cm - min_cm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
     fm_step = max(1, (max_fm - min_fm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
@@ -279,10 +280,10 @@ def voronoi_pincer_scan(
         kernels.pincer_prep_kernel(n_j, do_sub_i, lams32, mus32, ve32, vf32, ce32, cf32)
         alive = np.empty(n_u, dtype=np.int32) if want_alive else None
         last_off, last_cnt = 0, 0
-        for off in range(0, n_u, MAX_VORONOI_SURFACES):
+        for off in range(0, n_u, MAX_PINCER_SURFACES):
             if abort_requested():
                 raise RuntimeError(f"GpuExecutor aborted: voronoi_pincer_scan chunk {off}")
-            cnt = min(MAX_VORONOI_SURFACES, n_u - off)
+            cnt = min(MAX_PINCER_SURFACES, n_u - off)
             eff_c = np.ascontiguousarray(eff_arr[off : off + cnt], dtype=np.float32)
             grt_c = np.ascontiguousarray(great_arr[off : off + cnt], dtype=np.float32)
             mm_c = np.ascontiguousarray(mm_arr[off : off + cnt], dtype=np.int32)
@@ -428,12 +429,22 @@ def warmup() -> None:
         (1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, True, True, 1),
         lambda: False,
     )
+    fg_bundle = _warmup_fg_bundle()
     fg_scoring.eval_fg_batch(
         np.array([[20, 20, 20, 100, 100, 150, 150], [30, 30, 30, 120, 120, 150, 150]], dtype=np.int32),
         song,
         "Rush",
-        _warmup_fg_bundle(),
+        fg_bundle,
         floors=np.array([-1, 0], dtype=np.int64),
         abort_requested=lambda: False,
+    )
+    fg_scoring.extract_fg_pincer_gpu(
+        (fg_bundle, (song.timeline_key, None)),
+        inputs.ftff_shortlist,
+        (48, 0),
+        (0, 10, 0, 10, 0, 10, 0, 10),
+        (np.full(2, 500.0, dtype=np.float64), np.zeros((2, 5), dtype=np.float64)),
+        (1.0, 0.0),
+        lambda: False,
     )
     ti.sync()

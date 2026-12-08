@@ -20,7 +20,8 @@ GA_WINNER_COLS = 6  # score + 1 (0: none), FT/FF combo, PP, CM, FM and element g
 GA_RESULT_COLS = 7  # score, FT, FF, PP, CM, FM and element gems
 
 # Dual-ceiling Voronoi + 8x8 sub-box + FG Pincer scan tables (Base and FG).
-MAX_VORONOI_SURFACES = 32768
+MAX_VORONOI_SURFACES = 16384
+MAX_PINCER_SURFACES = 131072
 MAX_VORONOI_VERTICES = 32
 VORONOI_SUB_SIDE = 8
 VORONOI_SUB_BINS = VORONOI_SUB_SIDE * VORONOI_SUB_SIDE
@@ -108,11 +109,11 @@ _FIELDS = {
     "ga_lane_best_results": (ti.i32, (MAX_GENOMES, GA_FTFF_LANES, GA_WINNER_COLS)),
     "chunk_best_results": (ti.i32, (MAX_GENOMES, GA_WINNER_COLS)),
     # Dual-ceiling Voronoi + 8x8 sub-box + FG Pincer scanner tables (Base & FG).
-    "vor_eff": (ti.f32, MAX_VORONOI_SURFACES, 4),
-    "vor_great": (ti.f32, MAX_VORONOI_SURFACES, 4),
-    "vor_mm": (ti.i32, MAX_VORONOI_SURFACES, 4),
+    "vor_eff": (ti.f32, MAX_PINCER_SURFACES, 4),
+    "vor_great": (ti.f32, MAX_PINCER_SURFACES, 4),
+    "vor_mm": (ti.i32, MAX_PINCER_SURFACES, 4),
     "vor_rel": (ti.f32, (MAX_VORONOI_SURFACES, MAX_VORONOI_VERTICES)),
-    "vor_u_alive": (ti.i32, MAX_VORONOI_SURFACES),
+    "vor_u_alive": (ti.i32, MAX_PINCER_SURFACES),
     "vor_val": (ti.f32, MAX_VORONOI_VERTICES),
     "vor_p1": (ti.f32, MAX_VORONOI_VERTICES),
     "vor_p2": (ti.f32, MAX_VORONOI_VERTICES),
@@ -124,12 +125,18 @@ _FIELDS = {
     "vor_v_free": (ti.f32, (MAX_VORONOI_VERTICES, GEM_BUDGET + 1)),
     "vor_cost_e": (ti.f32, (VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)),
     "vor_cost_f": (ti.f32, (VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)),
+    "vor_min_cost_e": (ti.f32, VORONOI_PINCER_K + 1),
     "vor_base_up": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
     "vor_base_ft": (ti.f32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1), 4),
     "vor_base_ff": (ti.f32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1), 4),
+    "vor_base_ft_ub": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
+    "vor_base_ff_ub": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
     "vor_sd_ff_ub": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
     "vor_sd_ft_ub": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
     "vor_su_ub": (ti.f32, (GRID_SIZE, GRID_SIZE), 4),
+    "vor_su_k_ub": (ti.f32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1), 4),
+    "vor_su_k_win": (ti.f32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1), 4),
+    "vor_su_k_a": (ti.i32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1)),
     "vor_v_sl": (ti.i32, (MAX_VORONOI_VERTICES, MAX_VORONOI_VERTICES)),
     "vor_v_wsl": (ti.i32, MAX_VORONOI_VERTICES),
     "vor_v_wpt": (ti.i32, MAX_VORONOI_VERTICES, 3),
@@ -153,7 +160,10 @@ _FIELDS = {
     "fg_pref_f": (ti.f32, (GRID_SIZE, GRID_SIZE)),
     "fg_f_off": (ti.i32, GRID_SIZE * GRID_SIZE),
     "fg_f_len": (ti.i32, GRID_SIZE * GRID_SIZE),
+    "fg_f_max_bf": (ti.i32, GRID_SIZE * GRID_SIZE),
     "fg_f_shape": (ti.f32, GRID_SIZE * GRID_SIZE, 4),
+    "fg_post_mask": (ti.i32, (GRID_SIZE, GRID_SIZE)),
+    "fg_ext_count": (ti.i32, 1),
     "fg_in_stats": (ti.i32, FG_MAX_BATCH, 7),
     "fg_in_floor": (ti.i32, FG_MAX_BATCH),
     "fg_in_caps": (ti.i32, FG_MAX_BATCH, 2),

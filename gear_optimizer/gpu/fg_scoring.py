@@ -57,25 +57,35 @@ from .scoring import (
 _U32_2D = ti.types.ndarray(dtype=ti.u32, ndim=2)
 _I32_2D = ti.types.ndarray(dtype=ti.i32, ndim=2)
 _I32_1D = ti.types.ndarray(dtype=ti.i32, ndim=1)
+_F32_2D = ti.types.ndarray(dtype=ti.f32, ndim=2)
+_F32_1D = ti.types.ndarray(dtype=ti.f32, ndim=1)
 _EMPTY_I32_1D = np.zeros(1, dtype=np.int32)
 _EMPTY_SURF = np.zeros((1, 4), dtype=np.int32)
 _EMPTY_PW = np.zeros((1, 8), dtype=np.uint32)
 _EMPTY_PM = np.zeros((1, 6), dtype=np.int32)
 _FG_MIN_SURF_CAP = 65536
 _FG_MIN_PAT_CAP = 1024
+_FG_MIN_EXT_CAP = 65536
 
 _fg_bundle_ref: tuple | None = None
 _fg_surf_buf = None
 _fg_pw_buf = None
 _fg_pm_buf = None
+_fg_ext_eff_buf = None
+_fg_ext_grt_buf = None
+_fg_ext_mm_buf = None
 
 
 def _clear_fg_state() -> None:
     global _fg_bundle_ref, _fg_surf_buf, _fg_pw_buf, _fg_pm_buf
+    global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf
     _fg_bundle_ref = None
     _fg_surf_buf = None
     _fg_pw_buf = None
     _fg_pm_buf = None
+    _fg_ext_eff_buf = None
+    _fg_ext_grt_buf = None
+    _fg_ext_mm_buf = None
 
 
 register_reset_hook(_clear_fg_state)
@@ -139,10 +149,14 @@ def upload_fg_bundle_kernel(
         fields.fg_f_len[f] = f_len[f]
         body_total = ti.cast(meta[1], ti.f32)
         max_a, max_f, tot_ae, tot_fg = ti.f32(0.0), ti.f32(0.0), ti.f32(0.0), ti.f32(0.0)
+        max_bf = ti.i32(0)
         off, length = f_off[f], f_len[f]
         for r in range(off, off + length):
             pid = surf_in[r, 0]
-            bf = ti.cast(surf_in[r, 1], ti.f32)
+            bf_i = surf_in[r, 1]
+            if bf_i > max_bf:
+                max_bf = bf_i
+            bf = ti.cast(bf_i, ti.f32)
             bn = body_total - bf
             n_hn, n_hf = ti.cast(pat_meta_in[pid, 0], ti.f32), ti.cast(pat_meta_in[pid, 1], ti.f32)
             rn, rf = ti.cast(pat_meta_in[pid, 2], ti.f32) * 0.01, ti.cast(pat_meta_in[pid, 3], ti.f32) * 0.01
@@ -151,6 +165,7 @@ def upload_fg_bundle_kernel(
             max_f = ti.max(max_f, fv)
             tot_ae = a + e
             tot_fg = fv + gv
+        fields.fg_f_max_bf[f] = max_bf
         fields.fg_f_shape[f] = ti.Vector([max_a, tot_ae - max_a, max_f, tot_fg - max_f])
 
 
@@ -195,8 +210,7 @@ def upload_fg_grid_bounds_kernel():
 
 @ti.kernel
 def copy_fg_arrays_kernel(
-    n_surf: ti.i32,
-    n_pat: ti.i32,
+    meta: ti.types.vector(3, ti.i32),  # [n_surf, n_pat, head_len]
     surf_src: _I32_2D,
     surf_dst: _I32_2D,
     pw_src: _U32_2D,
@@ -204,7 +218,8 @@ def copy_fg_arrays_kernel(
     pm_src: _I32_2D,
     pm_dst: _I32_2D,
 ):
-    """Copy surface and pattern arrays into grow-only device buffers asynchronously."""
+    """Copy surface/pattern arrays into grow-only device buffers and precompute per-pattern head-Great sums."""
+    n_surf, n_pat, h = meta[0], meta[1], ti.min(meta[2], 100)
     for r in range(n_surf):
         for d in ti.static(range(4)):
             surf_dst[r, d] = surf_src[r, d]
@@ -213,6 +228,306 @@ def copy_fg_arrays_kernel(
             pw_dst[p, w] = pw_src[p, w]
         for d in ti.static(range(6)):
             pm_dst[p, d] = pm_src[p, d]
+        n_gn, n_gf, s_gn, s_gf = ti.i32(0), ti.i32(0), ti.i32(0), ti.i32(0)
+        if (pw_src[p, 4] | pw_src[p, 5] | pw_src[p, 6] | pw_src[p, 7]) != ti.u32(0):
+            for bi in range(h):
+                w_idx, bit = bi >> 5, bi & 31
+                if ((pw_src[p, 4 + w_idx] >> ti.u32(bit)) & ti.u32(1)) != ti.u32(0):
+                    if ((pw_src[p, w_idx] >> ti.u32(bit)) & ti.u32(1)) != ti.u32(0):
+                        n_gf += 1
+                        s_gf += bi + 1
+                    else:
+                        n_gn += 1
+                        s_gn += bi + 1
+        pm_dst[p, 6], pm_dst[p, 7], pm_dst[p, 8], pm_dst[p, 9] = n_gn, n_gf, s_gn, s_gf
+
+
+FgExtractSpec = ti.types.struct(
+    n_j=ti.i32,
+    min_cm=ti.i32,
+    max_cm=ti.i32,
+    min_fm=ti.i32,
+    max_fm=ti.i32,
+    min_ft=ti.i32,
+    max_ft=ti.i32,
+    min_ff=ti.i32,
+    max_ff=ti.i32,
+    threshold=ti.f32,
+    c_pp=ti.f32,
+    margin=ti.f32,
+    out_cap=ti.i32,
+)
+
+
+@ti.func
+def _ext_base_beats_fg(phi_hi: ti.f32, bp_lo: ti.f32, b_lo: ti.f32, b_hi: ti.f32, c_psi_s: ti.f32, margin: ti.f32) -> ti.i32:
+    dk = phi_hi - bp_lo
+    b_use = b_hi if dk > 0.0 else b_lo
+    return ti.i32(1) if (dk * b_use - c_psi_s + margin <= 0.0) else ti.i32(0)
+
+
+@ti.kernel
+def extract_fg_pincer_kernel(
+    spec: FgExtractSpec,
+    val_in: _F32_1D,
+    lams_in: _F32_2D,
+    surf_buf: _I32_2D,
+    pm_buf: _I32_2D,
+    eff_out: _F32_2D,
+    grt_out: _F32_2D,
+    mm_out: _I32_2D,
+):
+    """GPU parallel FG Pincer surface extraction: exact post-gem reachability DP, per-cell dual screening,
+    16x16 tile dual + k=0 Base dominance, and tightened surviving CM/FM bounding box."""
+    for j in range(spec.n_j):
+        fields.vor_val[j] = val_in[j]
+        fields.vor_p1[j] = lams_in[j, 1]
+        fields.vor_p2[j] = lams_in[j, 2]
+        fields.vor_p3[j] = lams_in[j, 3]
+        fields.vor_p4[j] = lams_in[j, 4]
+    for _ in range(1):
+        fields.fg_ext_count[0] = 0
+        fields.vor_box[0], fields.vor_box[1], fields.vor_box[2], fields.vor_box[3] = MAX_STAT, -1, MAX_STAT, -1
+    # Separable 161-thread parallel post-gem (FT, FF) reachability DP (exact <= GEM_BUDGET gems).
+    for ft, ff in ti.ndrange(GRID_SIZE, GRID_SIZE):
+        fields.fg_post_mask[ft, ff] = 0 if fields.shortlist_count[ft * GRID_SIZE + ff] > 0 else (GEM_BUDGET + 1)
+    for ft in range(GRID_SIZE):
+        for ff in range(GRID_SIZE):
+            c = fields.fg_post_mask[ft, ff]
+            if c < GEM_BUDGET:
+                nff = ti.min(MAX_STAT, ff + STAT_GEM_GAIN_FEVER)
+                if c + 1 < fields.fg_post_mask[ft, nff]:
+                    fields.fg_post_mask[ft, nff] = c + 1
+    for ff in range(GRID_SIZE):
+        for ft in range(GRID_SIZE):
+            c = fields.fg_post_mask[ft, ff]
+            if c < GEM_BUDGET:
+                nft = ti.min(MAX_STAT, ft + STAT_GEM_GAIN_FEVER)
+                if c + 1 < fields.fg_post_mask[nft, ff]:
+                    fields.fg_post_mask[nft, ff] = c + 1
+
+    head_len = fields.fg_meta[0]
+    body_total = fields.fg_meta[1]
+    s_head = ti.cast(head_len * (head_len + 1), ti.f32) * ti.f32(0.005)
+    f_h = ti.cast(head_len, ti.f32) - s_head
+    pos_c = ti.i32(1) if spec.c_pp >= 0.0 else ti.i32(0)
+    c_lo, c_hi = fields.ref_cm_field[spec.min_cm], fields.ref_cm_field[spec.max_cm]
+    f_lo, f_hi = fields.ref_fm_field[spec.min_fm], fields.ref_fm_field[spec.max_fm]
+    cg_all = c_lo if pos_c != 0 else c_hi
+    fg_all = f_lo if pos_c != 0 else f_hi
+    n_ft = spec.max_ft - spec.min_ft + 1
+    n_ff = spec.max_ff - spec.min_ff + 1
+
+    # 16 parallel lanes per (ft, ff) cell prevent SIMD-group starvation on dense 300-800 surface frontiers.
+    for tid in range(n_ft * n_ff * 16):
+        cell = tid >> 4
+        lane = tid & 15
+        ft = spec.min_ft + (cell // n_ff)
+        ff = spec.min_ff + (cell % n_ff)
+        if fields.fg_post_mask[ft, ff] > GEM_BUDGET:
+            continue
+        fid = fields.fg_frontier_idx[ft, ff]
+        if fid < 0:
+            continue
+        off, length = fields.fg_f_off[fid], fields.fg_f_len[fid]
+        if lane >= length:
+            continue
+        ft_f, ff_f = ti.cast(ft, ti.f32), ti.cast(ff, ti.f32)
+        b_cell = ti.f32(1.0e30)
+        for j in range(spec.n_j):
+            if (
+                ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
+                or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
+                or ((spec.min_cm <= 0 or spec.max_cm >= MAX_STAT) and fields.vor_p1[j] < 0.0)
+                or ((spec.min_fm <= 0 or spec.max_fm >= MAX_STAT) and fields.vor_p2[j] < 0.0)
+            ):
+                continue
+            cm_e = spec.min_cm if fields.vor_p1[j] >= 0.0 else spec.max_cm
+            fm_e = spec.min_fm if fields.vor_p2[j] >= 0.0 else spec.max_fm
+            bv = (
+                fields.vor_val[j] - fields.vor_p3[j] * ft_f - fields.vor_p4[j] * ff_f
+                - fields.vor_p1[j] * ti.cast(cm_e, ti.f32) - fields.vor_p2[j] * ti.cast(fm_e, ti.f32)
+            )
+            if bv < b_cell:
+                b_cell = bv
+        if b_cell <= 0.0:
+            continue
+        max_bf = fields.fg_f_max_bf[fid]
+        phi_fid_hi = ((ti.cast(max_bf, ti.f32) + s_head) * c_hi + f_h) * f_hi + ti.cast(body_total - max_bf, ti.f32) * c_hi
+        th_fid = spec.threshold if pos_c != 0 else ti.max(ti.f32(0.0), spec.threshold + spec.c_pp * phi_fid_hi)
+        if b_cell * phi_fid_hi * 1.00002 < th_fid - 2.0:
+            continue
+        b_sh = fields.vor_base_up[ft, ff]
+        has_base = ti.i32(1) if shape_value(b_sh, c_hi, f_hi) > 0.0 else ti.i32(0)
+        bp_box_lo = shape_value(b_sh, c_lo, f_lo) * 0.99999
+        loc_c0, loc_c1, loc_f0, loc_f1 = MAX_STAT, -1, MAX_STAT, -1
+        r = off + lane
+        while r < off + length:
+            pid = surf_buf[r, 0]
+            bg = surf_buf[r, 2]
+            n_gn, n_gf = pm_buf[pid, 6], pm_buf[pid, 7]
+            if bg == 0 and n_gn == 0 and n_gf == 0:
+                r += 16
+                continue
+            bf, bfg = surf_buf[r, 1], surf_buf[r, 3]
+            hc0, hc1 = ti.cast(pm_buf[pid, 0], ti.f32), ti.cast(pm_buf[pid, 1], ti.f32)
+            rn, rf = ti.cast(pm_buf[pid, 2], ti.f32) * 0.01, ti.cast(pm_buf[pid, 3], ti.f32) * 0.01
+            rgn, rgf = ti.cast(pm_buf[pid, 8], ti.f32) * 0.01, ti.cast(pm_buf[pid, 9], ti.f32) * 0.01
+            ag, eg = ti.cast(bfg, ti.f32) + rgf, ti.cast(bg - bfg, ti.f32) + rgn
+            fg, gg = ti.cast(n_gf, ti.f32) - rgf, ti.cast(n_gn, ti.f32) - rgn
+            ae = ti.cast(bf, ti.f32) + rf - ag * ti.f32(1.0 / 3.0)
+            ee = ti.cast(body_total - bf, ti.f32) + rn - eg * ti.f32(1.0 / 3.0)
+            fe, ge = hc1 - rf - fg * ti.f32(1.0 / 3.0), hc0 - rn - gg * ti.f32(1.0 / 3.0)
+            phi_hi_box = ((ae * c_hi + fe) * f_hi + (ee * c_hi + ge)) * 1.00001
+            c_psi_box = spec.c_pp * ((ag * cg_all + fg) * fg_all + (eg * cg_all + gg))
+            c_psi_box_s = c_psi_box * (0.99999 if c_psi_box >= 0.0 else 1.00001)
+            req_all = (spec.threshold + c_psi_box_s) / phi_hi_box - 0.1
+            if req_all > b_cell + 0.05:
+                r += 16
+                continue
+            if has_base != 0 and _ext_base_beats_fg(
+                phi_hi_box, bp_box_lo, ti.max(ti.f32(0.0), req_all), b_cell + 0.1, c_psi_box_s, spec.margin
+            ) != 0:
+                r += 16
+                continue
+            ok_tile = ti.i32(0)
+            cc0 = spec.min_cm
+            while cc0 <= spec.max_cm:
+                cc1 = ti.min(cc0 + 15, spec.max_cm)
+                c0v, c1v = fields.ref_cm_field[cc0], fields.ref_cm_field[cc1]
+                ac_t, bc_t = ae * c1v + fe, ee * c1v + ge
+                cg_n = c0v if pos_c != 0 else c1v
+                ag_n, bg_n = ag * cg_n + fg, eg * cg_n + gg
+                # Strip-level dual + k=0 Base pre-check skips all dead cf0 tiles in O(n_j).
+                phi_cc_hi = (ac_t * f_hi + bc_t) * 1.00001
+                c_psi_cc = spec.c_pp * (ag_n * fg_all + bg_n)
+                c_psi_cc_s = c_psi_cc * (0.99999 if c_psi_cc >= 0.0 else 1.00001)
+                rq_cc = (spec.threshold + c_psi_cc_s) / phi_cc_hi - 0.1
+                cc_ok = ti.i32(1)
+                cc_b_hi = ti.f32(1.0e30)
+                for j in range(spec.n_j):
+                    if (
+                        ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
+                        or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
+                        or ((cc0 <= 0 or cc1 >= MAX_STAT) and fields.vor_p1[j] < 0.0)
+                        or ((spec.min_fm <= 0 or spec.max_fm >= MAX_STAT) and fields.vor_p2[j] < 0.0)
+                    ):
+                        continue
+                    cc_e = cc0 if fields.vor_p1[j] >= 0.0 else cc1
+                    fm_e = spec.min_fm if fields.vor_p2[j] >= 0.0 else spec.max_fm
+                    bv_c = (
+                        fields.vor_val[j] - fields.vor_p3[j] * ft_f - fields.vor_p4[j] * ff_f
+                        - fields.vor_p1[j] * ti.cast(cc_e, ti.f32) - fields.vor_p2[j] * ti.cast(fm_e, ti.f32)
+                    )
+                    if bv_c < rq_cc:
+                        cc_ok = 0
+                        break
+                    if bv_c < cc_b_hi:
+                        cc_b_hi = bv_c
+                ba_t, bb_t = b_sh[0] * c0v + b_sh[2], b_sh[1] * c0v + b_sh[3]
+                if cc_ok != 0 and has_base != 0:
+                    bp_cc_lo = (ba_t * f_lo + bb_t) * 0.99999
+                    if _ext_base_beats_fg(
+                        phi_cc_hi, bp_cc_lo, ti.max(ti.f32(0.0), rq_cc), cc_b_hi + 0.1, c_psi_cc_s, spec.margin
+                    ) != 0:
+                        cc_ok = 0
+                if cc_ok == 0:
+                    cc0 += 16
+                    continue
+                cf0 = spec.min_fm
+                while cf0 <= spec.max_fm:
+                    cf1 = ti.min(cf0 + 15, spec.max_fm)
+                    if ok_tile != 0 and cc0 >= loc_c0 and cc1 <= loc_c1 and cf0 >= loc_f0 and cf1 <= loc_f1:
+                        cf0 += 16
+                        continue
+                    f0v, f1v = fields.ref_fm_field[cf0], fields.ref_fm_field[cf1]
+                    phi_t_hi = (ac_t * f1v + bc_t) * 1.00001
+                    fg_n = f0v if pos_c != 0 else f1v
+                    c_psi_t = spec.c_pp * (ag_n * fg_n + bg_n)
+                    c_psi_t_s = c_psi_t * (0.99999 if c_psi_t >= 0.0 else 1.00001)
+                    rq = (spec.threshold + c_psi_t_s) / phi_t_hi - 0.1
+                    ok = ti.i32(1)
+                    t_b_hi = ti.f32(1.0e30)
+                    for j in range(spec.n_j):
+                        if (
+                            ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
+                            or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
+                            or ((cc0 <= 0 or cc1 >= MAX_STAT) and fields.vor_p1[j] < 0.0)
+                            or ((cf0 <= 0 or cf1 >= MAX_STAT) and fields.vor_p2[j] < 0.0)
+                        ):
+                            continue
+                        cc_e = cc0 if fields.vor_p1[j] >= 0.0 else cc1
+                        cf_e = cf0 if fields.vor_p2[j] >= 0.0 else cf1
+                        bv_t = (
+                            fields.vor_val[j] - fields.vor_p3[j] * ft_f - fields.vor_p4[j] * ff_f
+                            - fields.vor_p1[j] * ti.cast(cc_e, ti.f32) - fields.vor_p2[j] * ti.cast(cf_e, ti.f32)
+                        )
+                        if bv_t < rq:
+                            ok = 0
+                            break
+                        if bv_t < t_b_hi:
+                            t_b_hi = bv_t
+                    if ok != 0 and has_base != 0:
+                        bp_lo = (ba_t * f0v + bb_t) * 0.99999
+                        if _ext_base_beats_fg(
+                            phi_t_hi, bp_lo, ti.max(ti.f32(0.0), rq), t_b_hi + 0.1, c_psi_t_s, spec.margin
+                        ) != 0:
+                            ok = 0
+                    if ok != 0:
+                        ok_tile = 1
+                        if cc0 < loc_c0:
+                            loc_c0 = cc0
+                        if cc1 > loc_c1:
+                            loc_c1 = cc1
+                        if cf0 < loc_f0:
+                            loc_f0 = cf0
+                        if cf1 > loc_f1:
+                            loc_f1 = cf1
+                    cf0 += 16
+                cc0 += 16
+            if ok_tile != 0:
+                u = ti.atomic_add(fields.fg_ext_count[0], 1)
+                if u < spec.out_cap:
+                    eff_out[u, 0], eff_out[u, 1], eff_out[u, 2], eff_out[u, 3] = ae, ee, fe, ge
+                    grt_out[u, 0], grt_out[u, 1], grt_out[u, 2], grt_out[u, 3] = ag, eg, fg, gg
+                    mm_out[u, 0], mm_out[u, 1], mm_out[u, 2], mm_out[u, 3] = ft, ft, ff, ff
+            r += 16
+        if loc_c1 >= 0:
+            if loc_c0 < fields.vor_box[0]:
+                ti.atomic_min(fields.vor_box[0], loc_c0)
+            if loc_c1 > fields.vor_box[1]:
+                ti.atomic_max(fields.vor_box[1], loc_c1)
+            if loc_f0 < fields.vor_box[2]:
+                ti.atomic_min(fields.vor_box[2], loc_f0)
+            if loc_f1 > fields.vor_box[3]:
+                ti.atomic_max(fields.vor_box[3], loc_f1)
+
+
+@ti.kernel
+def read_fg_ext_meta_kernel(meta_out: _I32_1D):
+    for _ in range(1):
+        meta_out[0] = fields.fg_ext_count[0]
+        meta_out[1] = fields.vor_box[0]
+        meta_out[2] = fields.vor_box[1]
+        meta_out[3] = fields.vor_box[2]
+        meta_out[4] = fields.vor_box[3]
+
+
+@ti.kernel
+def read_fg_ext_surfaces_kernel(
+    n_u: ti.i32,
+    eff_src: _F32_2D,
+    grt_src: _F32_2D,
+    mm_src: _I32_2D,
+    eff_dst: _F32_2D,
+    grt_dst: _F32_2D,
+    mm_dst: _I32_2D,
+):
+    for u in range(n_u):
+        for d in ti.static(range(4)):
+            eff_dst[u, d] = eff_src[u, d]
+            grt_dst[u, d] = grt_src[u, d]
+            mm_dst[u, d] = mm_src[u, d]
 
 
 @ti.func
@@ -780,7 +1095,7 @@ def upload_fg_bundle(
     if _fg_pw_buf is None or _fg_pw_buf.shape[0] < max(1, n_pat):
         cap = max(max(1, n_pat), _FG_MIN_PAT_CAP if _fg_pw_buf is None else (_fg_pw_buf.shape[0] * 3) // 2)
         _fg_pw_buf = ti.ndarray(dtype=ti.u32, shape=(cap, 8))
-        _fg_pm_buf = ti.ndarray(dtype=ti.i32, shape=(cap, 6))
+        _fg_pm_buf = ti.ndarray(dtype=ti.i32, shape=(cap, 10))
     surf_src = (
         np.ascontiguousarray(np.column_stack((pool.pattern_ids, pool.counts)), dtype=np.int32)
         if n_surf > 0
@@ -794,7 +1109,9 @@ def upload_fg_bundle(
     )
     f_off_src = np.ascontiguousarray(pool.frontier_offsets, dtype=np.int32) if n_frontiers > 0 else _EMPTY_I32_1D
     f_len_src = np.ascontiguousarray(pool.frontier_lengths, dtype=np.int32) if n_frontiers > 0 else _EMPTY_I32_1D
-    copy_fg_arrays_kernel(n_surf, n_pat, surf_src, _fg_surf_buf, pw_src, _fg_pw_buf, pm_src, _fg_pm_buf)
+    copy_fg_arrays_kernel(
+        ti.Vector([n_surf, n_pat, head_len]), surf_src, _fg_surf_buf, pw_src, _fg_pw_buf, pm_src, _fg_pm_buf
+    )
     upload_fg_bundle_kernel(
         ti.Vector([head_len, body_total, n_frontiers, n_surf]),
         np.ascontiguousarray(f_idx, dtype=np.int32),
@@ -853,6 +1170,82 @@ def _run_fg_chunk(
     elif seeded:
         fg_finish_winners_kernel(0, n, out)
     return out
+
+
+def extract_fg_pincer_gpu(
+    frontiers: tuple[FgResponseFrontierScoringBundle, tuple[tuple | None, Any]],
+    shortlist: Any,
+    notes: tuple[int, int],
+    boxes: tuple[int, int, int, int, int, int, int, int],
+    dual_pair: tuple[np.ndarray, np.ndarray],
+    fg_params: tuple[float, float],
+    abort_requested: Callable[[], bool],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]:
+    """GPU parallel FG Pincer surface extraction from resident FG bundle + Base timeline VRAM tables."""
+    global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf
+    bundle, (tl_key, tl_payload) = frontiers
+    head_len, body_total = notes
+    min_cm, max_cm, min_fm, max_fm, min_ft, max_ft, min_ff, max_ff = boxes
+    values, prices = dual_pair
+    threshold, c_pp = fg_params
+    empty = (
+        np.empty((0, 4), dtype=np.float32),
+        np.empty((0, 4), dtype=np.float32),
+        np.empty((0, 4), dtype=np.int32),
+        (MAX_STAT, -1, MAX_STAT, -1),
+    )
+    if (
+        min_cm > max_cm or min_fm > max_fm or min_ft > max_ft or min_ff > max_ff
+        or bundle.pool.frontier_offsets.shape[0] == 0 or bundle.pool.pattern_ids.shape[0] == 0
+    ):
+        return empty
+    if abort_requested():
+        raise RuntimeError("GpuExecutor aborted: before extract_fg_pincer_gpu")
+    val32 = np.ascontiguousarray(values, dtype=np.float32)
+    lams32 = np.ascontiguousarray(prices, dtype=np.float32)
+    margin = float(head_len + body_total) + 4.0
+
+    def run():
+        global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf
+        device.ensure_ready()
+        device.upload_shortlist(shortlist)
+        device.ensure_pincer_base_dp(tl_key, tl_payload)
+        surf_buf, _pw_buf, pm_buf = upload_fg_bundle(bundle, head_len, body_total)
+        if _fg_ext_eff_buf is None:
+            _fg_ext_eff_buf = ti.ndarray(dtype=ti.f32, shape=(_FG_MIN_EXT_CAP, 4))
+            _fg_ext_grt_buf = ti.ndarray(dtype=ti.f32, shape=(_FG_MIN_EXT_CAP, 4))
+            _fg_ext_mm_buf = ti.ndarray(dtype=ti.i32, shape=(_FG_MIN_EXT_CAP, 4))
+        while True:
+            cap = int(_fg_ext_eff_buf.shape[0])
+            spec = FgExtractSpec(
+                n_j=int(val32.shape[0]),
+                min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
+                min_ft=min_ft, max_ft=max_ft, min_ff=min_ff, max_ff=max_ff,
+                threshold=float(threshold), c_pp=float(c_pp), margin=margin, out_cap=cap,
+            )
+            extract_fg_pincer_kernel(
+                spec, val32, lams32, surf_buf, pm_buf, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf
+            )
+            meta = np.empty(5, dtype=np.int32)
+            read_fg_ext_meta_kernel(meta)
+            n_ext = int(meta[0])
+            if n_ext <= cap:
+                break
+            new_cap = max(n_ext, cap * 2)
+            _fg_ext_eff_buf = ti.ndarray(dtype=ti.f32, shape=(new_cap, 4))
+            _fg_ext_grt_buf = ti.ndarray(dtype=ti.f32, shape=(new_cap, 4))
+            _fg_ext_mm_buf = ti.ndarray(dtype=ti.i32, shape=(new_cap, 4))
+        if n_ext == 0 or int(meta[1]) > int(meta[2]):
+            return empty
+        eff_np = np.empty((n_ext, 4), dtype=np.float32)
+        grt_np = np.empty((n_ext, 4), dtype=np.float32)
+        mm_np = np.empty((n_ext, 4), dtype=np.int32)
+        read_fg_ext_surfaces_kernel(
+            n_ext, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, eff_np, grt_np, mm_np
+        )
+        return eff_np, grt_np, mm_np, (int(meta[1]), int(meta[2]), int(meta[3]), int(meta[4]))
+
+    return device.with_vulkan_retry(run)
 
 
 def eval_fg_batch(

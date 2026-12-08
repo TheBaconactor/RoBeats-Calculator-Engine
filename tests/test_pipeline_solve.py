@@ -45,10 +45,10 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
         eval_calls.append(("fg", base_components, song_arg, selected_color, scoring_bundle, floors, abort_requested))
         return {"fg": "ok"}
 
-    def fg_turn(song, selection, *, dual=None, payload=None, pincer_scan=None, evaluate_batch=None, evaluate_fg=None):
+    def fg_turn(song, selection, *, dual=None, payload=None, pincer_scan=None, extract_fg=None, evaluate_batch=None, evaluate_fg=None):
         assert not on_executor.is_set()
         assert song.runtime.fg.fg_response_scoring_bundle == "bundle"
-        assert callable(pincer_scan) and callable(evaluate_batch) and callable(evaluate_fg)
+        assert callable(pincer_scan) and callable(extract_fg) and callable(evaluate_batch) and callable(evaluate_fg)
         assert evaluate_fg("stats", "floors") == {"fg": "ok"}
         fg_calls.append((song, selection, dual, payload))
         return "ga result"

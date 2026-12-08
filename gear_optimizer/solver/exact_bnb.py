@@ -33,13 +33,11 @@ from .exact_dual import (
     _eval_10p_caps_batch,
     _eval_vertex,
     _extract_base_surfaces,
-    _extract_fg_pincer_cells,
     _fg_dual_ceiling_jit,
     _initial_dual,
     _optimize_10p_at,
     _optimize_vertex_at,
     _precompute_pincer_costs,
-    _reachable_post_ftff_mask,
     _row_worth,
     _worst_cell_target,
 )
@@ -77,6 +75,17 @@ PincerScanner = Callable[
         tuple[float, float, float, int, int, float, float, bool, bool, int],
     ],
     tuple,
+]
+FgPincerExtractor = Callable[
+    [
+        tuple[FgResponseFrontierScoringBundle, tuple[tuple | None, Any]],
+        Any,
+        tuple[int, int],
+        tuple[int, int, int, int, int, int, int, int],
+        tuple[np.ndarray, np.ndarray],
+        tuple[float, float],
+    ],
+    tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]],
 ]
 
 
@@ -620,9 +629,9 @@ def _add_pincer_cuts(
     if act.size == 0:
         return lams, mus, v_elem, v_free, [], 0
     points = curves.f64["Perfect Points"]
-    add_l, add_m, winners = [], [], []
+    cuts, winners = [], []
     for m in act[np.argsort(-diag[act])].tolist():
-        if len(add_l) >= max_cuts or lams.shape[0] + len(add_l) >= _MAX_VERTICES:
+        if len(cuts) >= max_cuts or lams.shape[0] + len(cuts) >= _MAX_VERTICES:
             break
         bu, bcm, bfm = v_wpt[m].tolist()
         pft, pff = v_wpre[m].tolist()
@@ -651,19 +660,17 @@ def _add_pincer_cuts(
             - nm[3] * pft - nm[4] * pff
         )
         if new_b < old_b - _MIN_CUT_GAIN:
-            add_l.append(nl)
-            add_m.append(nm)
-    if not add_l:
+            cuts.append((nl, nm, n_ve[0], n_vf[0]))
+    if not cuts:
         return lams, mus, v_elem, v_free, winners, 0
-    nl_arr, nm_arr = np.vstack(add_l), np.vstack(add_m)
-    ve_add, vf_add = _eval_10p_caps_batch(space, points, pp_box, max_pre_pp, nl_arr, nm_arr)
+    new_lams, new_mus, new_elem, new_free = zip(*cuts)
     return (
-        np.vstack((lams, nl_arr)),
-        np.vstack((mus, nm_arr)),
-        np.vstack((v_elem, ve_add)),
-        np.vstack((v_free, vf_add)),
+        np.vstack((lams, *new_lams)),
+        np.vstack((mus, *new_mus)),
+        np.vstack((v_elem, *new_elem)),
+        np.vstack((v_free, *new_free)),
         winners,
-        len(add_l),
+        len(cuts),
     )
 
 
@@ -1341,8 +1348,10 @@ def _split_fg_children(
     return None
 
 
-def _cut_stride(box: tuple[int, int, int, int]) -> int:
+def _cut_stride(box: tuple[int, int, int, int], n_u: int = 0) -> int:
     cm_s, fm_s = box[1] - box[0], box[3] - box[2]
+    if n_u > 16384 and cm_s >= 64 and fm_s >= 64:
+        return 8
     if cm_s >= 24 and fm_s >= 24:
         return 4
     if cm_s >= 8 and fm_s >= 8:
@@ -1366,6 +1375,10 @@ def _inherit_pincer_cuts(
     pick = act[np.argsort(-diag[act])][:12] if act.size > 0 else extra[-min(8, extra.size) :]
     keep = np.concatenate((np.arange(base_n), pick))
     return lams[keep], mus[keep], ve[keep], vf[keep]
+
+
+def _probe_stride(box: tuple[int, int, int, int]) -> int:
+    return 2 if (box[1] - box[0] >= 4 and box[3] - box[2] >= 4) else 1
 
 
 def _scan_and_compact(
@@ -1433,7 +1446,8 @@ def _solve_fg_region(
     for restart in range(3):
         box_area = (box[1] - box[0] + 1) * (box[3] - box[2] + 1)
         init_sub = sh_e.shape[0] <= 2048 and box_area <= 3500
-        res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), box, (init_sub, 1 if init_sub else _cut_stride(box)), d_bounds)
+        st0 = _probe_stride(box) if init_sub else _cut_stride(box, sh_e.shape[0])
+        res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), box, (init_sub, st0), d_bounds)
         if res is None:
             return
         p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
@@ -1459,14 +1473,23 @@ def _solve_fg_region(
                 flush_wins()
                 if lams.shape[0] >= _MAX_VERTICES and max_sl > 150.0 and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
                     break
-                if subs is None or is_coarse:
-                    res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, 1), d_bounds)
+                if subs is None or (act_sl.size == 0 and is_coarse):
+                    p_st = 1 if (act_sl.size == 0 or lams.shape[0] >= _MAX_VERTICES) else _probe_stride(cur_box)
+                    res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, p_st), d_bounds)
                     if res is None:
                         return
                     p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
                     subs = p_out[8]
                 if try_probe(p_out):
                     return
+                if is_coarse and lams.shape[0] >= _MAX_VERTICES:
+                    res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, 1), d_bounds)
+                    if res is None:
+                        return
+                    p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
+                    subs = p_out[8]
+                    if try_probe(p_out):
+                        return
                 probed_nj = lams.shape[0]
                 if lams.shape[0] >= _MAX_VERTICES:
                     break
@@ -1482,7 +1505,9 @@ def _solve_fg_region(
                 flush_wins()
                 if max_sl <= 150.0:
                     if subs is None or is_coarse:
-                        res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, 1), d_bounds)
+                        res = _scan_and_compact(
+                            run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, _probe_stride(cur_box)), d_bounds
+                        )
                         if res is None:
                             return
                         p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
@@ -1490,7 +1515,10 @@ def _solve_fg_region(
                     if try_probe(p_out):
                         return
                 break
-            res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (False, _cut_stride(cur_box)), d_bounds)
+            res = _scan_and_compact(
+                run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box,
+                (False, _cut_stride(cur_box, sh_e.shape[0])), d_bounds,
+            )
             if res is None:
                 return
             p_out, (sh_e, sh_g, u_mm), cur_box, is_coarse = res
@@ -1687,8 +1715,8 @@ def _prepare_fg_seed_state(
     top_seed_pool: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     if dual.seed_pool is not None and dual.seed_pool[0].shape[0] > 0:
         sp_g, sp_r, sp_s = dual.seed_pool
-        if sp_g.shape[0] > 640:
-            pick = np.argpartition(-sp_r[:, 0], 640)[:640]
+        if sp_g.shape[0] > 1024:
+            pick = np.argpartition(-sp_r[:, 0], 1024)[:1024]
             top_seed_pool = (sp_g[pick], sp_r[pick], sp_s[pick])
         else:
             top_seed_pool = (sp_g, sp_r, sp_s)
@@ -1728,12 +1756,12 @@ def solve_fg_exact(
     frontiers: tuple[FgResponseFrontierScoringBundle, TimelineFrontierGridPayload],
     *,
     limit: int,
-    context: tuple[DualState, PincerScanner, BatchEvaluator, FgBatchEvaluator],
+    context: tuple[DualState, PincerScanner, FgPincerExtractor, BatchEvaluator, FgBatchEvaluator],
     stream_chunk: int = _FG_STREAM_CHUNK,
 ) -> ExactFgSolve:
     """Find provably optimal `#1..#limit` eligible Force Greats loadouts (`FG > Base`) via GPU Pincer BnC."""
     bundle, payload = frontiers
-    dual, pincer_scan, evaluate_batch, evaluate_fg = context
+    dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg = context
     timed, curves = inputs.timed_song, inputs.curves
     tl_ctx = (timed.timeline_key, None)
     empty_out = (np.empty((0, 9), dtype=np.int32), np.empty((0, 7), dtype=np.int32), np.empty((0, 7), dtype=np.int32))
@@ -1749,25 +1777,11 @@ def solve_fg_exact(
     pp_box, cmfm_box, ftff_box = (mn[0], mx[0]), (mn[1], mx[1], mn[2], mx[2]), (mn[3], mx[3], mn[4], mx[4])
     points = curves.f64["Perfect Points"]
     c_pp = (2.0 / 3.0) * float(points[pp_box[0]]) - 150.0
-    mult = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
-
-    pool, used_n = bundle.pool, int(payload.frontier_pool_used)
-    tl_arrays = (
-        payload.grid_frontier_offset[0], payload.grid_frontier_count[0],
-        payload.grid_frontier_body_fever_pool[0, :used_n], payload.grid_frontier_body_normal_pool[0, :used_n],
-        payload.grid_frontier_head_coeffs_pool[0, :used_n],
-    )
-    pool_arrays = (
-        pool.frontier_offsets, pool.frontier_lengths, pool.pattern_ids,
-        pool.pattern_words, pool.counts, pool.head_coeffs,
-    )
-    fgrid_pack = (bundle.frontier_idx_by_stat, _reachable_post_ftff_mask(inputs.ftff_shortlist.count))
+    ext_frontiers = (bundle, (timed.timeline_key, payload))
 
     def extract_at(thresh: float, ext_dual: tuple[np.ndarray, np.ndarray] | None = None) -> tuple:
         d_pair = ext_dual if ext_dual is not None else (dual.init_values, dual.init_prices)
-        return _extract_fg_pincer_cells(
-            fgrid_pack, pool_arrays, tl_arrays, notes, mult, (*cmfm_box, *ftff_box), d_pair, (thresh, c_pp),
-        )
+        return extract_fg(ext_frontiers, inputs.ftff_shortlist, notes, (*cmfm_box, *ftff_box), d_pair, (thresh, c_pp))
 
     cached_zero: tuple | None = None
     if len(elig) == 0:
@@ -1780,8 +1794,6 @@ def solve_fg_exact(
             cached_zero = extract_at(0.0)
             if cached_zero[0].shape[0] == 0:
                 return ExactFgSolve(all_fg, empty_out)
-    elif dual.seed_pool is not None:
-        _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, max_rounds=1, n_centers=6)
 
     fg_dual = dual
     if cached_zero is not None:

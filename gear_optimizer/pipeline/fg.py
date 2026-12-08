@@ -21,7 +21,14 @@ from gear_optimizer.pipeline.results import SolvedLoadout, SongSolve, solved_fg
 from gear_optimizer.pipeline.song import NativeSong
 from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
-from gear_optimizer.solver.exact_bnb import BatchEvaluator, DualState, FgBatchEvaluator, PincerScanner, solve_fg_exact
+from gear_optimizer.solver.exact_bnb import (
+    BatchEvaluator,
+    DualState,
+    FgBatchEvaluator,
+    FgPincerExtractor,
+    PincerScanner,
+    solve_fg_exact,
+)
 from gear_optimizer.solver.ga_selection import GaSelection
 from gear_optimizer.trace.materialize import (
     FgTraceMaterializationCache,
@@ -56,6 +63,7 @@ def fg_turn(
     dual: DualState,
     payload: Any | None = None,
     pincer_scan: PincerScanner,
+    extract_fg: FgPincerExtractor,
     evaluate_batch: BatchEvaluator,
     evaluate_fg: FgBatchEvaluator,
 ) -> tuple[GaSelection, dict]:
@@ -74,7 +82,7 @@ def fg_turn(
         None,
         (fg_scoring_bundle, tl_payload),
         limit=LOADOUTS_PER_SONG_LIMIT,
-        context=(dual, pincer_scan, evaluate_batch, evaluate_fg),
+        context=(dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg),
     )
     new_genomes, results, keys = fg_exact.outside_loadouts
     if new_genomes.shape[0] == 0:
