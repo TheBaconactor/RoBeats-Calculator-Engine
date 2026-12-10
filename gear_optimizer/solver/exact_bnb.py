@@ -52,6 +52,7 @@ _PROBE_CHUNK = 8_192
 _BASE_STREAM_CHUNK = 32_768
 _FG_STREAM_CHUNK = 16_384
 _MAX_SPLIT_DEPTH = 4
+_NO_TIMING = (np.empty((0, 8), dtype=np.int32), np.empty((0, 0, 5), dtype=np.int16))
 
 BatchEvaluator = Callable[[np.ndarray, int, Callable[[], None] | None], tuple[np.ndarray, np.ndarray]]
 FgBatchEvaluator = Callable[[np.ndarray, np.ndarray | None], dict[tuple[int, ...], Any]]
@@ -72,7 +73,7 @@ PincerScanner = Callable[
         tuple[np.ndarray, np.ndarray, np.ndarray],
         tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
         tuple[int, int, int, int],
-        tuple[float, float, float, int, int, float, float, bool, bool, int],
+        tuple[float, float, float, int, int, float, float, bool, bool, int, bool],
     ],
     tuple,
 ]
@@ -134,8 +135,7 @@ class ExactFgSolve:
 
 
 @jit(nopython=True, cache=True)
-def _prep_piece_tables(items, starts, orig_ids, mini_sigs, tot_prices, primary_j):
-    """Order slots by primary_j worth (equal-sig minis adjacent), plus item stats and suffix min/max lookahead."""
+def _piece_bounds(items, starts, tot_prices):
     n_items, n_j = items.shape[0], tot_prices.shape[0]
     worth = np.empty((n_items, n_j), dtype=np.float64)
     for i in range(n_items):
@@ -143,14 +143,11 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, tot_prices, primary_j
             worth[i, j] = _row_worth(items[i], tot_prices[j])
 
     m0, m1 = starts[6], starts[7]
-    n_mini = m1 - m0
     gear_max = np.empty((6, n_j), dtype=np.float64)
-    order = np.empty(n_items, dtype=np.int64)
     for s in range(6):
         s0, s1 = starts[s], starts[s + 1]
         for j in range(n_j):
             gear_max[s, j] = worth[s0:s1, j].max()
-        order[s0:s1] = s0 + np.argsort(-worth[s0:s1, primary_j])
 
     mini_top3 = np.empty(n_j, dtype=np.float64)
     for j in range(n_j):
@@ -164,6 +161,21 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, tot_prices, primary_j
             elif v > f3:
                 f3 = v
         mini_top3[j] = f1 + f2 + f3
+
+    return worth, gear_max, mini_top3
+
+
+@jit(nopython=True, cache=True)
+def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j):
+    """Order a piece's items and build its suffix lookahead."""
+    worth, gear_max, mini_top3 = bounds
+    n_items, n_j = worth.shape
+    m0, m1 = starts[6], starts[7]
+    n_mini = m1 - m0
+    order = np.empty(n_items, dtype=np.int64)
+    for s in range(6):
+        s0, s1 = starts[s], starts[s + 1]
+        order[s0:s1] = s0 + np.argsort(-worth[s0:s1, primary_j])
 
     m_order = np.arange(m0, m1, dtype=np.int64)
     for a in range(1, n_mini):
@@ -220,10 +232,10 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, tot_prices, primary_j
     msuf1_hi = np.empty((n_mini + 1, 5), dtype=np.int32)
     msuf2_hi = np.empty((n_mini + 1, 5), dtype=np.int32)
     for d in range(5):
-        a = b = c = m1v = m2v = 1 << 30
-        ha = hb = hc = h1v = h2v = -(1 << 30)
-        msuf1[n_mini, d], msuf2[n_mini, d] = m1v, m2v
-        msuf1_hi[n_mini, d], msuf2_hi[n_mini, d] = h1v, h2v
+        a = b = c = 1 << 30
+        ha = hb = hc = -(1 << 30)
+        msuf1[n_mini, d], msuf2[n_mini, d] = a, b
+        msuf1_hi[n_mini, d], msuf2_hi[n_mini, d] = ha, hb
         for k in range(n_mini - 1, -1, -1):
             v = mini_st[k, d]
             if v < a:
@@ -232,22 +244,14 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, tot_prices, primary_j
                 c, b = b, v
             elif v < c:
                 c = v
-            if v < m1v:
-                m2v, m1v = m1v, v
-            elif v < m2v:
-                m2v = v
             if v > ha:
                 hc, hb, ha = hb, ha, v
             elif v > hb:
                 hc, hb = hb, v
             elif v > hc:
                 hc = v
-            if v > h1v:
-                h2v, h1v = h1v, v
-            elif v > h2v:
-                h2v = v
-            msuf1[k, d], msuf2[k, d] = m1v, m1v + m2v
-            msuf1_hi[k, d], msuf2_hi[k, d] = h1v, h1v + h2v
+            msuf1[k, d], msuf2[k, d] = a, a + b
+            msuf1_hi[k, d], msuf2_hi[k, d] = ha, ha + hb
         suf_min[6, d], suf_max[6, d] = a + b + c, ha + hb + hc
         for s in range(5, -1, -1):
             col = gear_st[starts[s] : starts[s + 1], d]
@@ -267,6 +271,43 @@ def _pen5(prices, j, ov):
         if prices[j, d] > 0.0 and ov[d] > 0.0:
             s += prices[j, d] * ov[d]
     return s
+
+
+@jit(inline="always")
+def _fever_gems_to_cell(raw, post):
+    gain = STAT_GEM_GAIN_FEVER
+    if post == MAX_STAT:
+        return (post - raw + gain - 1) // gain
+    if post == 0 and raw <= 0:
+        return 0
+    delta = post - raw
+    return delta // gain if delta >= 0 and delta % gain == 0 else GEM_BUDGET + 1
+
+
+@jit(nopython=True, cache=True)
+def _timing_ok(stats, timing):
+    cells, memo = timing
+    gain = STAT_GEM_GAIN_FEVER
+    # A negative representative of the same residue can only save gems. Above the cap, timing is unchanged.
+    ft = stats[3] % gain - gain if stats[3] < 0 else min(stats[3], MAX_STAT)
+    ff = stats[4] % gain - gain if stats[4] < 0 else min(stats[4], MAX_STAT)
+    row = memo[ft + gain, ff + gain]
+    if row[0] < 0:
+        cost, cm_lo, fm_lo, cm_hi, fm_hi = GEM_BUDGET + 1, MAX_STAT, MAX_STAT, 0, 0
+        for post_ft, post_ff, pre_ft, pre_ff, low_cm, low_fm, high_cm, high_fm in cells:
+            if ft < pre_ft or ff < pre_ff:
+                continue
+            need = _fever_gems_to_cell(ft, post_ft) + _fever_gems_to_cell(ff, post_ff)
+            if need <= GEM_BUDGET:
+                cost = min(cost, need)
+                cm_lo, fm_lo = min(cm_lo, low_cm), min(fm_lo, low_fm)
+                cm_hi, fm_hi = max(cm_hi, high_cm), max(fm_hi, high_fm)
+        row[0], row[1], row[2], row[3], row[4] = cost, cm_lo, fm_lo, cm_hi, fm_hi
+    if (row[3] < MAX_STAT and stats[1] > row[3]) or (row[4] < MAX_STAT and stats[2] > row[4]):
+        return False
+    need_cm = (max(0, row[1] - stats[1]) + STAT_GEM_GAIN_NORMAL - 1) // STAT_GEM_GAIN_NORMAL
+    need_fm = (max(0, row[2] - stats[2]) + gain - 1) // gain
+    return row[0] + need_cm + need_fm <= GEM_BUDGET
 
 
 @jit(inline="always")
@@ -330,7 +371,7 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
     """Resumable chunked multi-vertex DFS with hard pre-gem bounds, overflow penalties, and 8x8 sub-box filtering."""
     gear_short, gear_oid, mini_w, mini_top3, suf1, suf2, mini_sig, mini_oid = tables
     gear_st, mini_st, suf_min, suf_max, msuf1, msuf2, msuf1_hi, msuf2_hi = stat_tables
-    tot_prices, slacks, v_cap, v_pmn, primary_j, hard_ftff = piece_ctx
+    tot_prices, slacks, v_cap, v_pmn, primary_j, hard_ftff, timing = piece_ctx
     sub_sl, sub_cp, sub_mn, sub_pmn = sub_ctx
     depth_a, pos, mini_cur, chosen, used, cur_s = state
 
@@ -442,6 +483,8 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
                                 ok2 = False
                                 break
                         if not ok2 or not _subbox_ok(f_st, leaf_sh, tot_prices, sub_lim, sub_cp, sub_mn, sub_pmn, hard_ftff):
+                            continue
+                        if timing[1].size != 0 and not _timing_ok(f_st, timing):
                             continue
                         if written >= cap:
                             depth_a[0] = 6
@@ -713,11 +756,12 @@ def _probe_all_pieces(
     vor_pieces: tuple, hard_ftff: bool, probe_cap: int,
 ) -> tuple[np.ndarray, bool]:
     """Fast probe across all active Voronoi pieces; returns `(unique_genomes, True)` iff total leaves <= `probe_cap`."""
-    v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn = vor_pieces
+    v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = vor_pieces
     items6, starts, _gems6, fixed6 = space
     fixed5 = fixed6[:5].astype(np.int32)
     buf = np.empty((probe_cap, 9), dtype=np.int32)
     written = 0
+    bounds = None
     for m in range(tot_prices.shape[0]):
         if v_sl[m, m] <= -1.0e17:
             continue
@@ -725,11 +769,13 @@ def _probe_all_pieces(
         act_b = np.flatnonzero(b_sl[b0:b1, m] > -1.0e17)
         if act_b.size == 0:
             continue
-        tables, stat_tables = _prep_piece_tables(items6, starts, orig_ids, mini_sig, tot_prices, m)
+        if bounds is None:
+            bounds = _piece_bounds(items6, starts, tot_prices)
+        tables, stat_tables = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, m)
         state = _init_dfs_state(starts, fixed5, tot_prices.shape[0])
         w, done = _dfs_piece_chunk(
             starts, tables, stat_tables,
-            (tot_prices, v_sl[m], v_cp[m], v_pmn[m], m, hard_ftff),
+            (tot_prices, v_sl[m], v_cp[m], v_pmn[m], m, hard_ftff, timing),
             (b_sl[b0 + act_b], b_cp[b0 + act_b], b_mn[b0 + act_b], b_pmn[b0 + act_b]),
             state, buf[written:],
         )
@@ -744,11 +790,12 @@ def _stream_all_pieces(
     vor_pieces: tuple, hard_ftff: bool, chunk_size: int, on_chunk: Callable[[np.ndarray], float],
 ) -> None:
     """Capless resumable chunked DFS across every active piece; `on_chunk(chunk)` evaluates and returns slack shrink."""
-    v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn = vor_pieces
+    v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = vor_pieces
     items6, starts, _gems6, fixed6 = space
     fixed5 = fixed6[:5].astype(np.int32)
     buf = np.empty((chunk_size, 9), dtype=np.int32)
     slack_drop = 0.0
+    bounds = None
     for m in range(tot_prices.shape[0]):
         if v_sl[m, m] - slack_drop <= -1.0e17:
             continue
@@ -756,7 +803,9 @@ def _stream_all_pieces(
         act_b = np.flatnonzero(b_sl[b0:b1, m] > -1.0e17)
         if act_b.size == 0:
             continue
-        tables, stat_tables = _prep_piece_tables(items6, starts, orig_ids, mini_sig, tot_prices, m)
+        if bounds is None:
+            bounds = _piece_bounds(items6, starts, tot_prices)
+        tables, stat_tables = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, m)
         state = _init_dfs_state(starts, fixed5, tot_prices.shape[0])
         m_sl = v_sl[m] - slack_drop
         m_bsl = b_sl[b0 + act_b] - slack_drop
@@ -764,7 +813,7 @@ def _stream_all_pieces(
         while True:
             w, done = _dfs_piece_chunk(
                 starts, tables, stat_tables,
-                (tot_prices, m_sl, v_cp[m], v_pmn[m], m, hard_ftff),
+                (tot_prices, m_sl, v_cp[m], v_pmn[m], m, hard_ftff, timing),
                 (m_bsl, m_bcp, m_bmn, m_bpm),
                 state, buf,
             )
@@ -883,7 +932,7 @@ def solve_base_exact(
         probe_lim = min(_PROBE_CHUNK, stream_chunk)
         while True:
             v_pmn, b_pmn = zero_pmn(prcs.shape[0])
-            v_pieces = (vor[0], vor[2], v_pmn, vor[4][0], vor[4][1], vor[4][2], b_pmn)
+            v_pieces = (vor[0], vor[2], v_pmn, *vor[4], b_pmn, _NO_TIMING)
             surv, ok = _probe_all_pieces(space, orig_ids, mini_sig, prcs, v_pieces, False, probe_lim)
             if ok:
                 if surv.shape[0] > 0:
@@ -927,7 +976,7 @@ def solve_base_exact(
 
         max_phi = _max_base_phi(shapes, sbox, inputs.curves)
         v_pmn, b_pmn = zero_pmn(prcs.shape[0])
-        v_pieces = (vor[0], vor[2], v_pmn, vor[4][0], vor[4][1], vor[4][2], b_pmn)
+        v_pieces = (vor[0], vor[2], v_pmn, *vor[4], b_pmn, _NO_TIMING)
         _stream_all_pieces(space, orig_ids, mini_sig, prcs, v_pieces, False, stream_chunk, lambda chunk: eval_fresh(chunk, max_phi))
 
     solve_region(shapes0, (cstart0, cft0, cff0), mm0, cmfm_box, 0)
@@ -1154,28 +1203,37 @@ def _remap_wpt(v_wpt: np.ndarray, alive: np.ndarray) -> None:
     v_wpt[in_bounds, 0] = old_to_new[v_wpt[in_bounds, 0]]
 
 
+def _pincer_pieces(vor_out: tuple, do_timing: bool) -> tuple:
+    # This memo belongs to the region and floor of the scan that supplied the cells.
+    b_sl, b_cp, b_mn, b_pmn, cells = vor_out[8]
+    size = MAX_STAT + STAT_GEM_GAIN_FEVER + 1
+    timing = (cells, np.full((size, size, 5), -1, dtype=np.int16)) if do_timing else _NO_TIMING
+    return vor_out[0], vor_out[4], vor_out[5], b_sl, b_cp, b_mn, b_pmn, timing
+
+
 def _fg_dual_seed_chunk(
     dual: DualState, mini_sig: np.ndarray, tot_p: np.ndarray, vor_out: tuple, eval_fn: Callable[[np.ndarray], float]
 ) -> None:
     """Evaluate the first 2,048 leaves from the highest-slack Pincer piece to lift `tk` if 1-swap missed the FG cluster."""
-    v_sl, _v_wpt, _v_wpre, _v_wk, v_cp, v_pmn, _cur_box, _alive, subs = vor_out
+    v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = _pincer_pieces(vor_out, False)
     diag = np.diag(v_sl)
     act_m = np.flatnonzero(diag > -1.0e17)
     if act_m.size == 0:
         return
     wm = int(act_m[np.argmax(diag[act_m])])
     b0, b1 = wm * _SUB_BINS, (wm + 1) * _SUB_BINS
-    act_b = np.flatnonzero(subs[0][b0:b1, wm] > -1.0e17)
+    act_b = np.flatnonzero(b_sl[b0:b1, wm] > -1.0e17)
     if act_b.size == 0:
         return
     items6, starts, _g6, fixed6 = dual.space
-    tables, stat_tables = _prep_piece_tables(items6, starts, dual.orig_ids, mini_sig, tot_p, wm)
+    bounds = _piece_bounds(items6, starts, tot_p)
+    tables, stat_tables = _prep_piece_tables(items6, starts, dual.orig_ids, mini_sig, bounds, wm)
     st0 = _init_dfs_state(starts, fixed6[:5].astype(np.int32), tot_p.shape[0])
     seed_buf = np.empty((2048, 9), dtype=np.int32)
     w_s, _ = _dfs_piece_chunk(
         starts, tables, stat_tables,
-        (tot_p, v_sl[wm], v_cp[wm], v_pmn[wm], wm, True),
-        (subs[0][b0 + act_b], subs[1][b0 + act_b], subs[2][b0 + act_b], subs[3][b0 + act_b]),
+        (tot_p, v_sl[wm], v_cp[wm], v_pmn[wm], wm, True, timing),
+        (b_sl[b0 + act_b], b_cp[b0 + act_b], b_mn[b0 + act_b], b_pmn[b0 + act_b]),
         st0, seed_buf,
     )
     if w_s > 0:
@@ -1388,11 +1446,13 @@ def _scan_and_compact(
     box: tuple[int, int, int, int],
     flags: tuple[bool, int],
     d_bounds: tuple[float, int, int],
+    *,
+    do_timing: bool = False,
 ) -> tuple | None:
     """Run one GPU Pincer scan and compact surviving surfaces + remapped worst-point indices; returns None if empty."""
     sh_e, sh_g, u_mm = surfaces
     do_sub, stride = flags
-    p_out = run_pincer((sh_e, sh_g, u_mm), dual4, box, (do_sub, True, stride), d_bounds)
+    p_out = run_pincer((sh_e, sh_g, u_mm), dual4, box, (do_sub, True, stride, do_timing), d_bounds)
     cur_box, alive = p_out[6], p_out[7]
     if cur_box[0] > cur_box[1] or not np.any(alive):
         return None
@@ -1437,7 +1497,7 @@ def _solve_fg_region(
             pending_wins.clear()
 
     def try_probe(p_out_cur: tuple) -> bool:
-        v_pieces = (p_out_cur[0], p_out_cur[4], p_out_cur[5], *p_out_cur[8])
+        v_pieces = _pincer_pieces(p_out_cur, False)
         surv, ok = _probe_all_pieces(dual.space, dual.orig_ids, dual.mini_sig, lams + mus, v_pieces, True, probe_lim)
         if ok and surv.shape[0] > 0:
             eval_fg_fresh(surv, _max_fg_phi(sh_e, cur_box, curves))
@@ -1550,14 +1610,14 @@ def _solve_fg_region(
             _solve_fg_region(children[1], dual, child_pincer, curves, pp_box, ops, stream_chunk, depth + 1)
             return
 
-    if subs is None or is_coarse:
-        res = _scan_and_compact(run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, 1), d_bounds)
-        if res is None:
-            return
-        p_out, (sh_e, sh_g, u_mm), cur_box, _ = res
-        subs = p_out[8]
+    res = _scan_and_compact(
+        run_pincer, (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (True, 1), d_bounds, do_timing=True,
+    )
+    if res is None:
+        return
+    p_out, (sh_e, sh_g, u_mm), cur_box, _ = res
     max_phi = _max_fg_phi(sh_e, cur_box, curves)
-    v_pieces = (p_out[0], p_out[4], p_out[5], *subs)
+    v_pieces = _pincer_pieces(p_out, True)
     _stream_all_pieces(
         dual.space, dual.orig_ids, dual.mini_sig, lams + mus, v_pieces, True, stream_chunk,
         lambda chunk: eval_fg_fresh(chunk, max_phi),
@@ -1829,7 +1889,7 @@ def solve_fg_exact(
                 seed_ref, cached_zero,
                 lambda surf, bx, th: pincer_scan(
                     tl_ctx, surf, (base_lams, base_mus, base_ve, base_vf, cost_e, cost_f), bx,
-                    (th, c_pp, margin, mn[3], mn[4], w_ov_m_ff, w_ov_m_ft, False, False, 4),
+                    (th, c_pp, margin, mn[3], mn[4], w_ov_m_ff, w_ov_m_ft, False, False, 4, False),
                 ),
                 fg_dual, points, pp_box, base_lams,
                 (

@@ -175,8 +175,7 @@ def profile(run: Path) -> None:
         catalog = load_catalog(paths.game_export)
         gears, minis = catalog.gears, catalog.minis
         schema.ensure(paths.database)
-        tasks = build_queue(run_settings, SharedRunContext(multi_start=run_settings.multi_start, curves=stat_curves(),
-                                                           gears=gears, minis=minis, ga_depth=run_settings.search_depth))
+        tasks = build_queue(run_settings, SharedRunContext(curves=stat_curves(), gears=gears, minis=minis))
         executor = start_gpu_executor()
     with clock("warmup"):  # numba's and the kernels' first load belongs to no song
         solve.solve_song(tasks[0], executor)

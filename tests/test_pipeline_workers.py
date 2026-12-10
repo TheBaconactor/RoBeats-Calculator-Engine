@@ -68,7 +68,7 @@ def _dead_gpu(calls, replies, stop):
 def _run(monkeypatch, scripts, *, workers_count=2, stop_after=None, main=_scripted_worker, gpu=_host_gpu):
     monkeypatch.setattr(workers, "_worker_main", main)
     monkeypatch.setattr(workers, "_gpu_main", gpu)
-    context = SharedRunContext(multi_start=1, curves={}, gears={}, minis={}, ga_depth=1)
+    context = SharedRunContext(curves={}, gears={}, minis={})
     tasks = [SongTask(f"{i}.txt", script, PRECISE, context) for i, script in enumerate(scripts)]
     done, failed = [], []
 

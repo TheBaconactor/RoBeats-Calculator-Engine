@@ -93,7 +93,6 @@ def prepare_native_song(task: SongTask) -> NativeSong:
     registry, gpu_data, (fg_gear_name_rank, fg_mini_sig_id), reach, pool_key = _ga_registry(
         context.gears, core.minis, primary, secondary, base_fixed_stats
     )
-    num_runs = max(1, context.multi_start)
     color_flags = build_color_flags(primary, secondary, primary)
     # The timeline frontier payload is hydrated here (host side, no Taichi), so the GPU owner's upload at the GA turn hits
     # memory; a payload the startup cache lacks is built and persisted here, off the owner.
@@ -120,7 +119,6 @@ def prepare_native_song(task: SongTask) -> NativeSong:
             timed_song=timed_song,
             curves=context.curves,
             color_flags=color_flags,
-            num_runs=num_runs,
             item_stats=gpu_data["item_stats"],
             slot_start=gpu_data["slot_start"],
             slot_count=gpu_data["slot_count"],

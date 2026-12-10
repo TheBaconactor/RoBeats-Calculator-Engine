@@ -806,36 +806,8 @@ def upload_voronoi_vertices_kernel(
         fields.vor_p2[k] = p2_in[k]
 
 
-@ti.kernel
-def pincer_prep_kernel(
-    n_j: ti.i32,
-    do_sub: ti.i32,
-    lams: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    mus: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    v_elem: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    v_free: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    cost_e: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    cost_f: ti.types.ndarray(dtype=ti.f32, ndim=2),
-):
-    """Reset Voronoi output tables and upload FG Pincer 10-price dual tables in one GPU launch."""
-    for m, j in ti.ndrange(n_j, n_j):
-        fields.vor_v_sl[m, j] = VORONOI_NEG_INF
-    for m in range(n_j):
-        fields.vor_v_wsl[m] = VORONOI_NEG_INF
-        fields.vor_v_wpt[m] = ti.Vector([0, 0, 0])
-        fields.vor_v_wpre[m] = ti.Vector([0, 0])
-        fields.vor_v_wk[m] = ti.Vector([GEM_BUDGET, GEM_BUDGET])
-        fields.vor_v_cp[m, 0] = MAX_STAT
-        for d in ti.static(range(1, 5)):
-            fields.vor_v_cp[m, d] = 0
-        fields.vor_v_pmn[m, 0] = MAX_STAT
-        fields.vor_v_pmn[m, 1] = MAX_STAT
-        fields.vor_p1[m] = lams[m, 1]
-        fields.vor_p2[m] = lams[m, 2]
-        fields.vor_p3[m] = lams[m, 3]
-        fields.vor_p4[m] = lams[m, 4]
-        fields.vor_m3[m] = mus[m, 3]
-        fields.vor_m4[m] = mus[m, 4]
+@ti.func
+def _reset_voronoi_subboxes(n_j: ti.i32, do_sub: ti.i32, pincer: ti.template()):
     for _ in range(1):
         fields.vor_box[0], fields.vor_box[1], fields.vor_box[2], fields.vor_box[3] = MAX_STAT, 0, MAX_STAT, 0
     if do_sub != 0:
@@ -848,8 +820,38 @@ def pincer_prep_kernel(
                 fields.vor_b_cp[b, d] = 0
             for d in ti.static(range(4)):
                 fields.vor_b_mn[b, d] = MAX_STAT
-            fields.vor_b_pmn[b, 0] = MAX_STAT
-            fields.vor_b_pmn[b, 1] = MAX_STAT
+            if ti.static(pincer):
+                fields.vor_b_pmn[b, 0] = MAX_STAT
+                fields.vor_b_pmn[b, 1] = MAX_STAT
+
+
+@ti.kernel
+def pincer_prep_kernel(
+    meta: ti.types.vector(3, ti.i32),
+    lams: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    mus: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    v_elem: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    v_free: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    cost_e: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    cost_f: ti.types.ndarray(dtype=ti.f32, ndim=2),
+):
+    """Reset Voronoi output tables and upload FG Pincer 10-price dual tables in one GPU launch."""
+    n_j, do_sub, do_timing = meta[0], meta[1], meta[2]
+    for m in range(n_j):
+        fields.vor_v_wsl[m] = VORONOI_NEG_INF
+        fields.vor_v_wpt[m] = ti.Vector([0, 0, 0])
+        fields.vor_v_wpre[m] = ti.Vector([0, 0])
+        fields.vor_v_wk[m] = ti.Vector([GEM_BUDGET, GEM_BUDGET])
+        fields.vor_p1[m] = lams[m, 1]
+        fields.vor_p2[m] = lams[m, 2]
+        fields.vor_p3[m] = lams[m, 3]
+        fields.vor_p4[m] = lams[m, 4]
+        fields.vor_m3[m] = mus[m, 3]
+        fields.vor_m4[m] = mus[m, 4]
+    _reset_voronoi_subboxes(n_j, do_sub, True)
+    if do_timing != 0:
+        for cell, d in ti.ndrange(GRID_SIZE * GRID_SIZE, 6):
+            fields.vor_timing_cells[cell, d] = MAX_STAT + 1 if d < 4 else 0
     for j, k in ti.ndrange(n_j, GEM_BUDGET + 1):
         fields.vor_v_elem[j, k] = v_elem[j, k]
         fields.vor_v_free[j, k] = v_free[j, k]
@@ -871,27 +873,10 @@ def voronoi_reset_kernel(n_j: ti.i32, do_sub: ti.i32):
     for m in range(n_j):
         fields.vor_v_wsl[m] = VORONOI_NEG_INF
         fields.vor_v_wpt[m] = ti.Vector([0, 0, 0])
-        fields.vor_v_wpre[m] = ti.Vector([0, 0])
-        fields.vor_v_wk[m] = ti.Vector([GEM_BUDGET, GEM_BUDGET])
         fields.vor_v_cp[m, 0] = MAX_STAT
         for d in ti.static(range(1, 5)):
             fields.vor_v_cp[m, d] = 0
-        fields.vor_v_pmn[m, 0] = MAX_STAT
-        fields.vor_v_pmn[m, 1] = MAX_STAT
-    for _ in range(1):
-        fields.vor_box[0], fields.vor_box[1], fields.vor_box[2], fields.vor_box[3] = MAX_STAT, 0, MAX_STAT, 0
-    if do_sub != 0:
-        tot_b = n_j * VORONOI_SUB_BINS
-        for b, j in ti.ndrange(tot_b, n_j):
-            fields.vor_b_sl[b, j] = VORONOI_NEG_INF
-        for b in range(tot_b):
-            fields.vor_b_cp[b, 0] = MAX_STAT
-            for d in ti.static(range(1, 5)):
-                fields.vor_b_cp[b, d] = 0
-            for d in ti.static(range(4)):
-                fields.vor_b_mn[b, d] = MAX_STAT
-            fields.vor_b_pmn[b, 0] = MAX_STAT
-            fields.vor_b_pmn[b, 1] = MAX_STAT
+    _reset_voronoi_subboxes(n_j, do_sub, False)
 
 
 @ti.kernel
@@ -1404,6 +1389,7 @@ def _pincer_tile_step_up(
 @ti.func
 def _record_pincer_subboxes(
     spec: VoronoiPincerSpec,
+    do_timing: ti.template(),
     m_star: ti.i32,
     tile: ti.types.vector(4, ti.i32),  # [cm0, cm1, fm0, fm1]
     cell_i: ti.types.vector(6, ti.i32),  # [ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]
@@ -1412,6 +1398,15 @@ def _record_pincer_subboxes(
     """Record sound sub-box slacks/caps/mins for tile `[cm0..cm1] x [fm0..fm1]` (`read_pincer_kernel` reduces `b -> v`)."""
     cm0, cm1, fm0, fm1 = tile[0], tile[1], tile[2], tile[3]
     ft, ff, pre_ft, pre_ff, ke_cap, kf_cap = cell_i[0], cell_i[1], cell_i[2], cell_i[3], cell_i[4], cell_i[5]
+    if ti.static(do_timing):
+        timing = ft * GRID_SIZE + ff
+        lower, upper = ti.Vector([pre_ft, pre_ff, cm0, fm0]), ti.Vector([cm1, fm1])
+        for d in ti.static(range(4)):
+            if lower[d] < fields.vor_timing_cells[timing, d]:
+                ti.atomic_min(fields.vor_timing_cells[timing, d], lower[d])
+        for d in ti.static(range(2)):
+            if upper[d] > fields.vor_timing_cells[timing, d + 4]:
+                ti.atomic_max(fields.vor_timing_cells[timing, d + 4], upper[d])
     cm0_f, cm1_f = ti.cast(cm0, ti.f32), ti.cast(cm1, ti.f32)
     fm0_f, fm1_f = ti.cast(fm0, ti.f32), ti.cast(fm1, ti.f32)
     ft_f, ff_f = ti.cast(ft, ti.f32), ti.cast(ff, ti.f32)
@@ -1464,7 +1459,7 @@ def _record_pincer_subboxes(
 
 
 @ti.kernel
-def voronoi_pincer_chunk_kernel(spec: VoronoiPincerSpec):
+def voronoi_pincer_chunk_kernel(spec: VoronoiPincerSpec, do_timing: ti.template()):
     """Exact point-wise (`stride=1`) or sound tile-compacting (`stride>1`, including sound `do_sub=1`) GPU FG Pincer scan."""
     stride = spec.stride
     n_cm = (spec.max_cm - spec.min_cm) // stride + 1
@@ -1625,7 +1620,7 @@ def voronoi_pincer_chunk_kernel(spec: VoronoiPincerSpec):
                                             fields.vor_v_wpre[m_star] = ti.Vector([w_pft, w_pff])
                                             fields.vor_v_wk[m_star] = ti.Vector([ke_cap, kf_cap])
                                 _record_pincer_subboxes(
-                                    spec, m_star, tile, ti.Vector([ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]), t_req
+                                    spec, do_timing, m_star, tile, ti.Vector([ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]), t_req
                                 )
                     else:
                         fm = fm_b
@@ -1717,7 +1712,7 @@ def voronoi_pincer_chunk_kernel(spec: VoronoiPincerSpec):
                                                     fields.vor_v_wk[m_star] = ti.Vector([ke_cap, kf_cap])
                                         if spec.do_sub != 0:
                                             _record_pincer_subboxes(
-                                                spec, m_star, tile, ti.Vector([ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]), req
+                                                spec, do_timing, m_star, tile, ti.Vector([ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]), req
                                             )
                         if pt_alive == 0 and stride > 1:
                             pt_alive = _pincer_tile_step_up(spec, ft, ff, b0_vec, tile, tinfo)
@@ -1780,13 +1775,14 @@ def read_voronoi_kernel(
 
 @ti.kernel
 def read_pincer_kernel(
-    meta: ti.types.vector(4, ti.i32),  # [n_j, do_sub, alive_cnt, 0]
+    meta: ti.types.vector(4, ti.i32),  # [n_j, do_sub, alive_cnt, do_timing]
     sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     v_meta_out: ti.types.ndarray(dtype=ti.i32, ndim=2),  # [wpt(3), wpre(2), wk(2), cp(5), v_pmn(2)]
     box_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
     b_sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     b_meta_out: ti.types.ndarray(dtype=ti.i32, ndim=2),  # [b_cp(5), b_mn(4), b_pmn(2)]
     alive_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    timing_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
 ):
     """Read back all FG Pincer Voronoi pieces, optional 8x8 sub-boxes, and final-chunk alive flags in one sync."""
     n_j, do_sub, alive_cnt = meta[0], meta[1], meta[2]
@@ -1838,3 +1834,6 @@ def read_pincer_kernel(
         b_meta_out[b, 9], b_meta_out[b, 10] = fields.vor_b_pmn[b, 0], fields.vor_b_pmn[b, 1]
     for u in range(alive_cnt):
         alive_out[u] = fields.vor_u_alive[u]
+    if meta[3] != 0:
+        for row, d in ti.ndrange(timing_out.shape[0], 6):
+            timing_out[row, d + 1] = fields.vor_timing_cells[timing_out[row, 0], d]

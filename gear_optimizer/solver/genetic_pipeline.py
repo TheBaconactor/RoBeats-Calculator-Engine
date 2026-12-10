@@ -16,7 +16,6 @@ class GaInputs:
     timed_song: TimedSong
     curves: StatCurves
     color_flags: dict[str, int]
-    num_runs: int
     item_stats: np.ndarray
     slot_start: np.ndarray
     slot_count: np.ndarray

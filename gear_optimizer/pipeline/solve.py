@@ -52,7 +52,7 @@ def _gpu_pincer_scan(
     surfaces: tuple[np.ndarray, np.ndarray, np.ndarray],
     dual_tables: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     box: tuple[int, int, int, int],
-    params: tuple[float, float, float, int, int, float, float, bool, bool, int],
+    params: tuple[float, float, float, int, int, float, float, bool, bool, int, bool],
 ):
     """On the GPU owner thread: exact point-wise FG Pincer Voronoi + 8x8 sub-box scan."""
     from gear_optimizer.gpu.executor import get_gpu_executor

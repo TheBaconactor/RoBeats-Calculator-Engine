@@ -198,11 +198,10 @@ def _worker_main(worker: int, workers: int, pending, events, stop, memory_limit_
     configure_default_logging()
     pin_solve_worker(worker, workers)
     configure_fg_cpu_search_workers(max(1, min(4, (os.cpu_count() or 1) // max(1, workers))))
-    run, paths = settings.read_run_settings(), settings.paths()
+    paths = settings.paths()
     catalog = load_catalog(paths.game_export)
     gears, minis = catalog.gears, catalog.minis
-    context = SharedRunContext(multi_start=run.multi_start, curves=stat_curves(), gears=gears, minis=minis,
-                               ga_depth=run.search_depth)
+    context = SharedRunContext(curves=stat_curves(), gears=gears, minis=minis)
     set_memory_watchdog_limit(memory_limit_bytes)
     conn = schema.connect(paths.database, write=True)
     try:

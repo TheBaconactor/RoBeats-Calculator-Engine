@@ -51,7 +51,6 @@ class NativeSongGPUInputs(GaInputs):
             timed_song=slim_timed,
             curves=self.curves,
             color_flags=self.color_flags,
-            num_runs=self.num_runs,
             item_stats=self.item_stats,
             slot_start=self.slot_start,
             slot_count=self.slot_count,

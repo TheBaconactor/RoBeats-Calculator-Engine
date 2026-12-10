@@ -143,12 +143,12 @@ _FIELDS = {
     "vor_v_wpre": (ti.i32, MAX_VORONOI_VERTICES, 2),
     "vor_v_wk": (ti.i32, MAX_VORONOI_VERTICES, 2),
     "vor_v_cp": (ti.i32, (MAX_VORONOI_VERTICES, 5)),
-    "vor_v_pmn": (ti.i32, (MAX_VORONOI_VERTICES, 2)),
     "vor_box": (ti.i32, 4),
     "vor_b_sl": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, MAX_VORONOI_VERTICES)),
     "vor_b_cp": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, 5)),
     "vor_b_mn": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, 4)),
     "vor_b_pmn": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, 2)),
+    "vor_timing_cells": (ti.i32, (GRID_SIZE * GRID_SIZE, 6)),  # pre-FT/FF minima, then post-CM/FM minima and maxima
     # Song-level and batch-level GPU FG exact gem scorer tables.
     "fg_meta": (ti.i32, 4),  # head_len, body_total, n_frontiers, n_surfaces
     "fg_song_totals": (ti.f32, 2),  # s_ae, s_fg

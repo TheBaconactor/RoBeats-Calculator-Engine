@@ -15,12 +15,10 @@ if TYPE_CHECKING:
 class SharedRunContext:
     """What every task of a run shares."""
 
-    multi_start: int
     curves: StatCurves
     # The items a solve picks from (data.game_export).
     gears: Mapping[str, Gear]
     minis: Mapping[str, Mini]
-    ga_depth: int
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,7 +1,7 @@
 from gear_optimizer.core.timing_modes import PRECISE
 from gear_optimizer.domain.jobs import SharedRunContext, SongTask
 
-_CONTEXT = SharedRunContext(multi_start=4, curves=None, gears={}, minis={}, ga_depth=125)
+_CONTEXT = SharedRunContext(curves=None, gears={}, minis={})
 
 
 def test_a_repeated_song_task_is_labelled_with_its_mode_and_run():

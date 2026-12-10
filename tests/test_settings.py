@@ -34,8 +34,6 @@ def test_every_key_parses(tmp_path):
         "[IterationEngine]\n"
         "SongRepeats = 4\n"
         "SongQueueLimit = 2\n"
-        "GA_SearchDepth = 250\n"
-        "GA_MultiStart = 6\n"
         "MemorySoftLimitGB = 7.5\n"
         "MemorySoftLimitPercent = 0\n",
     )
@@ -47,8 +45,6 @@ def test_every_key_parses(tmp_path):
         loop_forever=True,
         song_repeats=4,
         song_queue_limit=2,
-        search_depth=250,
-        multi_start=6,
         memory_soft_limit_gb=7.5,
         memory_soft_limit_percent=0.0,
     )
@@ -63,6 +59,8 @@ def test_empty_text_value_means_the_default(tmp_path):
     "text",
     [
         "[IterationEngine]\nInFlightSongs = 4\n",
+        "[IterationEngine]\nGA_SearchDepth = 250\n",
+        "[IterationEngine]\nGA_MultiStart = 6\n",
         "[IterationEngine]\nIgnoreResumeQueue = true\n",
         "[IterationEngine]\nForceGreatsDebug = true\n",
         "[IterationEngine]\nLoopForever = true\n",
@@ -84,7 +82,6 @@ def test_removed_or_unknown_keys_are_errors(tmp_path, text):
         ("[IterationEngine]\nMemorySoftLimitGB = lots\n", "must be a number"),
         ("[CalculateSong]\nLoopForever = maybe\n", "must be true/false"),
         ("[IterationEngine]\nSongRepeats = 0\n", ">= 1"),
-        ("[IterationEngine]\nGA_MultiStart = 0\n", ">= 1"),
         ("[IterationEngine]\nSongQueueLimit = -1\n", ">= 0"),
     ],
 )

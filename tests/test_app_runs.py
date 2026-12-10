@@ -12,7 +12,7 @@ from gear_optimizer.gpu.executor import GpuFatalError, GpuServiceTimeoutError
 
 
 def _tasks(count: int) -> list[SongTask]:
-    context = SharedRunContext(multi_start=3, curves={}, gears={}, minis={}, ga_depth=1)
+    context = SharedRunContext(curves={}, gears={}, minis={})
     return [SongTask(f"song-{idx}.txt", f"Song {idx}", PRECISE, context) for idx in range(count)]
 
 

@@ -160,7 +160,6 @@ def _synthetic_inputs(
         timed_song=song,
         curves=curves,
         color_flags=c_flags,
-        num_runs=5,
         item_stats=item_stats,
         slot_start=slot_start,
         slot_count=slot_count,
@@ -362,7 +361,7 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     fixed = np.zeros(10, dtype=np.int32)
     c_flags = build_color_flags("Rush", "Chill", "Rush")
     inputs = GaInputs(
-        timed_song=song, curves=curves, color_flags=c_flags, num_runs=5, item_stats=item_stats,
+        timed_song=song, curves=curves, color_flags=c_flags, item_stats=item_stats,
         slot_start=slot_start, slot_count=slot_count, base_fixed_stats_arr=fixed,
         ftff_shortlist=ftff_shortlist(payload, reach=reachable_ftff_keys(item_stats, slot_start, slot_count, fixed), color_flags=c_flags),
     )

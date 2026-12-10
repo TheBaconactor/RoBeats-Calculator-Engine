@@ -7,7 +7,7 @@ from gear_optimizer.settings import RunSettings
 from gear_optimizer.store import db, schema
 from tests.store_support import result
 
-CONTEXT = SharedRunContext(multi_start=1, curves=None, gears={}, minis={}, ga_depth=1)
+CONTEXT = SharedRunContext(curves=None, gears={}, minis={})
 
 
 @pytest.fixture

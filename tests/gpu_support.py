@@ -64,7 +64,7 @@ def sample_genomes(inputs: GaInputs, n: int = 24, seed: int = 20260612) -> np.nd
     return out
 
 
-def ga_inputs(timed=None, *, num_runs: int = 2, multipliers: int = 1, elements: int = 1) -> GaInputs:
+def ga_inputs(timed=None, *, multipliers: int = 1, elements: int = 1) -> GaInputs:
     timed = timed if timed is not None else song()
     curves = stat_curves()
     arrays = registry(multipliers, elements).to_gpu_arrays()
@@ -78,7 +78,6 @@ def ga_inputs(timed=None, *, num_runs: int = 2, multipliers: int = 1, elements: 
         timed_song=timed,
         curves=curves,
         color_flags=flags,
-        num_runs=num_runs,
         item_stats=item_stats,
         slot_start=slot_start,
         slot_count=slot_count,

@@ -173,9 +173,7 @@ def solve(request: dict[str, Any], executor: Any) -> list[dict[str, Any]]:
     engine_paths = paths()
     run = RunSettings()
     catalog = custom_catalog(load_catalog(engine_paths.game_export), request["customPool"])
-    context = SharedRunContext(
-        multi_start=run.multi_start, curves=stat_curves(), gears=catalog.gears, minis=catalog.minis, ga_depth=run.search_depth
-    )
+    context = SharedRunContext(curves=stat_curves(), gears=catalog.gears, minis=catalog.minis)
     tasks = chart_tasks_from_text(request["chartText"], run, context, source=str(request["songName"]))
     mode = tasks[0].mode  # a request solves the one mode of its Timing Mode header
     set_memory_watchdog_limit(compute_memory_guard_limit(run))

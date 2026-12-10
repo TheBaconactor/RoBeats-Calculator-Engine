@@ -152,15 +152,15 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     cost_e[k_max + 1], cost_e[k_max + 2] = k_st * 12.0, k_st * 12.0
     cost_f[k_max + 1], cost_f[k_max + 2] = k_st * 15.0, k_st * 15.0
     box = (20, 160, 20, 160)
-    params = (40_000.0, 120.0, 64.0, 0, 0, 6.0, 6.0, True, True, 1)
+    params = (40_000.0, 120.0, 64.0, 0, 0, 6.0, 6.0, True, True, 1, True)
 
     trace = []
     cpu_pincer = cpu_voronoi_pincer_scanner(curves, payload, trace=trace)
-    c_sl, _cwpt, _cwpre, _cwk, c_cp, c_pmn, c_box, c_alive, (cb_sl, cb_cp, cb_mn, cb_pmn) = cpu_pincer(
+    c_sl, _cwpt, _cwpre, _cwk, c_cp, c_pmn, c_box, c_alive, (cb_sl, cb_cp, cb_mn, cb_pmn, _) = cpu_pincer(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params
     )
     monkeypatch.setattr(ga, "MAX_PINCER_SURFACES", 5)
-    g_sl, _gwpt, _gwpre, _gwk, g_cp, g_pmn, g_box, g_alive, (gb_sl, gb_cp, gb_mn, gb_pmn) = ga.voronoi_pincer_scan(
+    g_sl, _gwpt, _gwpre, _gwk, g_cp, g_pmn, g_box, g_alive, (gb_sl, gb_cp, gb_mn, gb_pmn, gb_cells) = ga.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params, lambda: False
     )
 
@@ -182,7 +182,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     assert np.all(gb_pmn[active_b] <= cb_pmn[active_b])
 
     # Sound tile-compacting coarse stride (`stride=4, do_sub=False`) must also enclose exact CPU `c_alive` and `c_box`.
-    params_s4 = (*params[:7], False, True, 4)
+    params_s4 = (*params[:7], False, True, 4, False)
     _s4_sl, _s4_wpt, _s4_wpre, _s4_wk, _s4_cp, _s4_pmn, g4_box, g4_alive, g4_subs = ga.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params_s4, lambda: False
     )
@@ -191,9 +191,9 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     assert g4_box[0] <= c_box[0] and g4_box[1] >= c_box[1]
     assert g4_box[2] <= c_box[2] and g4_box[3] >= c_box[3]
 
-    _, _, _, _, _, _, tile_box, tile_alive, (tile_sl, tile_cp, tile_mn, tile_pmn) = ga.voronoi_pincer_scan(
+    _, _, _, _, _, _, tile_box, tile_alive, (tile_sl, tile_cp, tile_mn, tile_pmn, tile_cells) = ga.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm),
-        (lams, mus, v_elem, v_free, cost_e, cost_f), box, (*params[:-1], 2), lambda: False,
+        (lams, mus, v_elem, v_free, cost_e, cost_f), box, (*params[:-2], 2, True), lambda: False,
     )
     assert np.all(tile_alive[c_alive])
     assert tile_box[0] <= c_box[0] and tile_box[1] >= c_box[1]
@@ -202,6 +202,16 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     # A tile and a point can choose different tightest dual vertices.
     # Each CPU survivor must be covered by one GPU sub-box across all pieces.
     points = trace[0]
+    assert len(set(map(tuple, points[:, 2:4]))) > 1
+    for cells, alive in ((gb_cells, g_alive), (tile_cells, tile_alive)):
+        np.testing.assert_array_equal(cells[:, :2], np.unique(mm[alive][:, [0, 2]], axis=0))
+        covers_timing = (
+            np.all(cells[None, :, :2] == points[:, None, 2:4], axis=2)
+            & np.all(cells[None, :, 2:4] <= points[:, None, 4:6], axis=2)
+            & np.all(cells[None, :, 4:6] <= points[:, None, :2], axis=2)
+            & np.all(cells[None, :, 6:8] >= points[:, None, :2], axis=2)
+        )
+        assert np.all(covers_timing.any(axis=1))
     side = fields.VORONOI_SUB_SIDE
     step_cm = (box[1] - box[0] + side) // side
     step_fm = (box[3] - box[2] + side) // side
@@ -216,6 +226,22 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     )
     assert len(points) > 0
     assert np.all(np.any(covered, axis=1))
+
+    probe = ga.voronoi_pincer_scan(
+        (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f),
+        box, (*params[:-1], False), lambda: False,
+    )
+    np.testing.assert_array_equal(probe[7], g_alive)
+    for actual, expected in zip(probe[8][:-1], (gb_sl, gb_cp, gb_mn, gb_pmn), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    assert not probe[8][-1].size
+
+    higher_floor = ga.voronoi_pincer_scan(
+        (s.timeline_key, payload), (eff, grt, mm),
+        (lams, mus, v_elem, v_free, cost_e, cost_f), box, (1.0e9, *params[1:]), lambda: False,
+    )
+    assert not higher_floor[7].any()
+    assert len(higher_floor[8][-1]) == 0
 
 
 def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():

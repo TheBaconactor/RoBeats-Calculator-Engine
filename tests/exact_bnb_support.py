@@ -184,6 +184,8 @@ def _cpu_pincer_ref(
     b_cp[:, 0] = MAX_STAT
     b_mn = np.full((tot_b, 4), MAX_STAT, dtype=np.int32)
     b_pmn = np.full((tot_b, 2), MAX_STAT, dtype=np.int32)
+    timing = np.zeros((MAX_STAT + 1, MAX_STAT + 1, 6), dtype=np.int32)
+    timing[:, :, :4] = MAX_STAT + 1
     b_buf = np.empty(n_j, dtype=np.float64)
     cm_row, fm_row = _PINCER_K_MAX + 1, _PINCER_K_MAX + 2
 
@@ -399,6 +401,9 @@ def _cpu_pincer_ref(
                     b_mn[bid, 0], b_mn[bid, 1] = min(b_mn[bid, 0], cm), min(b_mn[bid, 1], fm)
                     b_mn[bid, 2], b_mn[bid, 3] = min(b_mn[bid, 2], ft), min(b_mn[bid, 3], ff)
                     b_pmn[bid, 0], b_pmn[bid, 1] = min(b_pmn[bid, 0], pre_ft), min(b_pmn[bid, 1], pre_ff)
+                    t = timing[ft, ff]
+                    t[0], t[1] = min(t[0], pre_ft), min(t[1], pre_ff)
+                    t[2], t[3], t[4], t[5] = min(t[2], cm), min(t[3], fm), max(t[4], cm), max(t[5], fm)
                 if trace_points:
                     row = survivors[n_survivors]
                     row[0], row[1], row[2], row[3], row[4], row[5] = cm, fm, ft, ff, pre_ft, pre_ff
@@ -412,7 +417,7 @@ def _cpu_pincer_ref(
                         survivors[n_survivors, 6 + j] = sl
                 if trace_points:
                     n_survivors += 1
-    return v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn, survivors[:n_survivors]
+    return v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn, timing, survivors[:n_survivors]
 
 
 def cpu_voronoi_scanner(curves: StatCurves) -> VoronoiScanner:
@@ -448,8 +453,8 @@ def cpu_voronoi_pincer_scanner(
 
     def scan(_tl_ctx, surfaces, dual_tables, box, params):
         eff, grt, mm = surfaces
-        threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive, _stride = params
-        v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn, survivors = _cpu_pincer_ref(
+        threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive, _stride, do_timing = params
+        v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn, timing, survivors = _cpu_pincer_ref(
             eff, grt, mm, dp_pack, dual_tables, multipliers, box,
             (
                 float(threshold), float(c_pp), float(margin), int(min_ft), int(min_ff),
@@ -458,10 +463,16 @@ def cpu_voronoi_pincer_scanner(
         )
         if trace is not None:
             trace.append(survivors)
+        subs = None
+        if do_sub:
+            cells = np.empty((0, 8), dtype=np.int32)
+            if do_timing:
+                ft, ff = np.nonzero(timing[:, :, 0] <= MAX_STAT)
+                cells = np.column_stack((ft, ff, timing[ft, ff])).astype(np.int32)
+            subs = b_sl, b_cp, b_mn, b_pmn, cells
         return (
             v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, tuple(bx.tolist()),
-            (alive if want_alive else None),
-            ((b_sl, b_cp, b_mn, b_pmn) if do_sub else None),
+            (alive if want_alive else None), subs,
         )
 
     return scan

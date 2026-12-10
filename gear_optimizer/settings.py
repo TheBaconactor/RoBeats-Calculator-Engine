@@ -135,8 +135,6 @@ class RunSettings:
     # [IterationEngine]
     song_repeats: int = 1
     song_queue_limit: int = 0  # the first N solve runs of the queue (0: all)
-    search_depth: int = 210  # generations over all runs: 42 per run
-    multi_start: int = 5
     memory_soft_limit_gb: float = 0.0  # 0: no absolute cap
     memory_soft_limit_percent: float | None = None  # None: the platform default; <= 0 disables
     workers: int = 0  # solve processes; 0: cpu_affinity.solve_worker_count()
@@ -151,8 +149,6 @@ _CONFIG_KEYS: dict[tuple[str, str], tuple[str, type]] = {
     ("CalculateSong", "loopforever"): ("loop_forever", bool),
     ("IterationEngine", "songrepeats"): ("song_repeats", int),
     ("IterationEngine", "songqueuelimit"): ("song_queue_limit", int),
-    ("IterationEngine", "ga_searchdepth"): ("search_depth", int),
-    ("IterationEngine", "ga_multistart"): ("multi_start", int),
     ("IterationEngine", "memorysoftlimitgb"): ("memory_soft_limit_gb", float),
     ("IterationEngine", "memorysoftlimitpercent"): ("memory_soft_limit_percent", float),
     ("IterationEngine", "workers"): ("workers", int),
@@ -192,10 +188,8 @@ def read_run_settings(path: Path | None = None) -> RunSettings:
                 continue  # an empty text value means the default (e.g. `Difficulty =` is All)
             values[name] = _parse_value(raw, kind, where=f"{config_file}: [{section}] {key}")
     settings = RunSettings(**values)
-    if (settings.song_repeats < 1 or settings.song_queue_limit < 0 or settings.search_depth < 1
-            or settings.multi_start < 1 or settings.workers < 0):
-        raise ValueError(f"{config_file}: SongRepeats/GA_SearchDepth/GA_MultiStart must be >= 1, SongQueueLimit and "
-                         "Workers >= 0")
+    if settings.song_repeats < 1 or settings.song_queue_limit < 0 or settings.workers < 0:
+        raise ValueError(f"{config_file}: SongRepeats must be >= 1, SongQueueLimit and Workers >= 0")
     return settings
 
 

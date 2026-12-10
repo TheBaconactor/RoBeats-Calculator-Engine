@@ -41,6 +41,7 @@ _BATCH_GENOMES = MAX_GENOMES
 _DUMMY_F32_2D = np.zeros((1, 4), dtype=np.float32)
 _DUMMY_I32_1D = np.zeros(1, dtype=np.int32)
 _DUMMY_I32_2D = np.zeros((1, 1), dtype=np.int32)
+_NO_TIMING_CELLS = np.empty((0, 8), dtype=np.int32)
 
 
 def _prepare_eval_device(inputs: GaInputs, payload: Any) -> tuple[Any, tuple[object]]:
@@ -247,7 +248,7 @@ def voronoi_pincer_scan(
     surfaces: tuple[np.ndarray, np.ndarray, np.ndarray],
     dual_tables: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     box: tuple[int, int, int, int],
-    params: tuple[float, float, float, int, int, float, float, bool, bool, int],
+    params: tuple[float, float, float, int, int, float, float, bool, bool, int, bool],
     abort_requested: Callable[[], bool],
 ) -> tuple:
     """Run exact point-wise GPU FG Pincer Voronoi scan (Step-Up + Step-Down Base dominance + 10-price dual)."""
@@ -255,7 +256,7 @@ def voronoi_pincer_scan(
     eff_arr, great_arr, mm_arr = surfaces
     lams, mus, v_elem, v_free, cost_e, cost_f = dual_tables
     min_cm, max_cm, min_fm, max_fm = box
-    threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive, stride = params
+    threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive, stride, do_timing = params
     n_u, n_j = eff_arr.shape[0], lams.shape[0]
     if n_j > MAX_VORONOI_VERTICES:
         raise ValueError(f"voronoi_pincer_scan supports at most {MAX_VORONOI_VERTICES} vertices, got {n_j}")
@@ -277,7 +278,7 @@ def voronoi_pincer_scan(
     def run():
         device.ensure_ready()
         device.ensure_pincer_base_dp(tl_key, tl_payload)
-        kernels.pincer_prep_kernel(n_j, do_sub_i, lams32, mus32, ve32, vf32, ce32, cf32)
+        kernels.pincer_prep_kernel(ti.Vector([n_j, do_sub_i, int(do_timing)]), lams32, mus32, ve32, vf32, ce32, cf32)
         alive = np.empty(n_u, dtype=np.int32) if want_alive else None
         last_off, last_cnt = 0, 0
         for off in range(0, n_u, MAX_PINCER_SURFACES):
@@ -298,7 +299,7 @@ def voronoi_pincer_scan(
                 do_sub=do_sub_i, need_pre=need_pre_i, stride=stride_i,
                 cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
             )
-            kernels.voronoi_pincer_chunk_kernel(spec)
+            kernels.voronoi_pincer_chunk_kernel(spec, do_timing)
             last_off, last_cnt = off, cnt
             if alive is not None and off + cnt < n_u:
                 chunk_alive = np.empty(cnt, dtype=np.int32)
@@ -310,18 +311,26 @@ def voronoi_pincer_scan(
         tot_b = n_j * VORONOI_SUB_BINS
         b_sl_i = np.empty((tot_b, n_j), dtype=np.int32) if do_sub else _DUMMY_I32_2D
         b_meta = np.empty((tot_b, 11), dtype=np.int32) if do_sub else _DUMMY_I32_2D
+        timing = _DUMMY_I32_2D
+        if do_timing:
+            post = np.unique(mm_arr[:, 0] * GRID_SIZE + mm_arr[:, 2])
+            timing = np.empty((post.size, 7), dtype=np.int32)
+            timing[:, 0] = post
         fuse_alive = last_cnt if (alive is not None and last_cnt > 0) else 0
         tail_alive = np.empty(fuse_alive, dtype=np.int32) if fuse_alive > 0 else _DUMMY_I32_1D
         kernels.read_pincer_kernel(
-            ti.Vector([n_j, do_sub_i, fuse_alive, 0]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive
+            ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing)]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing
         )
         if fuse_alive > 0 and alive is not None:
             alive[last_off : last_off + fuse_alive] = tail_alive
-        subs = (
-            (_decode_voronoi_slacks(b_sl_i), b_meta[:, :5].copy(), b_meta[:, 5:9].copy(), b_meta[:, 9:11].copy())
-            if do_sub
-            else None
-        )
+        subs = None
+        if do_sub:
+            cells = _NO_TIMING_CELLS
+            if do_timing:
+                kept = timing[timing[:, 1] < GRID_SIZE]
+                post = kept[:, 0]
+                cells = np.column_stack((post // GRID_SIZE, post % GRID_SIZE, kept[:, 1:]))
+            subs = (_decode_voronoi_slacks(b_sl_i), b_meta[:, :5].copy(), b_meta[:, 5:9].copy(), b_meta[:, 9:11].copy(), cells)
         return (
             _decode_voronoi_slacks(sl_i),
             v_meta[:, 0:3].copy(),
@@ -394,7 +403,6 @@ def warmup() -> None:
         timed_song=song,
         curves=curves,
         color_flags=color_flags,
-        num_runs=1,
         item_stats=item_stats,
         slot_start=slot_start,
         slot_count=slot_count,
@@ -426,7 +434,7 @@ def warmup() -> None:
             np.zeros((fields.VORONOI_PINCER_COST_ROWS, fields.VORONOI_PINCER_K + 1), dtype=np.float64),
         ),
         (0, 10, 0, 10),
-        (1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, True, True, 1),
+        (1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, True, True, 1, False),
         lambda: False,
     )
     fg_bundle = _warmup_fg_bundle()

@@ -79,8 +79,7 @@ class GearOptimizerApp:
             loop_forever = run.loop_forever
             curves = stat_curves()
             catalog = load_catalog(paths().game_export)
-            context = SharedRunContext(multi_start=run.multi_start, curves=curves, gears=catalog.gears,
-                                       minis=catalog.minis, ga_depth=run.search_depth)
+            context = SharedRunContext(curves=curves, gears=catalog.gears, minis=catalog.minis)
             tasks = build_queue(run, context)
             queued_songs = len({task.song_name for task in tasks})
             charts_by_mode: dict[str, list[str]] = {}
