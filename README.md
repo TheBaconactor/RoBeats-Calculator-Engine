@@ -80,7 +80,7 @@ twice to force an exit, or create `bin/STOP`.
 | | `Difficulty` | `All` | `Easy`, `Normal`, `Hard` or `All` |
 | | `TargetPrimary`, `TargetSecondary` | `All` | Colors to include, e.g. `Rush` or `Flow,Beat` |
 | | `LoopForever` | `false` | Rescan and solve the queue again when it finishes |
-| `[IterationEngine]` | `SongRepeats` | `1` | Runs per solve (a chart in one timing mode), each with its own search seed |
+| `[IterationEngine]` | `SongRepeats` | `1` | Runs per solve (a chart in one timing mode) |
 | | `SongQueueLimit` | `0` (no limit) | Solve runs per pass: the queue takes the solves the database lacks first, then the least recently solved |
 | | `GA_SearchDepth` | `210` | Search generations over all populations (42 each by default) |
 | | `GA_MultiStart` | `5` | Independent search populations |

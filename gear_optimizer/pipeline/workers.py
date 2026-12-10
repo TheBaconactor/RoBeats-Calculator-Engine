@@ -57,7 +57,7 @@ def solve_queue(
     pending, stop = ctx.Queue(), ctx.Event()
     pending.cancel_join_thread()  # a stopped run leaves tasks unread; exiting must not wait for them
     for index, task in enumerate(tasks):
-        pending.put((index, (task.file_path, task.song_name, task.mode, task.ga_seed, task.repeat_index,
+        pending.put((index, (task.file_path, task.song_name, task.mode, task.repeat_index,
                              task.repeat_total)))
     for _ in range(workers):
         pending.put(None)
@@ -210,10 +210,10 @@ def _worker_main(worker: int, workers: int, pending, events, stop, memory_limit_
             item = pending.get()
             if item is None:
                 return
-            index, (file_path, song_name, mode, seed, repeat_index, repeat_total) = item
+            index, (file_path, song_name, mode, repeat_index, repeat_total) = item
             events.send(("start", index))
             try:
-                solved = solve_song(SongTask(file_path, song_name, mode, context, seed, repeat_index, repeat_total),
+                solved = solve_song(SongTask(file_path, song_name, mode, context, repeat_index, repeat_total),
                                     executor)
                 events.send(("done", *store_solve(conn, solved, gears, minis, checkpoint=False)))
             except GpuFatalError as exc:

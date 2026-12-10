@@ -94,14 +94,6 @@ def test_malformed_values_are_errors(tmp_path, text, message):
 
 
 def test_env_switches_parse_strictly(monkeypatch):
-    monkeypatch.delenv("GA_SEED", raising=False)
-    assert settings.ga_seed() is None
-    monkeypatch.setenv("GA_SEED", "1234")
-    assert settings.ga_seed() == 1234
-    monkeypatch.setenv("GA_SEED", "abc")
-    with pytest.raises(ValueError, match="GA_SEED"):
-        settings.ga_seed()
-
     monkeypatch.delenv("METAFINDER_PROGRESS", raising=False)
     assert settings.progress() is None
     monkeypatch.setenv("METAFINDER_PROGRESS", "0")

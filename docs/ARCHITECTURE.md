@@ -66,8 +66,7 @@ the workers also run with one OpenBLAS thread, whose per-core buffers otherwise
 commit ~0.7 GiB per process. Workers report on a pipe of
 their own; the parent counts progress, replaces a worker that left for memory
 or died in a song (that song fails), and stops them all on a stop request or a
-lost GPU. GA seeds are per song, mode and run, so results do not depend on the
-number of workers or on which worker took a song.
+lost GPU.
 
 ```mermaid
 flowchart LR

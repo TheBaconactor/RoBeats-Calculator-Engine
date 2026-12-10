@@ -22,7 +22,7 @@ from gear_optimizer.solver.exact_bnb import (
 )
 from gear_optimizer.solver.exact_dual import _PINCER_K_MAX
 from gear_optimizer.solver.ga_selection import select_top_effective
-from gear_optimizer.solver.genetic_pipeline import GaInputs, one_swap_neighborhood
+from gear_optimizer.solver.genetic_pipeline import GaInputs
 
 
 @jit(nopython=True, cache=True)
@@ -158,7 +158,7 @@ def _cpu_pincer_ref(
     lams, mus, v_elem, v_free, cost_e, cost_f = dual_tables
     combo, fever = multipliers
     min_cm, max_cm, min_fm, max_fm = box
-    threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub = cfg
+    threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, trace_points = cfg
     w_ov_m_ff_pos = w_ov_m_ff if w_ov_m_ff > 0.0 else 0.0
     w_ov_m_ft_pos = w_ov_m_ft if w_ov_m_ft > 0.0 else 0.0
     n_u, n_j = eff_arr.shape[0], lams.shape[0]
@@ -174,6 +174,9 @@ def _cpu_pincer_ref(
     v_pmn = np.full((n_j, 2), MAX_STAT, dtype=np.int32)
     bx = np.array([MAX_STAT, 0, MAX_STAT, 0], dtype=np.int32)
     alive = np.zeros(n_u, dtype=np.bool_)
+    n_cells = n_u * (max_cm - min_cm + 1) * (max_fm - min_fm + 1) if trace_points else 0
+    survivors = np.empty((n_cells, 6 + n_j), dtype=np.float64)
+    n_survivors = 0
 
     tot_b = n_j * _SUB_BINS if do_sub else 1
     b_sl = np.full((tot_b, n_j), -1.0e18, dtype=np.float64)
@@ -396,13 +399,20 @@ def _cpu_pincer_ref(
                     b_mn[bid, 0], b_mn[bid, 1] = min(b_mn[bid, 0], cm), min(b_mn[bid, 1], fm)
                     b_mn[bid, 2], b_mn[bid, 3] = min(b_mn[bid, 2], ft), min(b_mn[bid, 3], ff)
                     b_pmn[bid, 0], b_pmn[bid, 1] = min(b_pmn[bid, 0], pre_ft), min(b_pmn[bid, 1], pre_ff)
+                if trace_points:
+                    row = survivors[n_survivors]
+                    row[0], row[1], row[2], row[3], row[4], row[5] = cm, fm, ft, ff, pre_ft, pre_ff
                 for j in range(n_j):
                     sl = 1.0e18 if b_buf[j] >= 0.5e18 else (b_buf[j] - req)
                     if sl > v_sl[m_star, j]:
                         v_sl[m_star, j] = sl
                     if do_sub and sl > b_sl[bid, j]:
                         b_sl[bid, j] = sl
-    return v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn
+                    if trace_points:
+                        survivors[n_survivors, 6 + j] = sl
+                if trace_points:
+                    n_survivors += 1
+    return v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn, survivors[:n_survivors]
 
 
 def cpu_voronoi_scanner(curves: StatCurves) -> VoronoiScanner:
@@ -420,7 +430,9 @@ def cpu_voronoi_scanner(curves: StatCurves) -> VoronoiScanner:
     return scan
 
 
-def cpu_voronoi_pincer_scanner(curves: StatCurves, payload: TimelineFrontierGridPayload) -> PincerScanner:
+def cpu_voronoi_pincer_scanner(
+    curves: StatCurves, payload: TimelineFrontierGridPayload, *, trace: list[np.ndarray] | None = None
+) -> PincerScanner:
     """Reference CPU FG Pincer scanner matching `gpu.ga.voronoi_pincer_scan` for GPU-free soundness & parity tests."""
     multipliers = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
     used = int(payload.frontier_pool_used)
@@ -437,10 +449,15 @@ def cpu_voronoi_pincer_scanner(curves: StatCurves, payload: TimelineFrontierGrid
     def scan(_tl_ctx, surfaces, dual_tables, box, params):
         eff, grt, mm = surfaces
         threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive, _stride = params
-        v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn = _cpu_pincer_ref(
+        v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn, survivors = _cpu_pincer_ref(
             eff, grt, mm, dp_pack, dual_tables, multipliers, box,
-            (float(threshold), float(c_pp), float(margin), int(min_ft), int(min_ff), float(w_ov_m_ff), float(w_ov_m_ft), bool(do_sub)),
+            (
+                float(threshold), float(c_pp), float(margin), int(min_ft), int(min_ff),
+                float(w_ov_m_ff), float(w_ov_m_ft), bool(do_sub), trace is not None,
+            ),
         )
+        if trace is not None:
+            trace.append(survivors)
         return (
             v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, tuple(bx.tolist()),
             (alive if want_alive else None),
@@ -458,11 +475,17 @@ def cpu_seed_and_polish(
     def expand(centers, seen):
         fresh = []
         for center in centers:
-            for row in one_swap_neighborhood(np.asarray(center, dtype=np.int32), inputs.slot_start, inputs.slot_count, 9).tolist():
-                key = (*row[:6], *sorted(row[6:9]))
-                if key not in seen:
-                    seen.add(key)
-                    fresh.append(key)
+            for slot, (start, count) in enumerate(zip(inputs.slot_start, inputs.slot_count)):
+                excluded = center[6:] if slot >= 6 else (center[slot],)
+                for item in range(start, start + count):
+                    if item in excluded:
+                        continue
+                    row = list(center)
+                    row[slot] = item
+                    key = (*row[:6], *sorted(row[6:]))
+                    if key not in seen:
+                        seen.add(key)
+                        fresh.append(key)
         return fresh
 
     def run(centers: np.ndarray, on_submitted):

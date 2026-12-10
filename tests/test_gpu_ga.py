@@ -154,7 +154,8 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     box = (20, 160, 20, 160)
     params = (40_000.0, 120.0, 64.0, 0, 0, 6.0, 6.0, True, True, 1)
 
-    cpu_pincer = cpu_voronoi_pincer_scanner(curves, payload)
+    trace = []
+    cpu_pincer = cpu_voronoi_pincer_scanner(curves, payload, trace=trace)
     c_sl, _cwpt, _cwpre, _cwk, c_cp, c_pmn, c_box, c_alive, (cb_sl, cb_cp, cb_mn, cb_pmn) = cpu_pincer(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params
     )
@@ -190,23 +191,31 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     assert g4_box[0] <= c_box[0] and g4_box[1] >= c_box[1]
     assert g4_box[2] <= c_box[2] and g4_box[3] >= c_box[3]
 
-    # Sound tile-level `do_sub=True, stride=2` must upper-bound exact CPU piece & sub-box slacks/caps/mins.
-    params_s2 = (*params[:7], True, True, 2)
-    g2_sl, _g2wpt, _g2wpre, _g2wk, g2_cp, g2_pmn, g2_box, g2_alive, (g2b_sl, g2b_cp, g2b_mn, g2b_pmn) = ga.voronoi_pincer_scan(
-        (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params_s2, lambda: False
+    _, _, _, _, _, _, tile_box, tile_alive, (tile_sl, tile_cp, tile_mn, tile_pmn) = ga.voronoi_pincer_scan(
+        (s.timeline_key, payload), (eff, grt, mm),
+        (lams, mus, v_elem, v_free, cost_e, cost_f), box, (*params[:-1], 2), lambda: False,
     )
-    assert np.all(g2_alive[c_alive])
-    assert g2_box[0] <= c_box[0] and g2_box[1] >= c_box[1]
-    assert g2_box[2] <= c_box[2] and g2_box[3] >= c_box[3]
-    for m in range(n_j):
-        if c_sl[m, m] > -1.0e17:
-            assert np.all(g2_sl[m] >= c_sl[m] - 1.0e-2)
-            assert np.all(g2_cp[m] >= c_cp[m])
-            assert np.all(g2_pmn[m] <= c_pmn[m])
-    assert np.all(g2b_sl[active_b] >= cb_sl[active_b] - 1.0e-2)
-    assert np.all(g2b_cp[active_b] >= cb_cp[active_b])
-    assert np.all(g2b_mn[active_b] <= cb_mn[active_b])
-    assert np.all(g2b_pmn[active_b] <= cb_pmn[active_b])
+    assert np.all(tile_alive[c_alive])
+    assert tile_box[0] <= c_box[0] and tile_box[1] >= c_box[1]
+    assert tile_box[2] <= c_box[2] and tile_box[3] >= c_box[3]
+
+    # A tile and a point can choose different tightest dual vertices.
+    # Each CPU survivor must be covered by one GPU sub-box across all pieces.
+    points = trace[0]
+    side = fields.VORONOI_SUB_SIDE
+    step_cm = (box[1] - box[0] + side) // side
+    step_fm = (box[3] - box[2] + side) // side
+    cm_bin = (points[:, 0].astype(int) - box[0]) // step_cm
+    fm_bin = (points[:, 1].astype(int) - box[2]) // step_fm
+    bins = (cm_bin * side + fm_bin)[:, None] + fields.VORONOI_SUB_BINS * np.arange(n_j)
+    covered = (
+        np.all(tile_cp[bins, 1:] >= points[:, None, :4], axis=2)
+        & np.all(tile_mn[bins] <= points[:, None, :4], axis=2)
+        & np.all(tile_pmn[bins] <= points[:, None, 4:6], axis=2)
+        & np.all(tile_sl[bins] >= points[:, None, 6:] - 1.0e-2, axis=2)
+    )
+    assert len(points) > 0
+    assert np.all(np.any(covered, axis=1))
 
 
 def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():

@@ -64,7 +64,6 @@ CHARTS = (
 )
 _CONFIG = "[CalculateSong]\nLoopForever = false\n\n[IterationEngine]\nSongRepeats = 1\nWorkers = 1\n"
 _TIER = "T5"
-_SEED = "1234"
 # Rewritten by every solve: not outputs.
 _TIME_COLUMNS = {"last_updated", "meta_updated", "fg_updated"}
 _SOLVE_STAGES = ("prepare", "ga", "fg", "finish", "store")
@@ -379,7 +378,6 @@ def _environment(inputs: Path, run: Path) -> dict[str, str]:
     return env | {
         "HOME": str(run / "home"),
         "PYTHONPATH": str(TREE),
-        "GA_SEED": _SEED,
         "EVOLUTION_DB_PATH": str(run / "result.db"),
         "METAFINDER_CONFIG_PATH": str(inputs / "config.ini"),
         "METAFINDER_PROGRESS": "0",

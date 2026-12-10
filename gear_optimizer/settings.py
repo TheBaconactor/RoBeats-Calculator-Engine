@@ -14,7 +14,6 @@ Environment variables the engine reads (every one of them):
     TIMELINE_FRONTIER_CACHE_DIR         timing frontier cache             default <bin>/timeline_frontier_cache
     FG_RESPONSE_FRONTIER_CACHE_DIR      Force Great frontier cache        default <bin>/fg_response_frontier_cache
   Run
-    GA_SEED                             fixed search seed (reproducible runs); unset = a fresh seed per run
     TAICHI_VULKAN_VISIBLE_DEVICE        GPU to use when several are visible
     METAFINDER_OUTPUT                   print progress/results to the console (1/0)
     METAFINDER_PROGRESS                 1 forces the progress bar on, 0 off; unset = on in an interactive terminal
@@ -198,16 +197,6 @@ def read_run_settings(path: Path | None = None) -> RunSettings:
         raise ValueError(f"{config_file}: SongRepeats/GA_SearchDepth/GA_MultiStart must be >= 1, SongQueueLimit and "
                          "Workers >= 0")
     return settings
-
-
-def ga_seed() -> int | None:
-    value = _env("GA_SEED")
-    if not value:
-        return None
-    try:
-        return int(value)
-    except ValueError as exc:
-        raise ValueError(f"GA_SEED must be an integer, got {value!r}") from exc
 
 
 def vulkan_device() -> str:
