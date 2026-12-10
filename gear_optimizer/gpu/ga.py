@@ -422,21 +422,22 @@ def warmup() -> None:
         (1.0, True),
         lambda: False,
     )
-    voronoi_pincer_scan(
-        (song.timeline_key, None),
-        (np.ones((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.int32)),
-        (
-            np.zeros((2, 5), dtype=np.float64),
-            np.zeros((2, 5), dtype=np.float64),
-            np.full((2, fields.GEM_BUDGET + 1), 500.0, dtype=np.float64),
-            np.full((2, fields.GEM_BUDGET + 1), 500.0, dtype=np.float64),
-            np.zeros((fields.VORONOI_PINCER_COST_ROWS, fields.VORONOI_PINCER_K + 1), dtype=np.float64),
-            np.zeros((fields.VORONOI_PINCER_COST_ROWS, fields.VORONOI_PINCER_K + 1), dtype=np.float64),
-        ),
-        (0, 10, 0, 10),
-        (1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, True, True, 1, False),
-        lambda: False,
-    )
+    for do_timing in (False, True):
+        voronoi_pincer_scan(
+            (song.timeline_key, None),
+            (np.ones((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.int32)),
+            (
+                np.zeros((2, 5), dtype=np.float64),
+                np.zeros((2, 5), dtype=np.float64),
+                np.full((2, fields.GEM_BUDGET + 1), 500.0, dtype=np.float64),
+                np.full((2, fields.GEM_BUDGET + 1), 500.0, dtype=np.float64),
+                np.zeros((fields.VORONOI_PINCER_COST_ROWS, fields.VORONOI_PINCER_K + 1), dtype=np.float64),
+                np.zeros((fields.VORONOI_PINCER_COST_ROWS, fields.VORONOI_PINCER_K + 1), dtype=np.float64),
+            ),
+            (0, 10, 0, 10),
+            (1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, True, True, 1, do_timing),
+            lambda: False,
+        )
     fg_bundle = _warmup_fg_bundle()
     fg_scoring.eval_fg_batch(
         np.array([[20, 20, 20, 100, 100, 150, 150], [30, 30, 30, 120, 120, 150, 150]], dtype=np.int32),
