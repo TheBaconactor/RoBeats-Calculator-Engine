@@ -71,8 +71,8 @@ P\Phi-(P-G)\Psi
 P(\Phi-\Psi/3)-(2p(PP)/3-150)\Psi.
 $$
 
-The approximation illustrates the algebra, not a replacement for the
-integer scorer. In the Pincer screening path the effective surface is
+The approximation illustrates the dual-color algebra, not a replacement
+for the integer scorer or a derivation for single-color songs. In the Pincer screening path the effective surface is
 $\Phi_e=\Phi-\Psi/3$ and the PP correction uses
 $c_{PP}=2p(PP_{\min})/3-150$. A necessary base-point requirement for a positive
 effective surface at target score $T$ is expressed as
@@ -102,13 +102,14 @@ $\max_q[p(q)-\lambda_{PP}q]$ over the admitted PP range.
 
 Maximizing these pieces independently can admit incompatible choices, but
 that only makes the relaxation more generous. For feasible post-gem stats
-meeting the target, weak duality gives the ceiling
+meeting the CM/FM/FT/FF target, weak duality gives the ceiling
 
 $$
 P\le V_\lambda-\lambda^\mathsf{T}t.
 $$
 
-Here $t$ may specify CM, FM, FT and FF with the PP term already maximized.
+In this expression the PP coordinate of $t$ is zero: the PP curve has
+already been relaxed independently in $V_\lambda$.
 The implementation takes a maximum over reachable FT/FF cells of each
 surface (cell relief) when forming the Base ceiling. Nonnegative prices
 allow lower-bound constraints on the clamped stat axes.
@@ -116,7 +117,8 @@ allow lower-bound constraints on the clamped stat axes.
 For a fixed scoring surface and target score $T$, a necessary condition is
 $P\ge T/\Phi$. Therefore, with deficit
 $\Delta_\lambda=V_\lambda-W_\lambda$ for a priced candidate or its optimistic
-completion, the permitted deficit has the form
+completion (including the relaxed PP contribution and remaining gem worth),
+the permitted deficit has the form
 
 $$
 \Delta_\lambda^*=V_\lambda-\lambda^\mathsf{T}t-T/\Phi.
