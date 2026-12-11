@@ -24,14 +24,13 @@ def _gpu_eval_batch(
 
 
 def _gpu_seed_polish(
-    inputs: Any, centers: np.ndarray, neighbors: tuple[np.ndarray, np.ndarray],
-    *, on_submitted: Callable[[], None] | None = None
+    inputs: Any, centers: np.ndarray, *, on_submitted: Callable[[], None] | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """On the GPU owner thread: fused 3-wave primal seeding + 1-swap polish."""
     from gear_optimizer.gpu.executor import get_gpu_executor
     from gear_optimizer.gpu.exact_search import eval_seed_and_polish
 
-    return eval_seed_and_polish(inputs, centers, get_gpu_executor().abort_requested, neighbors=neighbors, on_submitted=on_submitted)
+    return eval_seed_and_polish(inputs, centers, get_gpu_executor().abort_requested, on_submitted=on_submitted)
 
 
 def _gpu_voronoi_scan(
@@ -119,9 +118,9 @@ def run_exact_search(song: Any, executor: Any) -> tuple:
         return executor.call(_gpu_eval_batch, inputs, genomes, min_floor, on_submitted=on_submitted)
 
     def seed_and_polish(
-        centers: np.ndarray, neighbors: tuple[np.ndarray, np.ndarray], on_submitted: Callable[[], None] | None
+        centers: np.ndarray, on_submitted: Callable[[], None] | None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        return executor.call(_gpu_seed_polish, inputs, centers, neighbors, on_submitted=on_submitted)
+        return executor.call(_gpu_seed_polish, inputs, centers, on_submitted=on_submitted)
 
     def scan_voronoi(surfaces, relief, vertices, box, params):
         return executor.call(_gpu_voronoi_scan, surfaces, relief, vertices, box, params)

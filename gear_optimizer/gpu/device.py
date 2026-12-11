@@ -171,18 +171,20 @@ def ensure_pincer_base_dp(key: tuple | None, payload: TimelineFrontierGridPayloa
     _pincer_dp_key = key
 
 
-def upload_items(item_stats: np.ndarray, base_fixed_stats: np.ndarray) -> None:
+def upload_items(item_stats: np.ndarray, slot_start: np.ndarray, slot_count: np.ndarray, base_fixed_stats: np.ndarray) -> None:
     """The song's item table on the device, skipped when the pool did not change (same-color songs, repeat solves)."""
     n_items = len(item_stats)
     if n_items > fields.MAX_ITEMS:
         raise ValueError(f"Too many items: {n_items} > {fields.MAX_ITEMS}")
     arrays = (
         np.ascontiguousarray(item_stats[:, : fields.ITEM_STAT_DIM], dtype=np.int32),
+        np.ascontiguousarray(slot_start, dtype=np.int32),
+        np.ascontiguousarray(slot_count, dtype=np.int32),
         np.ascontiguousarray(base_fixed_stats, dtype=np.int32),
     )
     if _uploads_unchanged("items", arrays):
         return
-    kernels.upload_items_kernel(arrays[0], n_items, arrays[1])
+    kernels.upload_items_kernel(arrays[0], n_items, arrays[1], arrays[2], arrays[3])
     _uploads_commit("items", arrays)
 
 

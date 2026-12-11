@@ -58,9 +58,7 @@ _NO_TIMING = (np.empty((0, 8), dtype=np.int32), np.empty((0, 0, 5), dtype=np.int
 
 BatchEvaluator = Callable[[np.ndarray, int, Callable[[], None] | None], tuple[np.ndarray, np.ndarray]]
 FgBatchEvaluator = Callable[[np.ndarray, np.ndarray | None], dict[tuple[int, ...], Any]]
-SeedPolishEvaluator = Callable[
-    [np.ndarray, tuple[np.ndarray, np.ndarray], Callable[[], None] | None], tuple[np.ndarray, np.ndarray, np.ndarray]
-]
+SeedPolishEvaluator = Callable[[np.ndarray, Callable[[], None] | None], tuple[np.ndarray, np.ndarray, np.ndarray]]
 VoronoiScanner = Callable[
     [
         tuple[np.ndarray, np.ndarray],
@@ -911,7 +909,7 @@ def solve_base_exact(
     pp_box, cmfm_box = (mn[0], mx[0]), (mn[1], mx[1], mn[2], mx[2])
     init_vals, init_prcs, init_rel, winners = _initial_dual(nn.space, nn.orig_ids, inputs.curves, surface_pack, (pp_box, cmfm_box))
 
-    all_g, all_r, all_s = callbacks.seed_and_polish(np.asarray(winners, dtype=np.int32), nn.neighbors, on_submitted)
+    all_g, all_r, all_s = callbacks.seed_and_polish(np.asarray(winners, dtype=np.int32), on_submitted)
     n_eval = all_g.shape[0]
     sel = select_top_effective(all_g, all_r, all_s, gear_rank, mini_sig, limit)
     seen_g: set[tuple[int, ...]] = {tuple(row) for row in all_g.tolist()}

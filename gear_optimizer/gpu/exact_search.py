@@ -48,7 +48,7 @@ def _prepare_eval_device(inputs: SearchInputs, payload: Any) -> tuple[Any, tuple
     device.ensure_ready()
     if payload is not None:
         device.upload_timeline(None if inputs.timed_song is None else inputs.timed_song.timeline_key, payload)
-    device.upload_items(inputs.item_stats, inputs.base_fixed_stats_arr)
+    device.upload_items(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr)
     return gpu_color_flags(inputs.color_flags), device.upload_shortlist(inputs.ftff_shortlist)
 
 
@@ -83,7 +83,6 @@ def _eval_seed_and_polish(
     payload: Any,
     check: Callable[[str], None],
     waves: tuple[int, int, int],
-    neighbors: tuple[np.ndarray, np.ndarray],
     on_submitted: Callable[[], None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     check("before seed_and_polish")
@@ -94,20 +93,20 @@ def _eval_seed_and_polish(
     eff_exp = min(n_c, max(0, n_expand))
     eff_pol2 = min(MAX_SWAP_CENTERS, max(0, n_pol2))
     eff_pol3 = min(MAX_SWAP_CENTERS - eff_pol2, max(0, n_pol3))
-    starts, item_ids = neighbors
-    n_gear = int(starts[6])
-    hood_per = n_gear + 3 * (len(item_ids) - n_gear)
+    gear_hood = sum(max(0, int(inputs.slot_count[s]) - 1) for s in range(6))
+    mini_hood = 3 * (int(inputs.slot_count[6]) - 3)
+    hood_per = gear_hood + mini_hood
     n1_bound = min(MAX_GENOMES, n_c + eff_exp * hood_per)
     n2_bound = min(MAX_GENOMES, n1_bound + eff_pol2 * hood_per)
     n3_bound = min(MAX_GENOMES, n2_bound + eff_pol3 * hood_per)
     # Queue all 3 waves asynchronously on the device before a single readback sync (zero intermediate host stalls).
-    kernels.seed_init_expand_kernel(c_arr, n_c, eff_exp, n1_bound, n3_bound, starts, item_ids)
+    kernels.seed_init_expand_kernel(c_arr, n_c, eff_exp, n1_bound, n3_bound)
     kernels.evaluate_kernel(n1_bound, flags, *shortlist, 0)
     if eff_pol2 > 0:
-        kernels.seed_pick_expand_kernel(eff_pol2, n2_bound, starts, item_ids)
+        kernels.seed_pick_expand_kernel(eff_pol2, n2_bound)
         kernels.evaluate_kernel(n2_bound, flags, *shortlist, 0)
     if eff_pol3 > 0:
-        kernels.seed_pick_expand_kernel(eff_pol3, n3_bound, starts, item_ids)
+        kernels.seed_pick_expand_kernel(eff_pol3, n3_bound)
         kernels.evaluate_kernel(n3_bound, flags, *shortlist, 0)
     if on_submitted is not None:
         on_submitted()
@@ -158,7 +157,6 @@ def eval_seed_and_polish(
     centers: np.ndarray,
     abort_requested: Callable[[], bool],
     *,
-    neighbors: tuple[np.ndarray, np.ndarray],
     n_expand: int = 3,
     n_polish: int = 5,
     n_polish3: int = 2,
@@ -168,7 +166,7 @@ def eval_seed_and_polish(
     winners across waves 2 and 3 in one device submission; returns `(genomes, results, base_stats)`."""
     return _run_with_timeline(
         inputs, abort_requested,
-        lambda payload, check: _eval_seed_and_polish(inputs, centers, payload, check, (n_expand, n_polish, n_polish3), neighbors, on_submitted),
+        lambda payload, check: _eval_seed_and_polish(inputs, centers, payload, check, (n_expand, n_polish, n_polish3), on_submitted),
     )
 
 
@@ -414,8 +412,7 @@ def warmup() -> None:
         ),
     )
     centers = np.asarray([[1, 1, 1, 1, 1, 1, 1, 2, 3]], dtype=np.int32)
-    neighbors = np.arange(0, 22, 3, dtype=np.int32), np.tile(np.arange(1, 4, dtype=np.int32), 7)
-    _eval_seed_and_polish(inputs, centers, payload, lambda _w: None, (1, 1, 1), neighbors)
+    _eval_seed_and_polish(inputs, centers, payload, lambda _w: None, (1, 1, 1))
     _eval_genomes(inputs, centers, None, lambda _w: None, 1)
     voronoi_scan(
         (np.ones((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.int32)),

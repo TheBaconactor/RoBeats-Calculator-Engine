@@ -479,18 +479,16 @@ def cpu_voronoi_pincer_scanner(
 
 
 def cpu_seed_and_polish(
-    evaluate: BatchEvaluator, gear_rank: np.ndarray, mini_sig: np.ndarray, limit: int
+    inputs: SearchInputs, evaluate: BatchEvaluator, gear_rank: np.ndarray, mini_sig: np.ndarray, limit: int
 ) -> SeedPolishEvaluator:
     """Reference CPU 2-wave 1-swap seeder matching GPU `eval_seed_and_polish` for GPU-free unit tests."""
 
-    def expand(centers, seen, neighbors):
-        starts, item_ids = neighbors
+    def expand(centers, seen):
         fresh = []
         for center in centers:
-            for slot in range(9):
-                pool_slot = min(slot, 6)
+            for slot, (start, count) in enumerate(zip(inputs.slot_start, inputs.slot_count)):
                 excluded = center[6:] if slot >= 6 else (center[slot],)
-                for item in item_ids[starts[pool_slot]:starts[pool_slot + 1]]:
+                for item in range(start, start + count):
                     if item in excluded:
                         continue
                     row = list(center)
@@ -501,13 +499,13 @@ def cpu_seed_and_polish(
                         fresh.append(key)
         return fresh
 
-    def run(centers: np.ndarray, neighbors, on_submitted):
+    def run(centers: np.ndarray, on_submitted):
         c_list = [tuple(row) for row in centers.tolist()]
         seen = set(c_list)
-        g1 = np.asarray(sorted(c_list + expand(c_list[-3:], seen, neighbors)), dtype=np.int32)
+        g1 = np.asarray(sorted(c_list + expand(c_list[-3:], seen)), dtype=np.int32)
         r1, s1 = evaluate(g1, 0, on_submitted)
         sel1 = select_top_effective(g1, r1, s1, gear_rank, mini_sig, limit)
-        p_rows = expand(sel1.genomes[:5], seen, neighbors)
+        p_rows = expand(sel1.genomes[:5], seen)
         if not p_rows:
             return g1, r1, s1
         g2 = np.asarray(sorted(p_rows), dtype=np.int32)

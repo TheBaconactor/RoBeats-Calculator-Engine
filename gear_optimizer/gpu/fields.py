@@ -79,6 +79,8 @@ _FIELDS = {
     # The song's items.
     "item_stats": (ti.i32, (MAX_ITEMS, ITEM_STAT_DIM)),
     "base_fixed_stats": (ti.i32, ITEM_STAT_DIM),
+    "slot_start": (ti.i32, MAX_SLOTS),
+    "slot_count": (ti.i32, MAX_SLOTS),
     # Active candidate batch + on-device 1-swap neighborhood scratch.
     "population_indices": (ti.i32, (MAX_GENOMES, MAX_SLOTS)),
     "genome_base_stats": (ti.i16, MAX_GENOMES, 7),  # PP, CM, FM, primary, secondary, FT, FF
