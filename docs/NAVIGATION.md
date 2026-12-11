@@ -46,7 +46,7 @@ Use this page to find the current owner of a behavior. The
 - Timing envelope: `gear_optimizer/solver/timing_envelope.py`
 - Force Great planning and replay:
   `gear_optimizer/trace/`
-- Force Great scoring over a song's bundle: `gear_optimizer/solver/fg_scoring.py`
+- Production Force Great scoring and surface extraction: `gear_optimizer/gpu/fg_scoring.py`; host reference scoring and replay retry helpers: `gear_optimizer/solver/fg_scoring.py`
 - Exact frontier producer and caches (CPU numba, no Taichi): `gear_optimizer/frontier/`
 - TeamBuff tier replays: `gear_optimizer/solver/team_buff_tiers.py`
 - Startup response-frontier cache build:
@@ -65,7 +65,7 @@ Use this page to find the current owner of a behavior. The
 - The game export (gears, minis, custom pools): `gear_optimizer/data/game_export.py`
 - Results store: `gear_optimizer/store/` (typed rows in `records.py`, schema and
   connections in `schema.py`, tables in `tables.py`, board rules in `boards.py`,
-  reads and writes in `db.py`, the version 19 migration in `v19.py`)
+  reads and writes in `db.py`, schema and migrations in `schema.py`)
 - Service request isolation: `gear_optimizer/robeatsmeta_service.py`
 
 ## Tools
@@ -89,3 +89,4 @@ maintained `tools/` surface for documented workflows.
 - [Maintenance playbook](MAINTENANCE_PLAYBOOK.md)
 - [Fever timeline math](math/FEVER_TIMELINE_MATH.md)
 - [Exact timing-envelope frontier](math/TIMING_ENVELOPE_EXACT_FRONTIER.md)
+- [Exact loadout search: Base dual and FG Pincer](math/EXACT_LOADOUT_SEARCH.md)
