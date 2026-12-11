@@ -54,8 +54,10 @@ Use it when changing behavior, refactoring APIs, or updating contributor guidanc
 - Preserve public behavior unless the change is intentionally behavior-affecting and documented.
 - Remove stale names, duplicate wrappers, and obsolete compatibility layers when the real owner is known.
 - Centralize contracts, not just helper functions. Shared logic should live with the layer that owns the contract.
-- Treat optimization by deletion/trimming as high risk when a payload crosses stage boundaries. Before shrinking GA/FG/persistence candidate state, name every downstream consumer and prove both the execution funnel and the retained DB frontier still satisfy their separate contracts.
-- When selecting bounded GA/FG/persistence frontiers, dedupe by the relevant canonical identity before applying top-K cutoffs. A wider host download cannot recover unique candidates discarded by an earlier raw-row cutoff.
+- Treat optimization by deletion/trimming as high risk when a payload crosses stage boundaries. Before shrinking Base/FG/persistence candidate state, name every downstream consumer and prove both the execution funnel and the retained DB frontier still satisfy their separate contracts.
+- When selecting bounded Base/FG/persistence frontiers, dedupe by the relevant canonical identity before applying top-K cutoffs. A wider host download cannot recover unique candidates discarded by an earlier raw-row cutoff.
+- Do not trade search completeness for a candidate cap, heuristic pool restriction or unsafe score bound. A bounded workspace must stream all unresolved work.
+- Treat dual cuts, timing dominance, memo floors and FG replay refill as correctness boundaries. Compare small cases against exhaustive enumeration and GPU scores against the reference.
 - Keep docs and tests aligned with meaningful behavior or policy changes.
 
 ## Definition of done for behavior work
@@ -71,6 +73,6 @@ Use it when changing behavior, refactoring APIs, or updating contributor guidanc
 
 - Is this change at the owning layer?
 - Did it remove duplication instead of spreading it?
-- Does it preserve the GPU-only policy and the GA+FG product contract?
+- Does it preserve the GPU-only policy and the exact Base and eligible FG product contract?
 - Is there a targeted regression test, verifier, or replay?
 - If a mitigation remains temporary, is that called out explicitly and tracked?
