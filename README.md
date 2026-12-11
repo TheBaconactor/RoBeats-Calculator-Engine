@@ -4,7 +4,7 @@
 
 # RoBeats Calculator Engine
 
-**Finds the highest-scoring gear, Mini, gem and fever-timing build for any RoBeats chart.**
+**Exact, GPU-accelerated gear, Mini, gem and timing optimization for RoBeats.**
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
@@ -21,22 +21,40 @@
 
 ## What it does
 
-Given a chart, the engine searches six gear slots, three Mini slots, gems, fever timing and Force Great plays, scores
-each candidate with the game's integer arithmetic, and keeps the best builds on two leaderboards: Base and Force Great.
-It runs from the command line over a queue of charts or as an HTTP service, and it is the solver behind
-[RoBeatsMeta](https://robeatsmeta.net).
+RoBeats Calculator Engine is the optimization backend for
+[RoBeatsMeta](https://robeatsmeta.net). Given a chart, a color context and an
+eligible item catalog, it searches six gear slots, three distinct Minis,
+90 gems and reachable timing surfaces to produce two separate rankings:
 
-| Stage | Method | Guarantee |
-|---|---|---|
-| Gear and Mini search | Voronoi Branch-and-Cut with GPU bounds and scoring (Taichi on Vulkan) | Exact for the eligible item pools and modeled scoring surfaces |
-| Fever timing | Non-dominated frontier of the reachable timelines | Exact |
-| Force Greats | Frontier of reachable response surfaces under lane, chart-order and timing limits | Exact |
-| Gems | Bounded search over the frontier surfaces a loadout reaches | Exact for that loadout |
-| Scoring | Per-note integer floors, combo order, fever membership, Great penalties | Exact |
+- **Base:** up to 51 distinct effective loadouts ranked by their best
+  all-Perfect score.
+- **Force Greats (FG):** up to 51 distinct effective loadouts ranked by
+  their best eligible Force Great score, which must strictly exceed Base
+  for the same loadout. Retained FG plans must pass replay validation.
 
-**Limits:** the search covers Perfect and Great plays; deliberate Okay, Miss and combo-break strategies are out of
-scope. Frontiers use the base hit windows. A build's Perfect Time stat moves its windows: its note plans follow them,
-while its scores can under-report what the wider windows reach.
+Unlike a heuristic optimizer, the production solver does not stop after a
+fixed number of generations or candidates. It uses mathematical upper
+bounds to exclude noncompetitive regions, then exhausts the remaining
+search space with exact GPU scoring. Heuristic seeding only improves
+the initial score floor.
+
+| Component | Algorithm |
+|---|---|
+| Base loadout search | Five-price Lagrangian dual, GPU Voronoi branch-and-cut |
+| FG loadout search | Ten-price Pincer dual, Step-Up and Step-Down Base dominance |
+| Gear traversal | CPU branch-and-cut, resumable depth-first enumeration |
+| Timing | Symbolic non-dominated reachable surfaces |
+| Gem allocation | Exact GPU search over reachable surfaces |
+| Final scoring | Per-note integer floors with reference operation order |
+| Publication | Canonical rescore, FG replay and exact-search refill |
+
+**Exactness boundary.** The guarantee concerns the eligible catalog,
+supported timing model and scoring rules, with sound bounds and completed
+search. It is not a claim about arbitrary play: deliberate Okay, Miss and
+combo-break strategies are out of scope. Frontiers use base hit windows;
+Perfect Time can widen them, so modeled scores may under-report what wider
+windows permit. Physical FG plans are subject to replay validation and the
+retry policy.
 
 ## Quick start
 
@@ -112,28 +130,49 @@ exposing it to a network. Every environment variable the engine reads is documen
 ## How it works
 
 ```mermaid
-flowchart LR
-    A["Chart and catalog data"] --> B["Song preparation"]
-    B --> C["Exact fever-timing frontier"]
-    B --> D["Exact Force Great frontier"]
-    C --> E["Exact gear and Mini search"]
-    D --> E
-    E --> F["Force Great gems and exact replay"]
-    F --> G["Base leaderboard"]
-    F --> H["Force Great leaderboard"]
-    G --> I[("evolution.db")]
-    H --> I
+flowchart TD
+    A["Chart, catalog and stat curves"] --> B["Song preparation"]
+    B --> C["Reachable timing and FG frontiers"]
+    C --> D["Base: 5-price dual + Voronoi"]
+    D --> E["CPU traversal + exact GPU Base scoring"]
+    E --> F["FG: 10-price dual + Pincer"]
+    C --> F
+    F --> G["CPU traversal + exact GPU FG scoring"]
+    G --> H["Host replay and refill"]
+    H -->|More contenders needed| F
+    E --> I["Canonical Base winners"]
+    H --> J["Canonical FG winners"]
+    I --> K[("evolution.db")]
+    J --> K
 ```
 
-1. **Prepare.** Read the chart, gear, Mini and stat data, and materialize song-specific state such as Mini Ascension.
-2. **Frontiers.** Load or build the fever-timing and Force Great frontiers: every non-dominated way to play the chart,
-   cached per chart and rebuilt only when the logic that produced them changes.
-3. **Search.** CPU branch-and-cut traverses the item pools using GPU bounds and gem scoring. Force Great eligibility
-   requires its score to exceed Base for the same loadout.
-4. **Finish.** Exact replay confirms each stored score, and the winners go to the Base and Force Great leaderboards. A stored build keeps the replay witness that proves it is
-   playable, which later turns into a note-by-note plan.
+1. **Prepare:** resolve the eligible item pools, stat curves, chart and
+   song-specific effects such as Mini Ascension.
+2. **Build frontiers:** cache reachable, non-dominated Base and FG timing
+   surfaces rather than sample hit timelines.
+3. **Solve Base:** use five-price Lagrangian ceilings and GPU Voronoi
+   scanning to partition stat space; traverse and exactly score the
+   surviving gear and Mini combinations.
+4. **Solve FG:** reuse the priced item space, adding pre-gem constraints
+   and gem caps derived from feasible Base reallocation witnesses.
+   GPU Pincer scanning eliminates regions that cannot reach the cutoff
+   or beat Base.
+5. **Publish:** reconstruct FG plans, retry or expand the search as
+   required by the replay contract, canonically rescore retained results,
+   and persist the final Base and FG winners.
 
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) has the full flow, and [`docs/math/`](docs/math/) has the mathematics.
+### Why the search is exact
+
+For a region of possible loadouts, a valid score ceiling $U$ bounds every
+candidate's score. If the current 51st-best distinct score is $T_{51}$, then
+$U<T_{51}$ proves the entire region cannot enter the board. Taking the
+minimum of several valid dual ceilings tightens the bound. Unexcluded
+regions are partitioned or exhaustively traversed; GPU workspace sizes
+limit batch size, not the total number of candidates.
+
+For the equations, worked example and proof obligations, read
+[Exact loadout search](docs/math/EXACT_LOADOUT_SEARCH.md).
+For the full execution flow, see [Architecture](docs/ARCHITECTURE.md).
 
 ## Repository layout
 
@@ -172,8 +211,7 @@ python -m pytest -m "not gpu" tests/
 python -m pytest -m gpu tests/    # GPU, timing, cache or reachability changes
 ```
 
-Tests guard behavior, but they are not ground truth: a wrong rule can be written into a test and then confirmed by it.
-Changes to scoring and timing are proved against independent references:
+Tests cover regression, exhaustive small-pool comparisons, GPU/CPU parity and replay. They are not independent ground truth. Changes to scoring or timing also need independent reference verification:
 
 | Tool | What it proves |
 |---|---|
@@ -185,6 +223,8 @@ Changes to scoring and timing are proved against independent references:
 | [`tools/verify/verify_fg_game_oracle.py`](tools/verify/verify_fg_game_oracle.py) | Stored Force Great winners rescored by a port of the game's score path |
 | [`tools/verify/reference_oracle/`](tools/verify/reference_oracle/README.md) | Note traces replayed through the reference score engine |
 
+The [PR #193 verification summary](https://github.com/TheBaconactor/RoBeats-Calculator-Engine/pull/193) records the exact-search transition, including output improvements and CPU cost trade-offs. It is historical benchmark evidence, not a universal speed claim.
+
 See the [contribution guide](.github/CONTRIBUTING.md) before opening a pull request.
 
 ## Documentation
@@ -193,7 +233,8 @@ See the [contribution guide](.github/CONTRIBUTING.md) before opening a pull requ
 |---|---|
 | All documentation | [`docs/README.md`](docs/README.md) |
 | System design and file map | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/NAVIGATION.md`](docs/NAVIGATION.md) |
-| Formulas and exact timing | [`docs/math/`](docs/math/) |
+| Exact loadout optimization | [Dual ceilings, Voronoi and Pincer](docs/math/EXACT_LOADOUT_SEARCH.md) |
+| Scoring formulas and timing | [Formula reference](docs/math/FORMULA_REFERENCE.md), [Timing frontier](docs/math/TIMING_ENVELOPE_EXACT_FRONTIER.md) |
 | Results database | [`docs/DATABASE_SCHEMA.md`](docs/DATABASE_SCHEMA.md) |
 | Data layout and deployment | [`Data/README.md`](Data/README.md), [`docs/MAINTENANCE_PLAYBOOK.md`](docs/MAINTENANCE_PLAYBOOK.md) |
 | Help and troubleshooting | [`.github/SUPPORT.md`](.github/SUPPORT.md) |
