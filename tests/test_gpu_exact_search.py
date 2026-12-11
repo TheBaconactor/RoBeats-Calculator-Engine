@@ -119,14 +119,19 @@ def test_base_voronoi_ties_choose_first_point_across_workers_and_chunks(monkeypa
     eff = np.tile([0.0, 0.0, 0.0, 100.0], (n_u, 1))
     mm = np.zeros((n_u, 4), dtype=np.int32)
     relief = np.zeros((n_u, 1))
-    dual = np.array([1000.0]), np.zeros((1, 5))
+    prices = np.zeros((1, 5))
     box, params = (10, 20, 30, 40), (10_000.0, True)
     scan = exact_search.voronoi_scan
     for chunk_size in (513, n_u):
         monkeypatch.setattr(exact_search, "MAX_VORONOI_SURFACES", chunk_size)
-        slack, witness, _, _, _ = scan((eff, mm), relief, dual, box, params, lambda: False)
-        assert slack[0, 0] > 0
-        np.testing.assert_array_equal(witness, [[0, 10, 30]])
+        slacks = []
+        for ceiling in (1000.0, 500.0):
+            slack, witness, _, _, _ = scan(
+                (eff, mm), relief, (np.array([ceiling]), prices), box, params, lambda: False
+            )
+            slacks.append(slack[0, 0])
+            np.testing.assert_array_equal(witness, [[0, 10, 30]])
+        assert slacks[0] > slacks[1] > 0
 
 
 def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):

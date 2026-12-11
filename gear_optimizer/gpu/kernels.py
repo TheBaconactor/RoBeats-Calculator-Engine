@@ -829,8 +829,20 @@ def _reset_voronoi_subboxes(n_j: ti.i32, do_sub: ti.i32, pincer: ti.template()):
 
 @ti.func
 def _reset_voronoi_witnesses(n_j: ti.i32, n_workers: ti.i32):
+    for m in range(n_j):
+        fields.vor_v_wsl[m] = VORONOI_NEG_INF
     for m, worker in ti.ndrange(n_j, n_workers):
         fields.vor_worker_point[m, worker] = ti.Vector([VORONOI_NEG_INF, 0, 0, 0])
+
+
+@ti.func
+def _may_record_voronoi_witness(m: ti.i32, worker: ti.i32, slack: ti.i32):
+    record = False
+    # Equal global maxima still compete by point order in the final reduction.
+    if slack >= fields.vor_v_wsl[m]:
+        ti.atomic_max(fields.vor_v_wsl[m], slack)
+        record = slack > fields.vor_worker_point[m, worker][0]
+    return record
 
 
 @ti.func
@@ -975,7 +987,7 @@ def voronoi_scan_chunk_kernel(spec: VoronoiScanSpec):
                         if fm > row_fm_hi:
                             row_fm_hi = fm
                         sl_m_i = ti.cast(ti.min(2.0e9, (b_min - req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
-                        if sl_m_i > fields.vor_worker_point[m_star, worker][0]:
+                        if _may_record_voronoi_witness(m_star, worker, sl_m_i):
                             fields.vor_worker_point[m_star, worker] = ti.Vector([sl_m_i, spec.u_offset + u, cm, fm])
                         if cm > fields.vor_v_cp[m_star, 1]:
                             ti.atomic_max(fields.vor_v_cp[m_star, 1], cm)
@@ -1649,7 +1661,7 @@ def voronoi_pincer_chunk_kernel(spec: VoronoiPincerSpec, do_timing: ti.template(
                                 if ok2 != 0:
                                     pt_alive = 1
                                     sl_m_i = ti.cast(ti.min(1.9e9, (b_min - t_req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
-                                    if sl_m_i > fields.vor_worker_point[m_star, worker][0]:
+                                    if _may_record_voronoi_witness(m_star, worker, sl_m_i):
                                         w_pft, w_pff = pre_ft, pre_ff
                                         if spec.need_pre != 3:
                                             wp_pair = _pincer_step_down(
@@ -1735,7 +1747,7 @@ def voronoi_pincer_chunk_kernel(spec: VoronoiPincerSpec, do_timing: ti.template(
                                         if ok2 != 0:
                                             pt_alive = 1
                                             sl_m_i = ti.cast(ti.min(1.9e9, (b_min - req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
-                                            if sl_m_i > fields.vor_worker_point[m_star, worker][0]:
+                                            if _may_record_voronoi_witness(m_star, worker, sl_m_i):
                                                 w_pft, w_pff = pre_ft, pre_ff
                                                 if spec.need_pre != 3:
                                                     wp_pair = _pincer_step_down(
