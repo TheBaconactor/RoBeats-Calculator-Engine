@@ -63,9 +63,8 @@ Use this page to find the current owner of a behavior. The
 - Charts (parsing, header reads, cached loads): `gear_optimizer/chart.py`
 - Timing models (a chart timed for Precise or default Non-Precise): `gear_optimizer/solver/timing_envelope.py`
 - The game export (gears, minis, custom pools): `gear_optimizer/data/game_export.py`
-- Results store: `gear_optimizer/store/` (typed rows in `records.py`, schema and
-  connections in `schema.py`, tables in `tables.py`, board rules in `boards.py`,
-  reads and writes in `db.py`, schema and migrations in `schema.py`)
+- Results store: `gear_optimizer/store/` (typed rows in `records.py`, schema, connections and migration orchestration in `schema.py`, tables in `tables.py`,
+  board rules in `boards.py`, reads and writes in `db.py`)
 - Service request isolation: `gear_optimizer/robeatsmeta_service.py`
 
 ## Tools
