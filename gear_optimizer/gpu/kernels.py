@@ -16,9 +16,11 @@ from .fields import (
     VORONOI_PINCER_COST_ROWS,
     VORONOI_PINCER_K,
     VORONOI_POS_INF,
+    VORONOI_REDUCERS,
     VORONOI_SLACK_SCALE,
     VORONOI_SUB_BINS,
     VORONOI_SUB_SIDE,
+    VORONOI_WORKERS,
 )
 from .runtime import ti
 from .scoring import (
@@ -825,9 +827,51 @@ def _reset_voronoi_subboxes(n_j: ti.i32, do_sub: ti.i32, pincer: ti.template()):
                 fields.vor_b_pmn[b, 1] = MAX_STAT
 
 
+@ti.func
+def _reset_voronoi_witnesses(n_j: ti.i32, n_workers: ti.i32):
+    for m, worker in ti.ndrange(n_j, n_workers):
+        fields.vor_worker_point[m, worker] = ti.Vector([VORONOI_NEG_INF, 0, 0, 0])
+
+
+@ti.func
+def _voronoi_witness_better(point, best):
+    return point[0] > best[0] or (
+        point[0] == best[0] and (
+            point[1] < best[1] or (point[1] == best[1] and (
+                point[2] * GRID_SIZE + point[3] < best[2] * GRID_SIZE + best[3]
+            ))
+        )
+    )
+
+
+@ti.func
+def _reduce_voronoi_witnesses(n_j: ti.i32, n_workers: ti.i32):
+    for m, shard in ti.ndrange(n_j, VORONOI_REDUCERS):
+        best = ti.Vector([VORONOI_NEG_INF, 0, 0, 0])
+        owner = ti.i32(0)
+        for row in range((n_workers - shard + VORONOI_REDUCERS - 1) // VORONOI_REDUCERS):
+            worker = shard + row * VORONOI_REDUCERS
+            point = fields.vor_worker_point[m, worker]
+            if _voronoi_witness_better(point, best):
+                best, owner = point, worker
+        fields.vor_witness_partial[m, shard] = owner
+
+
+@ti.func
+def _voronoi_witness(m: ti.i32):
+    best = ti.Vector([VORONOI_NEG_INF, 0, 0, 0])
+    owner = ti.i32(0)
+    for shard in range(VORONOI_REDUCERS):
+        worker = fields.vor_witness_partial[m, shard]
+        point = fields.vor_worker_point[m, worker]
+        if _voronoi_witness_better(point, best):
+            best, owner = point, worker
+    return best, owner
+
+
 @ti.kernel
 def pincer_prep_kernel(
-    meta: ti.types.vector(3, ti.i32),
+    meta: ti.types.vector(4, ti.i32),
     lams: ti.types.ndarray(dtype=ti.f32, ndim=2),
     mus: ti.types.ndarray(dtype=ti.f32, ndim=2),
     v_elem: ti.types.ndarray(dtype=ti.f32, ndim=2),
@@ -837,11 +881,8 @@ def pincer_prep_kernel(
 ):
     """Reset Voronoi output tables and upload FG Pincer 10-price dual tables in one GPU launch."""
     n_j, do_sub, do_timing = meta[0], meta[1], meta[2]
+    _reset_voronoi_witnesses(n_j, meta[3])
     for m in range(n_j):
-        fields.vor_v_wsl[m] = VORONOI_NEG_INF
-        fields.vor_v_wpt[m] = ti.Vector([0, 0, 0])
-        fields.vor_v_wpre[m] = ti.Vector([0, 0])
-        fields.vor_v_wk[m] = ti.Vector([GEM_BUDGET, GEM_BUDGET])
         fields.vor_p1[m] = lams[m, 1]
         fields.vor_p2[m] = lams[m, 2]
         fields.vor_p3[m] = lams[m, 3]
@@ -867,12 +908,11 @@ def pincer_prep_kernel(
 
 
 @ti.kernel
-def voronoi_reset_kernel(n_j: ti.i32, do_sub: ti.i32):
+def voronoi_reset_kernel(n_j: ti.i32, do_sub: ti.i32, n_workers: ti.i32):
     for m, j in ti.ndrange(n_j, n_j):
         fields.vor_v_sl[m, j] = VORONOI_NEG_INF
+    _reset_voronoi_witnesses(n_j, n_workers)
     for m in range(n_j):
-        fields.vor_v_wsl[m] = VORONOI_NEG_INF
-        fields.vor_v_wpt[m] = ti.Vector([0, 0, 0])
         fields.vor_v_cp[m, 0] = MAX_STAT
         for d in ti.static(range(1, 5)):
             fields.vor_v_cp[m, d] = 0
@@ -884,105 +924,106 @@ def voronoi_scan_chunk_kernel(spec: VoronoiScanSpec):
     """Scan Base surfaces over [min_cm..max_cm] x [min_fm..max_fm] into Voronoi pieces and optional 8x8 sub-boxes."""
     n_cm = spec.max_cm - spec.min_cm + 1
     f_max = fields.ref_fm_field[spec.max_fm]
-    for tid in range(spec.n_u * n_cm):
-        u = tid // n_cm
-        cm = spec.min_cm + (tid - u * n_cm)
-        sh = fields.vor_eff[u]
-        cv = fields.ref_cm_field[cm]
-        al, be = sh[0] * cv + sh[2], sh[1] * cv + sh[3]
-        req_row = spec.threshold / (al * f_max + be) - 0.05
-        row_ok = ti.i32(1)
-        for j in range(spec.n_j):
-            if fields.vor_val[j] + fields.vor_rel[u, j] - fields.vor_p1[j] * ti.cast(cm, ti.f32) - fields.vor_p2[j] * ti.cast(spec.min_fm, ti.f32) < req_row:
-                row_ok = 0
-                break
-        if row_ok == 0:
-            continue
-        mm = fields.vor_mm[u]
-        row_fm_lo = MAX_STAT
-        row_fm_hi = -1
-        fm0 = spec.min_fm
-        while fm0 <= spec.max_fm:
-            fm1 = ti.min(fm0 + 7, spec.max_fm)
-            req_t = spec.threshold / (al * fields.ref_fm_field[fm1] + be) - 0.05
-            t_ok = ti.i32(1)
+    # Each worker visits its rows in ascending (surface, CM, FM) order across chunks.
+    for worker in range(ti.min(VORONOI_WORKERS, spec.n_u * n_cm)):
+        for row in range((spec.n_u * n_cm - worker + VORONOI_WORKERS - 1) // VORONOI_WORKERS):
+            tid = worker + row * VORONOI_WORKERS
+            u = tid // n_cm
+            cm = spec.min_cm + (tid - u * n_cm)
+            sh = fields.vor_eff[u]
+            cv = fields.ref_cm_field[cm]
+            al, be = sh[0] * cv + sh[2], sh[1] * cv + sh[3]
+            req_row = spec.threshold / (al * f_max + be) - 0.05
+            row_ok = ti.i32(1)
             for j in range(spec.n_j):
-                if fields.vor_val[j] + fields.vor_rel[u, j] - fields.vor_p1[j] * ti.cast(cm, ti.f32) - fields.vor_p2[j] * ti.cast(fm0, ti.f32) < req_t:
-                    t_ok = 0
+                if fields.vor_val[j] + fields.vor_rel[u, j] - fields.vor_p1[j] * ti.cast(cm, ti.f32) - fields.vor_p2[j] * ti.cast(spec.min_fm, ti.f32) < req_row:
+                    row_ok = 0
                     break
-            if t_ok != 0:
-                for fm in range(fm0, fm1 + 1):
-                    req = spec.threshold / (al * fields.ref_fm_field[fm] + be) - 0.05
-                    m_star = ti.i32(0)
-                    b_min = ti.f32(1.0e18)
-                    ok = ti.i32(1)
-                    for jj in range(spec.n_j):
-                        j = spec.n_j - 1 - jj
-                        bv = fields.vor_val[j] + fields.vor_rel[u, j] - fields.vor_p1[j] * ti.cast(cm, ti.f32) - fields.vor_p2[j] * ti.cast(fm, ti.f32)
-                        if bv < req:
-                            ok = 0
-                            break
-                        if bv < b_min:
-                            b_min = bv
-                            m_star = j
-                    if ok == 0:
-                        continue
-                    if fm < row_fm_lo:
-                        row_fm_lo = fm
-                    if fm > row_fm_hi:
-                        row_fm_hi = fm
-                    sl_m_i = ti.cast(ti.min(2.0e9, (b_min - req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
-                    if sl_m_i > fields.vor_v_wsl[m_star]:
-                        prev = ti.atomic_max(fields.vor_v_wsl[m_star], sl_m_i)
-                        if sl_m_i > prev:
-                            fields.vor_v_wpt[m_star] = ti.Vector([spec.u_offset + u, cm, fm])
-                    if cm > fields.vor_v_cp[m_star, 1]:
-                        ti.atomic_max(fields.vor_v_cp[m_star, 1], cm)
-                    if fm > fields.vor_v_cp[m_star, 2]:
-                        ti.atomic_max(fields.vor_v_cp[m_star, 2], fm)
-                    if mm[1] > fields.vor_v_cp[m_star, 3]:
-                        ti.atomic_max(fields.vor_v_cp[m_star, 3], mm[1])
-                    if mm[3] > fields.vor_v_cp[m_star, 4]:
-                        ti.atomic_max(fields.vor_v_cp[m_star, 4], mm[3])
-                    bid = ti.i32(0)
-                    if spec.do_sub != 0:
-                        cb = ti.min(VORONOI_SUB_SIDE - 1, ti.max(0, (cm - spec.cm_lo) // spec.cm_step))
-                        fb = ti.min(VORONOI_SUB_SIDE - 1, ti.max(0, (fm - spec.fm_lo) // spec.fm_step))
-                        bid = m_star * VORONOI_SUB_BINS + cb * VORONOI_SUB_SIDE + fb
-                        if cm > fields.vor_b_cp[bid, 1]:
-                            ti.atomic_max(fields.vor_b_cp[bid, 1], cm)
-                        if fm > fields.vor_b_cp[bid, 2]:
-                            ti.atomic_max(fields.vor_b_cp[bid, 2], fm)
-                        if mm[1] > fields.vor_b_cp[bid, 3]:
-                            ti.atomic_max(fields.vor_b_cp[bid, 3], mm[1])
-                        if mm[3] > fields.vor_b_cp[bid, 4]:
-                            ti.atomic_max(fields.vor_b_cp[bid, 4], mm[3])
-                        if cm < fields.vor_b_mn[bid, 0]:
-                            ti.atomic_min(fields.vor_b_mn[bid, 0], cm)
-                        if fm < fields.vor_b_mn[bid, 1]:
-                            ti.atomic_min(fields.vor_b_mn[bid, 1], fm)
-                        if mm[0] < fields.vor_b_mn[bid, 2]:
-                            ti.atomic_min(fields.vor_b_mn[bid, 2], mm[0])
-                        if mm[2] < fields.vor_b_mn[bid, 3]:
-                            ti.atomic_min(fields.vor_b_mn[bid, 3], mm[2])
-                    for j in range(spec.n_j):
-                        bv = fields.vor_val[j] + fields.vor_rel[u, j] - fields.vor_p1[j] * ti.cast(cm, ti.f32) - fields.vor_p2[j] * ti.cast(fm, ti.f32)
-                        sl_i = ti.cast(ti.min(2.0e9, (bv - req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
-                        if sl_i > fields.vor_v_sl[m_star, j]:
-                            ti.atomic_max(fields.vor_v_sl[m_star, j], sl_i)
-                        if spec.do_sub != 0 and sl_i > fields.vor_b_sl[bid, j]:
-                            ti.atomic_max(fields.vor_b_sl[bid, j], sl_i)
-            fm0 += 8
-        if row_fm_hi >= 0:
-            fields.vor_u_alive[u] = 1
-            if cm < fields.vor_box[0]:
-                ti.atomic_min(fields.vor_box[0], cm)
-            if cm > fields.vor_box[1]:
-                ti.atomic_max(fields.vor_box[1], cm)
-            if row_fm_lo < fields.vor_box[2]:
-                ti.atomic_min(fields.vor_box[2], row_fm_lo)
-            if row_fm_hi > fields.vor_box[3]:
-                ti.atomic_max(fields.vor_box[3], row_fm_hi)
+            if row_ok == 0:
+                continue
+            mm = fields.vor_mm[u]
+            row_fm_lo = MAX_STAT
+            row_fm_hi = -1
+            fm0 = spec.min_fm
+            while fm0 <= spec.max_fm:
+                fm1 = ti.min(fm0 + 7, spec.max_fm)
+                req_t = spec.threshold / (al * fields.ref_fm_field[fm1] + be) - 0.05
+                t_ok = ti.i32(1)
+                for j in range(spec.n_j):
+                    if fields.vor_val[j] + fields.vor_rel[u, j] - fields.vor_p1[j] * ti.cast(cm, ti.f32) - fields.vor_p2[j] * ti.cast(fm0, ti.f32) < req_t:
+                        t_ok = 0
+                        break
+                if t_ok != 0:
+                    for fm in range(fm0, fm1 + 1):
+                        req = spec.threshold / (al * fields.ref_fm_field[fm] + be) - 0.05
+                        m_star = ti.i32(0)
+                        b_min = ti.f32(1.0e18)
+                        ok = ti.i32(1)
+                        for jj in range(spec.n_j):
+                            j = spec.n_j - 1 - jj
+                            bv = fields.vor_val[j] + fields.vor_rel[u, j] - fields.vor_p1[j] * ti.cast(cm, ti.f32) - fields.vor_p2[j] * ti.cast(fm, ti.f32)
+                            if bv < req:
+                                ok = 0
+                                break
+                            if bv < b_min:
+                                b_min = bv
+                                m_star = j
+                        if ok == 0:
+                            continue
+                        if fm < row_fm_lo:
+                            row_fm_lo = fm
+                        if fm > row_fm_hi:
+                            row_fm_hi = fm
+                        sl_m_i = ti.cast(ti.min(2.0e9, (b_min - req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
+                        if sl_m_i > fields.vor_worker_point[m_star, worker][0]:
+                            fields.vor_worker_point[m_star, worker] = ti.Vector([sl_m_i, spec.u_offset + u, cm, fm])
+                        if cm > fields.vor_v_cp[m_star, 1]:
+                            ti.atomic_max(fields.vor_v_cp[m_star, 1], cm)
+                        if fm > fields.vor_v_cp[m_star, 2]:
+                            ti.atomic_max(fields.vor_v_cp[m_star, 2], fm)
+                        if mm[1] > fields.vor_v_cp[m_star, 3]:
+                            ti.atomic_max(fields.vor_v_cp[m_star, 3], mm[1])
+                        if mm[3] > fields.vor_v_cp[m_star, 4]:
+                            ti.atomic_max(fields.vor_v_cp[m_star, 4], mm[3])
+                        bid = ti.i32(0)
+                        if spec.do_sub != 0:
+                            cb = ti.min(VORONOI_SUB_SIDE - 1, ti.max(0, (cm - spec.cm_lo) // spec.cm_step))
+                            fb = ti.min(VORONOI_SUB_SIDE - 1, ti.max(0, (fm - spec.fm_lo) // spec.fm_step))
+                            bid = m_star * VORONOI_SUB_BINS + cb * VORONOI_SUB_SIDE + fb
+                            if cm > fields.vor_b_cp[bid, 1]:
+                                ti.atomic_max(fields.vor_b_cp[bid, 1], cm)
+                            if fm > fields.vor_b_cp[bid, 2]:
+                                ti.atomic_max(fields.vor_b_cp[bid, 2], fm)
+                            if mm[1] > fields.vor_b_cp[bid, 3]:
+                                ti.atomic_max(fields.vor_b_cp[bid, 3], mm[1])
+                            if mm[3] > fields.vor_b_cp[bid, 4]:
+                                ti.atomic_max(fields.vor_b_cp[bid, 4], mm[3])
+                            if cm < fields.vor_b_mn[bid, 0]:
+                                ti.atomic_min(fields.vor_b_mn[bid, 0], cm)
+                            if fm < fields.vor_b_mn[bid, 1]:
+                                ti.atomic_min(fields.vor_b_mn[bid, 1], fm)
+                            if mm[0] < fields.vor_b_mn[bid, 2]:
+                                ti.atomic_min(fields.vor_b_mn[bid, 2], mm[0])
+                            if mm[2] < fields.vor_b_mn[bid, 3]:
+                                ti.atomic_min(fields.vor_b_mn[bid, 3], mm[2])
+                        for j in range(spec.n_j):
+                            bv = fields.vor_val[j] + fields.vor_rel[u, j] - fields.vor_p1[j] * ti.cast(cm, ti.f32) - fields.vor_p2[j] * ti.cast(fm, ti.f32)
+                            sl_i = ti.cast(ti.min(2.0e9, (bv - req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
+                            if sl_i > fields.vor_v_sl[m_star, j]:
+                                ti.atomic_max(fields.vor_v_sl[m_star, j], sl_i)
+                            if spec.do_sub != 0 and sl_i > fields.vor_b_sl[bid, j]:
+                                ti.atomic_max(fields.vor_b_sl[bid, j], sl_i)
+                fm0 += 8
+            if row_fm_hi >= 0:
+                fields.vor_u_alive[u] = 1
+                if cm < fields.vor_box[0]:
+                    ti.atomic_min(fields.vor_box[0], cm)
+                if cm > fields.vor_box[1]:
+                    ti.atomic_max(fields.vor_box[1], cm)
+                if row_fm_lo < fields.vor_box[2]:
+                    ti.atomic_min(fields.vor_box[2], row_fm_lo)
+                if row_fm_hi > fields.vor_box[3]:
+                    ti.atomic_max(fields.vor_box[3], row_fm_hi)
 
 
 @ti.func
@@ -1470,144 +1511,145 @@ def voronoi_pincer_chunk_kernel(spec: VoronoiPincerSpec, do_timing: ti.template(
     sd_gains = ti.Vector([
         spec.margin, spec.w_ov_minus_ff, spec.w_ov_minus_ft, spec.w_ov_minus_ff_pos, spec.w_ov_minus_ft_pos,
     ])
-    for tid in range(spec.n_u * n_cm):
-        u = tid // n_cm
-        cm0 = spec.min_cm + (tid - u * n_cm) * stride
-        cm1 = ti.min(cm0 + stride - 1, spec.max_cm)
-        cm = cm1
-        mm = fields.vor_mm[u]
-        ft, ff = mm[0], mm[2]
-        cm0_f, cm1_f = ti.cast(cm0, ti.f32), ti.cast(cm1, ti.f32)
-        cm_f, ft_f, ff_f = cm1_f, ti.cast(ft, ti.f32), ti.cast(ff, ti.f32)
-        sh = fields.vor_eff[u]
-        sg = fields.vor_great[u]
-        cv0, cv1 = fields.ref_cm_field[cm0], fields.ref_cm_field[cm1]
-        cv = cv1
-        al, be = sh[0] * cv1 + sh[2], sh[1] * cv1 + sh[3]
-        ga, gb = sg[0] * cv1 + sg[2], sg[1] * cv1 + sg[3]
-        cv_g = cv0 if pos_c != 0 else cv1
-        ga_r, gb_r = sg[0] * cv_g + sg[2], sg[1] * cv_g + sg[3]
-        req_row = (spec.threshold + spec.c_pp * (ga_r * (f_min if pos_c != 0 else f_max) + gb_r)) / (al * f_max + be) - 0.05
-        row_ok = ti.i32(1)
-        for j in range(spec.n_j):
-            if (
-                ((cm0 <= 0 or cm1 >= MAX_STAT) and fields.vor_p1[j] < 0.0)
-                or ((spec.min_fm <= 0 or spec.max_fm >= MAX_STAT) and fields.vor_p2[j] < 0.0)
-                or ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
-                or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
-            ):
-                continue
-            cm_r = cm0_f if fields.vor_p1[j] >= 0.0 else cm1_f
-            fm_r = spec.min_fm if fields.vor_p2[j] >= 0.0 else spec.max_fm
-            base_sub = (
-                fields.vor_p1[j] * cm_r + fields.vor_p2[j] * ti.cast(fm_r, ti.f32)
-                + fields.vor_p3[j] * ft_f + fields.vor_p4[j] * ff_f
-                + fields.vor_m3[j] * min_ft_f + fields.vor_m4[j] * min_ff_f
-            )
-            if fields.vor_v_elem[j, GEM_BUDGET] - base_sub < req_row:
-                row_ok = 0
-                break
-        if row_ok == 0:
-            continue
-        b0_vec = fields.vor_base_up[ft, ff]
-        b0_a, b0_b = b0_vec[0] * cv0 + b0_vec[2], b0_vec[1] * cv0 + b0_vec[3]
-        row_fm_lo, row_fm_hi = MAX_STAT, -1
-        fm0 = spec.min_fm
-        while fm0 <= spec.max_fm:
-            fm1 = ti.min(fm0 + tile_span - 1, spec.max_fm)
-            ff0_v, ff1_v = fields.ref_fm_field[fm0], fields.ref_fm_field[fm1]
-            phi_t_hi = al * ff1_v + be
-            c_psi_t_lo = spec.c_pp * (ga_r * (ff0_v if pos_c != 0 else ff1_v) + gb_r)
-            req_t = (spec.threshold + c_psi_t_lo) / phi_t_hi - 0.05
-            t_ok = ti.i32(1)
-            t_b_hi = ti.f32(1.0e18)
+    # Each worker visits its rows in ascending (surface, CM, FM) order across chunks.
+    for worker in range(ti.min(VORONOI_WORKERS, spec.n_u * n_cm)):
+        for row in range((spec.n_u * n_cm - worker + VORONOI_WORKERS - 1) // VORONOI_WORKERS):
+            tid = worker + row * VORONOI_WORKERS
+            u = tid // n_cm
+            cm0 = spec.min_cm + (tid - u * n_cm) * stride
+            cm1 = ti.min(cm0 + stride - 1, spec.max_cm)
+            cm = cm1
+            mm = fields.vor_mm[u]
+            ft, ff = mm[0], mm[2]
+            cm0_f, cm1_f = ti.cast(cm0, ti.f32), ti.cast(cm1, ti.f32)
+            cm_f, ft_f, ff_f = cm1_f, ti.cast(ft, ti.f32), ti.cast(ff, ti.f32)
+            sh = fields.vor_eff[u]
+            sg = fields.vor_great[u]
+            cv0, cv1 = fields.ref_cm_field[cm0], fields.ref_cm_field[cm1]
+            cv = cv1
+            al, be = sh[0] * cv1 + sh[2], sh[1] * cv1 + sh[3]
+            ga, gb = sg[0] * cv1 + sg[2], sg[1] * cv1 + sg[3]
+            cv_g = cv0 if pos_c != 0 else cv1
+            ga_r, gb_r = sg[0] * cv_g + sg[2], sg[1] * cv_g + sg[3]
+            req_row = (spec.threshold + spec.c_pp * (ga_r * (f_min if pos_c != 0 else f_max) + gb_r)) / (al * f_max + be) - 0.05
+            row_ok = ti.i32(1)
             for j in range(spec.n_j):
                 if (
                     ((cm0 <= 0 or cm1 >= MAX_STAT) and fields.vor_p1[j] < 0.0)
-                    or ((fm0 <= 0 or fm1 >= MAX_STAT) and fields.vor_p2[j] < 0.0)
+                    or ((spec.min_fm <= 0 or spec.max_fm >= MAX_STAT) and fields.vor_p2[j] < 0.0)
                     or ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
                     or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
                 ):
                     continue
-                cm_t = cm0_f if fields.vor_p1[j] >= 0.0 else cm1_f
-                fm_t = fm0 if fields.vor_p2[j] >= 0.0 else fm1
-                t_sub = (
-                    fields.vor_p1[j] * cm_t + fields.vor_p2[j] * ti.cast(fm_t, ti.f32)
+                cm_r = cm0_f if fields.vor_p1[j] >= 0.0 else cm1_f
+                fm_r = spec.min_fm if fields.vor_p2[j] >= 0.0 else spec.max_fm
+                base_sub = (
+                    fields.vor_p1[j] * cm_r + fields.vor_p2[j] * ti.cast(fm_r, ti.f32)
                     + fields.vor_p3[j] * ft_f + fields.vor_p4[j] * ff_f
                     + fields.vor_m3[j] * min_ft_f + fields.vor_m4[j] * min_ff_f
                 )
-                bv_t = fields.vor_v_elem[j, GEM_BUDGET] - t_sub
-                if bv_t < req_t:
-                    t_ok = 0
+                if fields.vor_v_elem[j, GEM_BUDGET] - base_sub < req_row:
+                    row_ok = 0
                     break
-                if bv_t < t_b_hi:
-                    t_b_hi = bv_t
-            if t_ok != 0:
-                bp0_t_lo = (b0_a * ff0_v + b0_b) * 0.99999
-                c_psi_t_s = c_psi_t_lo * (0.99999 if c_psi_t_lo >= 0.0 else 1.00001)
-                if bp0_t_lo > 0.0 and _fg_base_dominates(
-                    phi_t_hi * 1.00001, bp0_t_lo, ti.max(ti.f32(0.0), req_t - 0.1), t_b_hi + 0.1, 0.0, c_psi_t_s, spec.margin
-                ) != 0:
-                    t_ok = 0
-            if t_ok != 0:
-                fm_a = fm0
-                while fm_a <= fm1:
-                    fm_b = ti.min(fm_a + stride - 1, fm1)
-                    tile = ti.Vector([cm0, cm1, fm_a, fm_b])
-                    tinfo = ti.Vector([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-                    if stride > 1:
-                        tinfo = _pincer_tile_dual_k0(spec, ft, ff, b0_vec, sh, sg, tile)
-                    if tinfo[0] < 0.5:
-                        fm_a += stride
+            if row_ok == 0:
+                continue
+            b0_vec = fields.vor_base_up[ft, ff]
+            b0_a, b0_b = b0_vec[0] * cv0 + b0_vec[2], b0_vec[1] * cv0 + b0_vec[3]
+            row_fm_lo, row_fm_hi = MAX_STAT, -1
+            fm0 = spec.min_fm
+            while fm0 <= spec.max_fm:
+                fm1 = ti.min(fm0 + tile_span - 1, spec.max_fm)
+                ff0_v, ff1_v = fields.ref_fm_field[fm0], fields.ref_fm_field[fm1]
+                phi_t_hi = al * ff1_v + be
+                c_psi_t_lo = spec.c_pp * (ga_r * (ff0_v if pos_c != 0 else ff1_v) + gb_r)
+                req_t = (spec.threshold + c_psi_t_lo) / phi_t_hi - 0.05
+                t_ok = ti.i32(1)
+                t_b_hi = ti.f32(1.0e18)
+                for j in range(spec.n_j):
+                    if (
+                        ((cm0 <= 0 or cm1 >= MAX_STAT) and fields.vor_p1[j] < 0.0)
+                        or ((fm0 <= 0 or fm1 >= MAX_STAT) and fields.vor_p2[j] < 0.0)
+                        or ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
+                        or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
+                    ):
                         continue
-                    pt_alive = ti.i32(0)
-                    if spec.do_sub != 0 and stride > 1:
-                        # Sound tile-level sub-box accumulation for `stride > 1, do_sub = 1` (100% sound over [cm0..cm1]x[fm_a..fm_b]).
-                        fv0_t = fields.ref_fm_field[fm_a]
-                        t_bhi, t_gov, t_req, t_phi, t_cpsi = tinfo[1], ti.cast(tinfo[2], ti.i32), tinfo[3], tinfo[4], tinfo[5]
-                        t_vals = ti.Vector([
-                            cv0, fv0_t, t_phi * 1.00001, ti.max(ti.f32(0.0), t_req - 0.1), t_bhi + 0.1,
-                            t_cpsi * (0.99999 if t_cpsi >= 0.0 else 1.00001),
-                        ])
-                        step_res = _pincer_step_up(ti.Vector([ft, ff, cm0, fm_a]), b0_vec, t_vals, spec.margin, t_gov)
-                        if step_res[0] == 0:
-                            ke_cap, kf_cap = step_res[1], step_res[2]
-                            pre_ft, pre_ff = spec.min_ft, spec.min_ff
-                            if spec.need_pre != 0:
-                                pre_pair = _pincer_step_down(
-                                    ti.Vector([ft, ff, spec.min_ft, spec.min_ff]), t_vals, sd_gains, t_gov, spec.need_pre
-                                )
-                                pre_ft, pre_ff = pre_pair[0], pre_pair[1]
-                            pre_ft_f, pre_ff_f = ti.cast(pre_ft, ti.f32), ti.cast(pre_ff, ti.f32)
-                            fm_a_f, fm_b_f = ti.cast(fm_a, ti.f32), ti.cast(fm_b, ti.f32)
-                            m_star, b_min, ok2 = ti.i32(0), ti.f32(1.0e18), ti.i32(1)
-                            for jj in range(spec.n_j):
-                                j = spec.n_j - 1 - jj
-                                if (
-                                    ((cm0 <= 0 or cm1 >= MAX_STAT) and fields.vor_p1[j] < 0.0)
-                                    or ((fm_a <= 0 or fm_b >= MAX_STAT) and fields.vor_p2[j] < 0.0)
-                                    or ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
-                                    or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
-                                ):
-                                    continue
-                                v_top = ti.min(fields.vor_v_elem[j, ke_cap], fields.vor_v_free[j, kf_cap])
-                                bv = v_top - (
-                                    fields.vor_p1[j] * (cm0_f if fields.vor_p1[j] >= 0.0 else cm1_f)
-                                    + fields.vor_p2[j] * (fm_a_f if fields.vor_p2[j] >= 0.0 else fm_b_f)
-                                    + fields.vor_p3[j] * ft_f + fields.vor_p4[j] * ff_f
-                                    + fields.vor_m3[j] * pre_ft_f + fields.vor_m4[j] * pre_ff_f
-                                )
-                                if bv < t_req:
-                                    ok2 = 0
-                                    break
-                                if bv < b_min:
-                                    b_min, m_star = bv, j
-                            if ok2 != 0:
-                                pt_alive = 1
-                                sl_m_i = ti.cast(ti.min(1.9e9, (b_min - t_req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
-                                if sl_m_i > fields.vor_v_wsl[m_star]:
-                                    prev = ti.atomic_max(fields.vor_v_wsl[m_star], sl_m_i)
-                                    if sl_m_i > prev:
+                    cm_t = cm0_f if fields.vor_p1[j] >= 0.0 else cm1_f
+                    fm_t = fm0 if fields.vor_p2[j] >= 0.0 else fm1
+                    t_sub = (
+                        fields.vor_p1[j] * cm_t + fields.vor_p2[j] * ti.cast(fm_t, ti.f32)
+                        + fields.vor_p3[j] * ft_f + fields.vor_p4[j] * ff_f
+                        + fields.vor_m3[j] * min_ft_f + fields.vor_m4[j] * min_ff_f
+                    )
+                    bv_t = fields.vor_v_elem[j, GEM_BUDGET] - t_sub
+                    if bv_t < req_t:
+                        t_ok = 0
+                        break
+                    if bv_t < t_b_hi:
+                        t_b_hi = bv_t
+                if t_ok != 0:
+                    bp0_t_lo = (b0_a * ff0_v + b0_b) * 0.99999
+                    c_psi_t_s = c_psi_t_lo * (0.99999 if c_psi_t_lo >= 0.0 else 1.00001)
+                    if bp0_t_lo > 0.0 and _fg_base_dominates(
+                        phi_t_hi * 1.00001, bp0_t_lo, ti.max(ti.f32(0.0), req_t - 0.1), t_b_hi + 0.1, 0.0, c_psi_t_s, spec.margin
+                    ) != 0:
+                        t_ok = 0
+                if t_ok != 0:
+                    fm_a = fm0
+                    while fm_a <= fm1:
+                        fm_b = ti.min(fm_a + stride - 1, fm1)
+                        tile = ti.Vector([cm0, cm1, fm_a, fm_b])
+                        tinfo = ti.Vector([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                        if stride > 1:
+                            tinfo = _pincer_tile_dual_k0(spec, ft, ff, b0_vec, sh, sg, tile)
+                        if tinfo[0] < 0.5:
+                            fm_a += stride
+                            continue
+                        pt_alive = ti.i32(0)
+                        if spec.do_sub != 0 and stride > 1:
+                            # Sound tile-level sub-box accumulation for `stride > 1, do_sub = 1` (100% sound over [cm0..cm1]x[fm_a..fm_b]).
+                            fv0_t = fields.ref_fm_field[fm_a]
+                            t_bhi, t_gov, t_req, t_phi, t_cpsi = tinfo[1], ti.cast(tinfo[2], ti.i32), tinfo[3], tinfo[4], tinfo[5]
+                            t_vals = ti.Vector([
+                                cv0, fv0_t, t_phi * 1.00001, ti.max(ti.f32(0.0), t_req - 0.1), t_bhi + 0.1,
+                                t_cpsi * (0.99999 if t_cpsi >= 0.0 else 1.00001),
+                            ])
+                            step_res = _pincer_step_up(ti.Vector([ft, ff, cm0, fm_a]), b0_vec, t_vals, spec.margin, t_gov)
+                            if step_res[0] == 0:
+                                ke_cap, kf_cap = step_res[1], step_res[2]
+                                pre_ft, pre_ff = spec.min_ft, spec.min_ff
+                                if spec.need_pre != 0:
+                                    pre_pair = _pincer_step_down(
+                                        ti.Vector([ft, ff, spec.min_ft, spec.min_ff]), t_vals, sd_gains, t_gov, spec.need_pre
+                                    )
+                                    pre_ft, pre_ff = pre_pair[0], pre_pair[1]
+                                pre_ft_f, pre_ff_f = ti.cast(pre_ft, ti.f32), ti.cast(pre_ff, ti.f32)
+                                fm_a_f, fm_b_f = ti.cast(fm_a, ti.f32), ti.cast(fm_b, ti.f32)
+                                m_star, b_min, ok2 = ti.i32(0), ti.f32(1.0e18), ti.i32(1)
+                                for jj in range(spec.n_j):
+                                    j = spec.n_j - 1 - jj
+                                    if (
+                                        ((cm0 <= 0 or cm1 >= MAX_STAT) and fields.vor_p1[j] < 0.0)
+                                        or ((fm_a <= 0 or fm_b >= MAX_STAT) and fields.vor_p2[j] < 0.0)
+                                        or ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
+                                        or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
+                                    ):
+                                        continue
+                                    v_top = ti.min(fields.vor_v_elem[j, ke_cap], fields.vor_v_free[j, kf_cap])
+                                    bv = v_top - (
+                                        fields.vor_p1[j] * (cm0_f if fields.vor_p1[j] >= 0.0 else cm1_f)
+                                        + fields.vor_p2[j] * (fm_a_f if fields.vor_p2[j] >= 0.0 else fm_b_f)
+                                        + fields.vor_p3[j] * ft_f + fields.vor_p4[j] * ff_f
+                                        + fields.vor_m3[j] * pre_ft_f + fields.vor_m4[j] * pre_ff_f
+                                    )
+                                    if bv < t_req:
+                                        ok2 = 0
+                                        break
+                                    if bv < b_min:
+                                        b_min, m_star = bv, j
+                                if ok2 != 0:
+                                    pt_alive = 1
+                                    sl_m_i = ti.cast(ti.min(1.9e9, (b_min - t_req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
+                                    if sl_m_i > fields.vor_worker_point[m_star, worker][0]:
                                         w_pft, w_pff = pre_ft, pre_ff
                                         if spec.need_pre != 3:
                                             wp_pair = _pincer_step_down(
@@ -1615,124 +1657,117 @@ def voronoi_pincer_chunk_kernel(spec: VoronoiPincerSpec, do_timing: ti.template(
                                             )
                                             w_pft = ti.max(w_pft, wp_pair[0])
                                             w_pff = ti.max(w_pff, wp_pair[1])
-                                        if fields.vor_v_wsl[m_star] == sl_m_i:
-                                            fields.vor_v_wpt[m_star] = ti.Vector([spec.u_offset + u, cm1, fm_b])
-                                            fields.vor_v_wpre[m_star] = ti.Vector([w_pft, w_pff])
-                                            fields.vor_v_wk[m_star] = ti.Vector([ke_cap, kf_cap])
-                                _record_pincer_subboxes(
-                                    spec, do_timing, m_star, tile, ti.Vector([ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]), t_req
-                                )
-                    else:
-                        fm = fm_b
-                        fv = fields.ref_fm_field[fm]
-                        fm_f = ti.cast(fm, ti.f32)
-                        phi_e = al * fv + be
-                        c_psi = spec.c_pp * (ga * fv + gb)
-                        req = (spec.threshold + c_psi) / phi_e - 0.05
-                        b_hi, ok, g_ov_min, req_m = ti.f32(1.0e18), ti.i32(1), ti.i32(0), req - 0.05
-                        for jj in range(spec.n_j):
-                            j = spec.n_j - 1 - jj
-                            if _pincer_v_ok(j, cm, fm, ft, ff) == 0:
-                                continue
-                            sub_j = (
-                                fields.vor_p1[j] * cm_f + fields.vor_p2[j] * fm_f
-                                + fields.vor_p3[j] * ft_f + fields.vor_p4[j] * ff_f
-                                + fields.vor_m3[j] * min_ft_f + fields.vor_m4[j] * min_ff_f
-                            )
-                            v90 = fields.vor_v_elem[j, GEM_BUDGET]
-                            bv = v90 - sub_j
-                            if bv < req:
-                                ok = 0
-                                break
-                            if bv < b_hi:
-                                b_hi = bv
-                            if req > 0.05:
-                                v0 = fields.vor_v_elem[j, 0]
-                                bv0 = v0 - sub_j
-                                if bv0 < req_m:
-                                    slope = (v90 - v0) * ti.f32(1.0 / GEM_BUDGET)
-                                    k_est = ti.min(
-                                        VORONOI_PINCER_K,
-                                        ti.cast((req_m - bv0) / ti.max(slope, ti.f32(1.0e-6)), ti.i32) + 1,
+                                        fields.vor_worker_point[m_star, worker] = ti.Vector([sl_m_i, spec.u_offset + u, cm1, fm_b])
+                                        fields.vor_worker_caps[m_star, worker] = ti.Vector([w_pft, w_pff, ke_cap, kf_cap])
+                                    _record_pincer_subboxes(
+                                        spec, do_timing, m_star, tile, ti.Vector([ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]), t_req
                                     )
-                                    while k_est > 0 and (fields.vor_v_elem[j, k_est - 1] - sub_j) >= req_m:
-                                        k_est -= 1
-                                    if k_est > g_ov_min:
-                                        g_ov_min = k_est
-                        if ok != 0:
-                            phi_s = phi_e * 1.00001
-                            c_psi_s = c_psi * (0.99999 if c_psi >= 0.0 else 1.00001)
-                            b_lo_s, b_hi_s = ti.max(ti.f32(0.0), req - 0.1), b_hi + 0.1
-                            bp0 = shape_value(b0_vec, cv, fv) * 0.99999
-                            if bp0 <= 0.0 or _fg_base_dominates(phi_s, bp0, b_lo_s, b_hi_s, 0.0, c_psi_s, spec.margin) == 0:
-                                p_vals = ti.Vector([cv, fv, phi_s, b_lo_s, b_hi_s, c_psi_s])
-                                step_res = _pincer_step_up(ti.Vector([ft, ff, cm, fm]), b0_vec, p_vals, spec.margin, g_ov_min)
-                                if step_res[0] == 0:
-                                    ke_cap, kf_cap = step_res[1], step_res[2]
-                                    pre_ft, pre_ff = spec.min_ft, spec.min_ff
-                                    if spec.need_pre != 0:
-                                        pre_pair = _pincer_step_down(
-                                            ti.Vector([ft, ff, spec.min_ft, spec.min_ff]), p_vals, sd_gains, g_ov_min, spec.need_pre
+                        else:
+                            fm = fm_b
+                            fv = fields.ref_fm_field[fm]
+                            fm_f = ti.cast(fm, ti.f32)
+                            phi_e = al * fv + be
+                            c_psi = spec.c_pp * (ga * fv + gb)
+                            req = (spec.threshold + c_psi) / phi_e - 0.05
+                            b_hi, ok, g_ov_min, req_m = ti.f32(1.0e18), ti.i32(1), ti.i32(0), req - 0.05
+                            for jj in range(spec.n_j):
+                                j = spec.n_j - 1 - jj
+                                if _pincer_v_ok(j, cm, fm, ft, ff) == 0:
+                                    continue
+                                sub_j = (
+                                    fields.vor_p1[j] * cm_f + fields.vor_p2[j] * fm_f
+                                    + fields.vor_p3[j] * ft_f + fields.vor_p4[j] * ff_f
+                                    + fields.vor_m3[j] * min_ft_f + fields.vor_m4[j] * min_ff_f
+                                )
+                                v90 = fields.vor_v_elem[j, GEM_BUDGET]
+                                bv = v90 - sub_j
+                                if bv < req:
+                                    ok = 0
+                                    break
+                                if bv < b_hi:
+                                    b_hi = bv
+                                if req > 0.05:
+                                    v0 = fields.vor_v_elem[j, 0]
+                                    bv0 = v0 - sub_j
+                                    if bv0 < req_m:
+                                        slope = (v90 - v0) * ti.f32(1.0 / GEM_BUDGET)
+                                        k_est = ti.min(
+                                            VORONOI_PINCER_K,
+                                            ti.cast((req_m - bv0) / ti.max(slope, ti.f32(1.0e-6)), ti.i32) + 1,
                                         )
-                                        pre_ft, pre_ff = pre_pair[0], pre_pair[1]
-                                    pre_ft_f, pre_ff_f = ti.cast(pre_ft, ti.f32), ti.cast(pre_ff, ti.f32)
-                                    m_star, b_min, ok2 = ti.i32(0), ti.f32(1.0e18), ti.i32(1)
-                                    for jj in range(spec.n_j):
-                                        j = spec.n_j - 1 - jj
-                                        if _pincer_v_ok(j, cm, fm, ft, ff) == 0:
-                                            continue
-                                        v_top = ti.min(fields.vor_v_elem[j, ke_cap], fields.vor_v_free[j, kf_cap])
-                                        bv = v_top - (
-                                            fields.vor_p1[j] * cm_f + fields.vor_p2[j] * fm_f
-                                            + fields.vor_p3[j] * ft_f + fields.vor_p4[j] * ff_f
-                                            + fields.vor_m3[j] * pre_ft_f + fields.vor_m4[j] * pre_ff_f
-                                        )
-                                        if bv < req:
-                                            ok2 = 0
-                                            break
-                                        if bv < b_min:
-                                            b_min, m_star = bv, j
-                                    if ok2 != 0:
-                                        pt_alive = 1
-                                        sl_m_i = ti.cast(ti.min(1.9e9, (b_min - req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
-                                        if sl_m_i > fields.vor_v_wsl[m_star]:
-                                            prev = ti.atomic_max(fields.vor_v_wsl[m_star], sl_m_i)
-                                            if sl_m_i > prev:
+                                        while k_est > 0 and (fields.vor_v_elem[j, k_est - 1] - sub_j) >= req_m:
+                                            k_est -= 1
+                                        if k_est > g_ov_min:
+                                            g_ov_min = k_est
+                            if ok != 0:
+                                phi_s = phi_e * 1.00001
+                                c_psi_s = c_psi * (0.99999 if c_psi >= 0.0 else 1.00001)
+                                b_lo_s, b_hi_s = ti.max(ti.f32(0.0), req - 0.1), b_hi + 0.1
+                                bp0 = shape_value(b0_vec, cv, fv) * 0.99999
+                                if bp0 <= 0.0 or _fg_base_dominates(phi_s, bp0, b_lo_s, b_hi_s, 0.0, c_psi_s, spec.margin) == 0:
+                                    p_vals = ti.Vector([cv, fv, phi_s, b_lo_s, b_hi_s, c_psi_s])
+                                    step_res = _pincer_step_up(ti.Vector([ft, ff, cm, fm]), b0_vec, p_vals, spec.margin, g_ov_min)
+                                    if step_res[0] == 0:
+                                        ke_cap, kf_cap = step_res[1], step_res[2]
+                                        pre_ft, pre_ff = spec.min_ft, spec.min_ff
+                                        if spec.need_pre != 0:
+                                            pre_pair = _pincer_step_down(
+                                                ti.Vector([ft, ff, spec.min_ft, spec.min_ff]), p_vals, sd_gains, g_ov_min, spec.need_pre
+                                            )
+                                            pre_ft, pre_ff = pre_pair[0], pre_pair[1]
+                                        pre_ft_f, pre_ff_f = ti.cast(pre_ft, ti.f32), ti.cast(pre_ff, ti.f32)
+                                        m_star, b_min, ok2 = ti.i32(0), ti.f32(1.0e18), ti.i32(1)
+                                        for jj in range(spec.n_j):
+                                            j = spec.n_j - 1 - jj
+                                            if _pincer_v_ok(j, cm, fm, ft, ff) == 0:
+                                                continue
+                                            v_top = ti.min(fields.vor_v_elem[j, ke_cap], fields.vor_v_free[j, kf_cap])
+                                            bv = v_top - (
+                                                fields.vor_p1[j] * cm_f + fields.vor_p2[j] * fm_f
+                                                + fields.vor_p3[j] * ft_f + fields.vor_p4[j] * ff_f
+                                                + fields.vor_m3[j] * pre_ft_f + fields.vor_m4[j] * pre_ff_f
+                                            )
+                                            if bv < req:
+                                                ok2 = 0
+                                                break
+                                            if bv < b_min:
+                                                b_min, m_star = bv, j
+                                        if ok2 != 0:
+                                            pt_alive = 1
+                                            sl_m_i = ti.cast(ti.min(1.9e9, (b_min - req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
+                                            if sl_m_i > fields.vor_worker_point[m_star, worker][0]:
                                                 w_pft, w_pff = pre_ft, pre_ff
                                                 if spec.need_pre != 3:
                                                     wp_pair = _pincer_step_down(
-                                                        ti.Vector([ft, ff, spec.min_ft, spec.min_ff]),
-                                                        p_vals, sd_gains, g_ov_min, 3 - spec.need_pre,
+                                                        ti.Vector([ft, ff, spec.min_ft, spec.min_ff]), p_vals, sd_gains, g_ov_min, 3 - spec.need_pre
                                                     )
                                                     w_pft = ti.max(w_pft, wp_pair[0])
                                                     w_pff = ti.max(w_pff, wp_pair[1])
-                                                if fields.vor_v_wsl[m_star] == sl_m_i:
-                                                    fields.vor_v_wpt[m_star] = ti.Vector([spec.u_offset + u, cm, fm])
-                                                    fields.vor_v_wpre[m_star] = ti.Vector([w_pft, w_pff])
-                                                    fields.vor_v_wk[m_star] = ti.Vector([ke_cap, kf_cap])
-                                        if spec.do_sub != 0:
-                                            _record_pincer_subboxes(
-                                                spec, do_timing, m_star, tile, ti.Vector([ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]), req
-                                            )
-                        if pt_alive == 0 and stride > 1:
-                            pt_alive = _pincer_tile_step_up(spec, ft, ff, b0_vec, tile, tinfo)
-                    if pt_alive != 0:
-                        if fm_a < row_fm_lo:
-                            row_fm_lo = fm_a
-                        if fm_b > row_fm_hi:
-                            row_fm_hi = fm_b
-                    fm_a += stride
-            fm0 += tile_span
-        if row_fm_hi >= 0:
-            fields.vor_u_alive[u] = 1
-            if cm0 < fields.vor_box[0]:
-                ti.atomic_min(fields.vor_box[0], cm0)
-            if cm1 > fields.vor_box[1]:
-                ti.atomic_max(fields.vor_box[1], cm1)
-            if row_fm_lo < fields.vor_box[2]:
-                ti.atomic_min(fields.vor_box[2], row_fm_lo)
-            if row_fm_hi > fields.vor_box[3]:
-                ti.atomic_max(fields.vor_box[3], row_fm_hi)
+                                                fields.vor_worker_point[m_star, worker] = ti.Vector([sl_m_i, spec.u_offset + u, cm, fm])
+                                                fields.vor_worker_caps[m_star, worker] = ti.Vector([w_pft, w_pff, ke_cap, kf_cap])
+                                            if spec.do_sub != 0:
+                                                _record_pincer_subboxes(
+                                                    spec, do_timing, m_star, tile, ti.Vector([ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]), req
+                                                )
+                            if pt_alive == 0 and stride > 1:
+                                pt_alive = _pincer_tile_step_up(spec, ft, ff, b0_vec, tile, tinfo)
+                        if pt_alive != 0:
+                            if fm_a < row_fm_lo:
+                                row_fm_lo = fm_a
+                            if fm_b > row_fm_hi:
+                                row_fm_hi = fm_b
+                        fm_a += stride
+                fm0 += tile_span
+            if row_fm_hi >= 0:
+                fields.vor_u_alive[u] = 1
+                if cm0 < fields.vor_box[0]:
+                    ti.atomic_min(fields.vor_box[0], cm0)
+                if cm1 > fields.vor_box[1]:
+                    ti.atomic_max(fields.vor_box[1], cm1)
+                if row_fm_lo < fields.vor_box[2]:
+                    ti.atomic_min(fields.vor_box[2], row_fm_lo)
+                if row_fm_hi > fields.vor_box[3]:
+                    ti.atomic_max(fields.vor_box[3], row_fm_hi)
 
 
 @ti.kernel
@@ -1743,7 +1778,7 @@ def read_voronoi_alive_kernel(cnt: ti.i32, alive_out: ti.types.ndarray(dtype=ti.
 
 @ti.kernel
 def read_voronoi_kernel(
-    meta: ti.types.vector(2, ti.i32),  # [n_j, do_sub]
+    meta: ti.types.vector(3, ti.i32),  # [n_j, do_sub, n_workers]
     sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     wpt_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     cp_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
@@ -1754,11 +1789,12 @@ def read_voronoi_kernel(
 ):
     """Read back Voronoi pieces and (when `meta[1] != 0`) 8x8 sub-boxes in a single Vulkan sync."""
     n_j, do_sub = meta[0], meta[1]
+    _reduce_voronoi_witnesses(n_j, meta[2])
     for m, j in ti.ndrange(n_j, n_j):
         sl_out[m, j] = fields.vor_v_sl[m, j]
     for m in range(n_j):
-        pt = fields.vor_v_wpt[m]
-        wpt_out[m, 0], wpt_out[m, 1], wpt_out[m, 2] = pt[0], pt[1], pt[2]
+        point, _ = _voronoi_witness(m)
+        wpt_out[m, 0], wpt_out[m, 1], wpt_out[m, 2] = point[1], point[2], point[3]
         for d in ti.static(range(5)):
             cp_out[m, d] = fields.vor_v_cp[m, d]
     for d in ti.static(range(4)):
@@ -1775,7 +1811,7 @@ def read_voronoi_kernel(
 
 @ti.kernel
 def read_pincer_kernel(
-    meta: ti.types.vector(4, ti.i32),  # [n_j, do_sub, alive_cnt, do_timing]
+    meta: ti.types.vector(5, ti.i32),  # [n_j, do_sub, alive_cnt, do_timing, n_workers]
     sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     v_meta_out: ti.types.ndarray(dtype=ti.i32, ndim=2),  # [wpt(3), wpre(2), wk(2), cp(5), v_pmn(2)]
     box_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
@@ -1786,6 +1822,7 @@ def read_pincer_kernel(
 ):
     """Read back all FG Pincer Voronoi pieces, optional 8x8 sub-boxes, and final-chunk alive flags in one sync."""
     n_j, do_sub, alive_cnt = meta[0], meta[1], meta[2]
+    _reduce_voronoi_witnesses(n_j, meta[4])
     for m, j in ti.ndrange(n_j, n_j):
         if do_sub != 0:
             mx = ti.i32(VORONOI_NEG_INF)
@@ -1796,12 +1833,18 @@ def read_pincer_kernel(
                     mx = v
             sl_out[m, j] = mx
         else:
-            sl_out[m, j] = fields.vor_v_wsl[m] if m == j else VORONOI_NEG_INF
+            sl_out[m, j] = VORONOI_NEG_INF
     for m in range(n_j):
-        pt, wp, wk = fields.vor_v_wpt[m], fields.vor_v_wpre[m], fields.vor_v_wk[m]
-        v_meta_out[m, 0], v_meta_out[m, 1], v_meta_out[m, 2] = pt[0], pt[1], pt[2]
-        v_meta_out[m, 3], v_meta_out[m, 4] = wp[0], wp[1]
-        v_meta_out[m, 5], v_meta_out[m, 6] = wk[0], wk[1]
+        point, owner = _voronoi_witness(m)
+        caps = ti.Vector([0, 0, GEM_BUDGET, GEM_BUDGET])
+        if point[0] != VORONOI_NEG_INF:
+            caps = fields.vor_worker_caps[m, owner]
+        if do_sub == 0:
+            sl_out[m, m] = point[0]
+        for d in ti.static(range(3)):
+            v_meta_out[m, d] = point[d + 1]
+        for d in ti.static(range(4)):
+            v_meta_out[m, d + 3] = caps[d]
         if do_sub != 0:
             c1, c2, c3, c4 = ti.i32(0), ti.i32(0), ti.i32(0), ti.i32(0)
             p0, p1 = ti.i32(MAX_STAT), ti.i32(MAX_STAT)

@@ -33,6 +33,7 @@ from .fields import (
     VORONOI_SLACK_SCALE,
     VORONOI_SUB_BINS,
     VORONOI_SUB_SIDE,
+    VORONOI_WORKERS,
 )
 from .runtime import ti
 from .scoring import gpu_color_flags
@@ -175,7 +176,7 @@ def _decode_voronoi_slacks(arr: np.ndarray) -> np.ndarray:
     return np.where(arr >= VORONOI_POS_INF - 1_000_000, 1.0e18, out)
 
 
-def _read_voronoi_tables(n_j: int, do_sub: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int], tuple | None]:
+def _read_voronoi_tables(n_j: int, do_sub: bool, n_workers: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int], tuple | None]:
     sl_i = np.empty((n_j, n_j), dtype=np.int32)
     wpt = np.empty((n_j, 3), dtype=np.int32)
     cp = np.empty((n_j, 5), dtype=np.int32)
@@ -185,10 +186,10 @@ def _read_voronoi_tables(n_j: int, do_sub: bool) -> tuple[np.ndarray, np.ndarray
         b_sl_i = np.empty((tot_b, n_j), dtype=np.int32)
         b_cp = np.empty((tot_b, 5), dtype=np.int32)
         b_mn = np.empty((tot_b, 4), dtype=np.int32)
-        kernels.read_voronoi_kernel(ti.Vector([n_j, 1]), sl_i, wpt, cp, bx, b_sl_i, b_cp, b_mn)
+        kernels.read_voronoi_kernel(ti.Vector([n_j, 1, n_workers]), sl_i, wpt, cp, bx, b_sl_i, b_cp, b_mn)
         subs = (_decode_voronoi_slacks(b_sl_i), b_cp, b_mn)
     else:
-        kernels.read_voronoi_kernel(ti.Vector([n_j, 0]), sl_i, wpt, cp, bx, _DUMMY_I32_2D, _DUMMY_I32_2D, _DUMMY_I32_2D)
+        kernels.read_voronoi_kernel(ti.Vector([n_j, 0, n_workers]), sl_i, wpt, cp, bx, _DUMMY_I32_2D, _DUMMY_I32_2D, _DUMMY_I32_2D)
         subs = None
     return _decode_voronoi_slacks(sl_i), wpt, cp, (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3])), subs
 
@@ -221,7 +222,8 @@ def voronoi_scan(
 
     def run():
         device.ensure_ready()
-        kernels.voronoi_reset_kernel(n_j, do_sub_i)
+        n_workers = max(1, min(VORONOI_WORKERS, min(n_u, MAX_VORONOI_SURFACES) * (max_cm - min_cm + 1)))
+        kernels.voronoi_reset_kernel(n_j, do_sub_i, n_workers)
         for off in range(0, n_u, MAX_VORONOI_SURFACES):
             if abort_requested():
                 raise RuntimeError(f"GpuExecutor aborted: voronoi_scan chunk {off}")
@@ -238,7 +240,7 @@ def voronoi_scan(
                 cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
             )
             kernels.voronoi_scan_chunk_kernel(spec)
-        return _read_voronoi_tables(n_j, do_sub)
+        return _read_voronoi_tables(n_j, do_sub, n_workers)
 
     return device.with_vulkan_retry(run)
 
@@ -278,7 +280,9 @@ def voronoi_pincer_scan(
     def run():
         device.ensure_ready()
         device.ensure_pincer_base_dp(tl_key, tl_payload)
-        kernels.pincer_prep_kernel(ti.Vector([n_j, do_sub_i, int(do_timing)]), lams32, mus32, ve32, vf32, ce32, cf32)
+        n_cm = (max_cm - min_cm) // stride_i + 1
+        n_workers = max(1, min(VORONOI_WORKERS, min(n_u, MAX_PINCER_SURFACES) * n_cm))
+        kernels.pincer_prep_kernel(ti.Vector([n_j, do_sub_i, int(do_timing), n_workers]), lams32, mus32, ve32, vf32, ce32, cf32)
         alive = np.empty(n_u, dtype=np.int32) if want_alive else None
         last_off, last_cnt = 0, 0
         for off in range(0, n_u, MAX_PINCER_SURFACES):
@@ -319,7 +323,7 @@ def voronoi_pincer_scan(
         fuse_alive = last_cnt if (alive is not None and last_cnt > 0) else 0
         tail_alive = np.empty(fuse_alive, dtype=np.int32) if fuse_alive > 0 else _DUMMY_I32_1D
         kernels.read_pincer_kernel(
-            ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing)]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing
+            ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing), n_workers]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing
         )
         if fuse_alive > 0 and alive is not None:
             alive[last_off : last_off + fuse_alive] = tail_alive
