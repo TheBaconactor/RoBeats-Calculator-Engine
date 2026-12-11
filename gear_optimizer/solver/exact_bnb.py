@@ -11,7 +11,7 @@ Because no cap abort exists, finishing the solver proves `#1..#limit` exactness 
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from math import comb
 from typing import Any
@@ -1099,18 +1099,29 @@ def _score_and_record_precomputed(
         for key, req in batch_min_floor.items():
             if key not in all_fg and req < checked_floor.get(key, 1 << 60):
                 checked_floor[key] = req
-    eks_iter = pre_eks if pre_eks is not None else map(tuple, _eff_keys_batch(genomes, gear_rank, mini_sig).tolist())
-    # Skip dominated rows strictly below the current #limit cutoff (keeping all ties at #limit for deterministic hashing).
-    cutoff = int(tk_box[0] + 0.5) if len(elig) >= limit else 0
+    eks = pre_eks if pre_eks is not None else list(map(tuple, _eff_keys_batch(genomes, gear_rank, mini_sig).tolist()))
+    scored_eff.update(eks)
+    cutoff = max(min_fg_floor, int(tk_box[0] + 0.5) if len(elig) >= limit else 0)
+    _record_fg_winners(batch, zip(eks, st_keys, strict=True), state, cutoff, limit)
+
+
+def _record_fg_winners(
+    batch: tuple[np.ndarray, np.ndarray, np.ndarray],
+    keys: Iterable[tuple[tuple[int, ...], tuple[int, ...]]],
+    state: tuple[dict, dict, set, dict, list[float]],
+    cutoff: int,
+    limit: int,
+) -> None:
+    genomes, b_res, b_st = batch
+    elig, all_fg, _, _, tk_box = state
     changed = False
-    for idx, (ek, bsc, key) in enumerate(zip(eks_iter, b_scores, st_keys, strict=True)):
-        scored_eff.add(ek)
+    for idx, (ek, key) in enumerate(keys):
         winner = all_fg.get(key)
         if winner is None:
             continue
-        fsc = int(winner.inner_row[0])
-        if fsc > bsc and fsc >= cutoff and (ek not in elig or fsc > elig[ek][0]):
-            elig[ek] = (fsc, key, tuple(genomes[idx].tolist()), b_res[idx].copy(), b_st[idx].copy())
+        score = int(winner.inner_row[0])
+        if score > b_res[idx, 0] and score >= cutoff and (ek not in elig or score > elig[ek][0]):
+            elig[ek] = (score, key, tuple(genomes[idx].tolist()), b_res[idx].copy(), b_st[idx].copy())
             changed = True
     if changed:
         _refresh_tk(elig, tk_box, limit)
@@ -1137,62 +1148,41 @@ def _score_and_record_fg(
     state: tuple[dict, dict, set, dict, list[float]],
     min_fg_floor: int,
     limit: int,
+    inputs: SearchInputs,
     pre_eks: list[tuple[int, ...]] | None = None,
-    inputs: SearchInputs | None = None,
 ) -> None:
-    """Evaluate exact Base and eligible-floored FG scores for `genomes`, recording all `FG > Base` winners.
-
-    When `min_fg_floor > 0` and `inputs` is supplied, scores floored FG first on CPU-summed `base_stats` and calls GPU
-    Base evaluation ONLY on loadouts whose exact FG score reaches `min_fg_floor` (eliminating ~90% of Base GPU work).
-    """
+    """Use each loadout's Base as the first FG floor until there is a board floor."""
     if genomes.shape[0] == 0:
         return
     evaluate_batch, evaluate_fg = evaluators
-    if min_fg_floor > 0 and inputs is not None:
-        gear_rank, mini_sig = eff_tables
-        elig, all_fg, scored_eff, checked_floor, tk_box = state
-        b_st = _genomes_base_stats7(genomes, inputs)
-        st_keys = [tuple(row) for row in b_st.tolist()]
-        fresh_idx: list[int] = []
-        batch_seen_k: set[tuple[int, ...]] = set()
-        for idx, key in enumerate(st_keys):
-            if key in all_fg or key in batch_seen_k or checked_floor.get(key, 1 << 60) <= min_fg_floor:
-                continue
-            batch_seen_k.add(key)
-            fresh_idx.append(idx)
-        if fresh_idx:
-            extra = evaluate_fg(
-                np.ascontiguousarray(b_st[fresh_idx], dtype=np.int32),
-                np.full(len(fresh_idx), min_fg_floor, dtype=np.int64),
-            )
-            all_fg.update(extra)
-            for key in batch_seen_k:
-                if key not in all_fg and min_fg_floor < checked_floor.get(key, 1 << 60):
-                    checked_floor[key] = min_fg_floor
-        eks_list = pre_eks if pre_eks is not None else list(map(tuple, _eff_keys_batch(genomes, gear_rank, mini_sig).tolist()))
-        cutoff = max(min_fg_floor, int(tk_box[0] + 0.5) if len(elig) >= limit else 0)
-        cand_idx: list[int] = []
-        for idx, (ek, key) in enumerate(zip(eks_list, st_keys, strict=True)):
-            scored_eff.add(ek)
-            w = all_fg.get(key)
-            if w is not None and int(w.inner_row[0]) >= cutoff:
-                cand_idx.append(idx)
-        if not cand_idx:
-            return
-        sub_g = genomes[cand_idx]
-        sub_r, sub_s = evaluate_batch(sub_g, 0, None)
-        changed = False
-        for li, idx in enumerate(cand_idx):
-            ek, key = eks_list[idx], st_keys[idx]
-            fsc = int(all_fg[key].inner_row[0])
-            if fsc > int(sub_r[li, 0]) and (ek not in elig or fsc > elig[ek][0]):
-                elig[ek] = (fsc, key, tuple(sub_g[li].tolist()), sub_r[li].copy(), sub_s[li].copy())
-                changed = True
-        if changed:
-            _refresh_tk(elig, tk_box, limit)
+    if min_fg_floor <= 0:
+        b_res, b_st = evaluate_batch(genomes, 0, None)
+        _score_and_record_precomputed((genomes, b_res, b_st), evaluate_fg, eff_tables, state, min_fg_floor, limit, pre_eks)
         return
-    b_res, b_st = evaluate_batch(genomes, 0, None)
-    _score_and_record_precomputed((genomes, b_res, b_st), evaluate_fg, eff_tables, state, min_fg_floor, limit, pre_eks)
+
+    elig, all_fg, scored_eff, checked_floor, tk_box = state
+    b_st = _genomes_base_stats7(genomes, inputs)
+    st_keys = list(map(tuple, b_st.tolist()))
+    fresh: dict[tuple[int, ...], int] = {}
+    for idx, key in enumerate(st_keys):
+        if key not in all_fg and checked_floor.get(key, 1 << 60) > min_fg_floor:
+            fresh.setdefault(key, idx)
+    if fresh:
+        rows = b_st[list(fresh.values())]
+        all_fg.update(evaluate_fg(rows, np.full(len(fresh), min_fg_floor, dtype=np.int64)))
+        for key in fresh:
+            if key not in all_fg:
+                checked_floor[key] = min_fg_floor
+
+    eks = pre_eks if pre_eks is not None else list(map(tuple, _eff_keys_batch(genomes, *eff_tables).tolist()))
+    scored_eff.update(eks)
+    cutoff = max(min_fg_floor, int(tk_box[0] + 0.5) if len(elig) >= limit else 0)
+    candidates = [i for i, key in enumerate(st_keys) if key in all_fg and all_fg[key].inner_row[0] >= cutoff]
+    if candidates:
+        sub_g = genomes[candidates]
+        sub_r, sub_s = evaluate_batch(sub_g, 0, None)
+        keys = ((eks[i], st_keys[i]) for i in candidates)
+        _record_fg_winners((sub_g, sub_r, sub_s), keys, state, cutoff, limit)
 
 
 def _seed_fg_eligible(
@@ -1226,7 +1216,7 @@ def _seed_fg_eligible(
             break
         old_tk = tk_box[0]
         floor_i = int(old_tk + 0.5) if len(elig) >= limit else 0
-        _score_and_record_fg(nb[keep_idx], evaluators, eff_tables, state, floor_i, limit, keep_ek, inputs)
+        _score_and_record_fg(nb[keep_idx], evaluators, eff_tables, state, floor_i, limit, inputs, keep_ek)
         if len(elig) >= limit and tk_box[0] <= old_tk + 0.5:
             break
         centers = [v[2] for v in sorted(elig.values(), key=lambda x: -x[0])[:n_centers]]
@@ -1918,7 +1908,7 @@ def solve_fg_exact(
             return 0.0
         old_tk = tk_box[0]
         floor_i = int(old_tk + 0.5) if len(elig) >= limit else 0
-        _score_and_record_fg(genomes[keep_idx], evaluators, eff_tables, fg_state, floor_i, limit, keep_ek, inputs)
+        _score_and_record_fg(genomes[keep_idx], evaluators, eff_tables, fg_state, floor_i, limit, inputs, keep_ek)
         new_tk = tk_box[0]
         return max(0.0, (new_tk - old_tk) / max_phi) if new_tk > old_tk and max_phi > 0.0 else 0.0
 
@@ -1937,7 +1927,7 @@ def solve_fg_exact(
                 ),
                 fg_dual, points, pp_box, base_lams,
                 (
-                    lambda arr: _score_and_record_fg(arr, evaluators, eff_tables, fg_state, 0, limit),
+                    lambda arr: _score_and_record_fg(arr, evaluators, eff_tables, fg_state, 0, limit, inputs),
                     lambda: _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, neighbors=dual.signed.neighbors),
                     lambda: len(elig), limit,
                 ),

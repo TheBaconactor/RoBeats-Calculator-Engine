@@ -726,3 +726,53 @@ def test_piece_compaction_respects_every_vertex_and_distinct_minis():
     np.testing.assert_array_equal(tables[7], [9, 8, 7])
     np.testing.assert_array_equal(tables[3], [12, 12])
     assert _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([0.0, 0.0])) is None
+
+
+def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
+    from types import SimpleNamespace
+
+    from gear_optimizer.solver.exact_bnb import _genomes_base_stats7, _score_and_record_fg
+
+    inputs, gear_rank, mini_sig = _synthetic_inputs(
+        "Rush", "Flow", gear_counts=(3, 1, 1, 1, 1, 1), n_minis=3,
+    )
+    genomes = _all_legal_genomes(inputs)
+    stats = _genomes_base_stats7(genomes, inputs)
+    keys = [tuple(row) for row in stats.tolist()]
+    base = dict(zip(keys, [110, 110, 140], strict=True))
+    fg = dict(zip(keys, [150, 100, 130], strict=True))
+
+    def run(board_floor):
+        calls = []
+
+        def evaluate_batch(rows, floor, on_submitted):
+            assert floor == 0 and on_submitted is None
+            calls.append(("base", len(rows)))
+            base_stats = _genomes_base_stats7(rows, inputs)
+            result = np.zeros((len(rows), 7), dtype=np.int32)
+            result[:, 0] = [base[tuple(row)] for row in base_stats.tolist()]
+            return result, base_stats
+
+        def evaluate_fg(rows, floors):
+            calls.append(("fg", list(floors)))
+            found = {}
+            for row, req in zip(rows.tolist(), floors, strict=True):
+                key = tuple(row)
+                if fg[key] >= req:
+                    found[key] = SimpleNamespace(inner_row=(fg[key],))
+            return found
+
+        state = ({}, {}, set(), {}, [0.0])
+        _score_and_record_fg(genomes, (evaluate_batch, evaluate_fg), (gear_rank, mini_sig), state, board_floor, 1, inputs)
+        assert len(state[2]) == len(genomes)
+        assert len(state[0]) == 1
+        score, key, genome, result, b_st = next(iter(state[0].values()))
+        assert key == keys[0]
+        assert state[3][keys[1]] == (120 if board_floor else 111)
+        return calls, (score, key, genome, result.tobytes(), b_st.tobytes())
+
+    calls_early, early_board = run(0)
+    calls_late, late_board = run(120)
+    assert calls_early == [("base", 3), ("fg", [111, 111, 141])]
+    assert calls_late == [("fg", [120, 120, 120]), ("base", 2)]
+    assert early_board == late_board
