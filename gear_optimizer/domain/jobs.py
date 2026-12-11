@@ -15,12 +15,10 @@ if TYPE_CHECKING:
 class SharedRunContext:
     """What every task of a run shares."""
 
-    multi_start: int
     curves: StatCurves
     # The items a solve picks from (data.game_export).
     gears: Mapping[str, Gear]
     minis: Mapping[str, Mini]
-    ga_depth: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,7 +27,6 @@ class SongTask:
     song_name: str
     mode: str  # the timing mode it is solved in (core.timing_modes)
     context: SharedRunContext
-    ga_seed: int | None = None
     repeat_index: int = 0  # the run number (1-based) of a song solved repeat_total times
     repeat_total: int = 0
     chart: Chart | None = None  # pre-parsed chart when supplied in memory (skips disk read)

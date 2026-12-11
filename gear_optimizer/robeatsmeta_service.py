@@ -61,7 +61,7 @@ from gear_optimizer.core.macos_background import make_process_background_only
 from gear_optimizer.core.timing_modes import PRECISE, TIMING_MODES
 from gear_optimizer.data.game_export import CUSTOM_GEAR_STATS, CUSTOM_MINI_STATS, game_song_names, load_catalog
 from gear_optimizer.service_update import ServiceUpdater
-from gear_optimizer.settings import DIFFICULTIES, REASONING_LEVELS, paths, service_settings
+from gear_optimizer.settings import DIFFICULTIES, paths, service_settings
 from gear_optimizer.store import schema
 from gear_optimizer.store.db import present_songs
 
@@ -277,7 +277,6 @@ class SolveRequest:
     song_name: str  # the song key of the result rows
     chart_text: str  # with the Song Name and Timing Mode of this solve
     timing_mode: str
-    reasoning: str
     uploaded: bool
     custom_pool: dict[str, list[Any]]
     promotes: bool  # into the catalog database
@@ -285,16 +284,13 @@ class SolveRequest:
 
     def key(self) -> str:
         """Two requests join only with the same job and the same inputs: job ids can slug alike."""
-        inputs = json.dumps(
-            [self.reasoning, self.timing_mode, self.custom_pool, self.chart_text, self.wait_for_promotion], sort_keys=True
-        )
+        inputs = json.dumps([self.timing_mode, self.custom_pool, self.chart_text, self.wait_for_promotion], sort_keys=True)
         return f"{self.job}:{hashlib.sha256(inputs.encode()).hexdigest()[:16]}"
 
     def worker_payload(self) -> dict[str, Any]:
         return {
             "chartText": self.chart_text,
             "songName": self.song_name,
-            "reasoning": self.reasoning,
             "customPool": self.custom_pool,
             "promoteTo": str(paths().database) if self.promotes else None,
             "uploaded": self.uploaded,
@@ -408,12 +404,9 @@ def parse_request(request: dict[str, Any]) -> SolveRequest:
     timing_mode = str(request.get("timingMode") or "non-precise").strip().lower()
     if timing_mode not in TIMING_MODES:
         raise RequestError(f"unknown timingMode {request.get('timingMode')!r}")
-    reasoning = str(request.get("reasoning") or "default").strip().lower()
-    if reasoning not in REASONING_LEVELS:
-        raise RequestError(f"unknown reasoning {request.get('reasoning')!r}")
     pool = _custom_pool(request)
     promotes = not uploaded_text and not any(pool.values())
-    return SolveRequest(job, song_name, _with_solve_headers(chart_text, song_name, timing_mode), timing_mode, reasoning,
+    return SolveRequest(job, song_name, _with_solve_headers(chart_text, song_name, timing_mode), timing_mode,
                         uploaded=bool(uploaded_text), custom_pool=pool, promotes=promotes)
 
 

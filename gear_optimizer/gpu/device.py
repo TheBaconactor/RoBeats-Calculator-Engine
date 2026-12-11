@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import numpy as np
 
 from gear_optimizer.frontier.timeline_producer import GRID_SIZE, TimelineFrontierGridPayload
@@ -15,6 +18,7 @@ from .scoring import float64_words
 
 _ready = False
 _timeline_key: tuple | None = None
+_pincer_dp_key: tuple | None = None
 # Byte-identical inputs already on the device need no second transfer: each label's last uploaded copies, and the
 # reusable shortlist combos buffer (grow-only, so new songs never reallocate or sync).
 _ga_uploads: dict[str, tuple[np.ndarray, ...]] = {}
@@ -22,6 +26,24 @@ _shortlist_combos = None
 _shortlist_uploaded: tuple[np.ndarray, ...] | None = None
 _SHORTLIST_MIN_CAPACITY = 1 << 20  # 4 MB: covers most songs on first alloc; grows 1.5x for larger charts.
 _EMPTY_I32 = np.zeros(1, dtype=np.int32)
+_VULKAN_RETRIES = 1
+
+
+def _is_vulkan_semaphore_failure(exc: BaseException) -> bool:
+    msg = str(exc)
+    return ("failed to create semaphore" in msg) or ("RHI Error" in msg and "semaphore" in msg)
+
+
+def with_vulkan_retry(fn: Callable[[], Any]) -> Any:
+    """Run a GPU operation, retrying once after a Taichi reset on Vulkan semaphore exhaustion."""
+    for attempt in range(_VULKAN_RETRIES + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= _VULKAN_RETRIES or not _is_vulkan_semaphore_failure(exc):
+                raise
+            hard_reset(str(exc).splitlines()[0][:200])
+    raise AssertionError("the loop returns or raises")
 
 
 def _uploads_unchanged(label: str, arrays: tuple[np.ndarray, ...]) -> bool:
@@ -87,9 +109,10 @@ def ensure_ready() -> None:
 
 
 def _clear_device_state() -> None:
-    global _ready, _timeline_key, _shortlist_combos, _shortlist_uploaded
+    global _ready, _timeline_key, _pincer_dp_key, _shortlist_combos, _shortlist_uploaded
     _ready = False
     _timeline_key = None
+    _pincer_dp_key = None
     _ga_uploads.clear()
     _shortlist_combos = None
     _shortlist_uploaded = None
@@ -112,10 +135,11 @@ def has_timeline(key: tuple) -> bool:
 def upload_timeline(key: tuple, payload: TimelineFrontierGridPayload) -> None:
     """The song's timeline frontier, once per song. A new timeline also ends the evaluation memo, whose results hold for
     one song (its genomes' pre-gem stats are the memo's key, so it outlives the batches of a song)."""
-    global _timeline_key
+    global _timeline_key, _pincer_dp_key
     if key == _timeline_key:
         return
     _timeline_key = None
+    _pincer_dp_key = None
 
     def cell(array: np.ndarray, dtype) -> np.ndarray:
         return np.ascontiguousarray(np.asarray(array, dtype=dtype)[0])
@@ -135,6 +159,18 @@ def upload_timeline(key: tuple, payload: TimelineFrontierGridPayload) -> None:
     _timeline_key = key
 
 
+def ensure_pincer_base_dp(key: tuple | None, payload: TimelineFrontierGridPayload | None) -> None:
+    """Build GPU Base Pincer DP witness tables once per song directly from the resident timeline frontier."""
+    global _pincer_dp_key
+    if payload is not None:
+        upload_timeline(key, payload)
+    if key is not None and key == _pincer_dp_key:
+        return
+    kernels.pincer_base_dp_init_kernel()
+    kernels.pincer_base_dp_build_kernel()
+    _pincer_dp_key = key
+
+
 def upload_items(item_stats: np.ndarray, slot_start: np.ndarray, slot_count: np.ndarray, base_fixed_stats: np.ndarray) -> None:
     """The song's item table on the device, skipped when the pool did not change (same-color songs, repeat solves)."""
     n_items = len(item_stats)
@@ -150,15 +186,6 @@ def upload_items(item_stats: np.ndarray, slot_start: np.ndarray, slot_count: np.
         return
     kernels.upload_items_kernel(arrays[0], n_items, arrays[1], arrays[2], arrays[3])
     _uploads_commit("items", arrays)
-
-
-def upload_init_topk(topk: np.ndarray) -> None:
-    """The heuristic seed items on the device, skipped while the pool's topk is unchanged."""
-    array = np.ascontiguousarray(topk, dtype=np.int32)
-    if _uploads_unchanged("topk", (array,)):
-        return
-    fields.ga_init_heuristic_topk.from_numpy(array)
-    _uploads_commit("topk", (array,))
 
 
 def upload_shortlist(shortlist: FtffShortlist) -> tuple:

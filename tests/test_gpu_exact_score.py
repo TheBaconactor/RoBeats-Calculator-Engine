@@ -6,13 +6,13 @@ import pytest
 import taichi as ti
 
 from gear_optimizer.gamedata import COMBO_RAMP_NOTES, stat_curves
-from gear_optimizer.gpu import device, fields, ga
+from gear_optimizer.gpu import device, fields, exact_search
 from gear_optimizer.gpu.scoring import (
     GpuColorFlags,
     float64_floor,
     float64_of,
     float64_product,
-    _note_score,
+    _score_note,
     _surface_score,
     gpu_color_flags,
     pair_bound,
@@ -21,7 +21,7 @@ from gear_optimizer.gpu.scoring import (
     search_context,
 )
 from gear_optimizer.score import Factors, TimelineCell, best_timeline_score
-from tests.gpu_support import ga_inputs, song
+from tests.gpu_support import search_inputs, song
 
 pytestmark = pytest.mark.gpu
 
@@ -76,7 +76,10 @@ def test_an_integer_converts_and_floors_back():
 @ti.kernel
 def _note_scores(base: _I32, combo_stat: _I32, note: _I32, fever_stat: _I32, in_fever: _I32, out: _I32):
     for i in range(base.shape[0]):
-        out[i] = _note_score(base[i], combo_stat[i], note[i], fever_stat[i], ti.cast(in_fever[i], ti.u32))
+        out[i] = _score_note(
+            base[i], ti.cast(base[i], ti.f32), combo_stat[i], note[i], fever_stat[i],
+            fields.ref_fm_field[fever_stat[i]], ti.cast(in_fever[i], ti.u32),
+        )
 
 
 def _game_note_values(base, combo_stat, note, fever_stat, in_fever) -> np.ndarray:
@@ -128,9 +131,9 @@ def _pair_columns(
 
 
 def test_a_pairs_bound_and_floor_hold_its_score_and_a_floor_keeps_it():
-    inputs = ga_inputs(song(n_notes=400, name="Pairs"))
+    inputs = search_inputs(song(n_notes=400, name="Pairs"))
     device.ensure_ready()
-    device.upload_timeline(inputs.timed_song.timeline_key, ga.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload)
+    device.upload_timeline(inputs.timed_song.timeline_key, exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload)
     stats = ti.Vector([60, 60, 60, 80, 60, 60, 60], dt=ti.i32)
     n_surfaces = 64
     out = np.zeros((n_surfaces, 21, 21, 5), dtype=np.int32)
@@ -155,9 +158,9 @@ def _surface_scores(
 
 def test_a_surface_scores_as_score_py():
     curves = stat_curves()
-    inputs = ga_inputs(song(n_notes=400, name="Surfaces"))
+    inputs = search_inputs(song(n_notes=400, name="Surfaces"))
     device.ensure_ready()
-    payload = ga.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
+    payload = exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
     device.upload_timeline(inputs.timed_song.timeline_key, payload)
     rng = np.random.default_rng(3)
     n = 20_000
@@ -203,9 +206,9 @@ def _valid_pair_columns(
 
 def test_gpu_pair_bound_and_floor_admissible_at_extreme_stat_corners():
     """Verify pair_bound >= pair_score >= pair_floor at extreme budgets, bases, stats, and high-note-count scores."""
-    inputs = ga_inputs(song(n_notes=2500, name="ExtremePairs"))
+    inputs = search_inputs(song(n_notes=2500, name="ExtremePairs"))
     device.ensure_ready()
-    payload = ga.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
+    payload = exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
     device.upload_timeline(inputs.timed_song.timeline_key, payload)
     n_surfaces = min(32, int(payload.frontier_pool_used))
     flags = gpu_color_flags(inputs.color_flags)

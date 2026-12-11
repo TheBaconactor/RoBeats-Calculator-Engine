@@ -155,7 +155,7 @@ def canonical_rows_and_traces(
         def stats_of(element: str, allocation: tuple[int, ...], solved: Mapping[str, int]) -> tuple[int, ...]:
             return _verified_stats(pre_gem, ident.loadout_hash, element, allocation, solved, (primary, secondary))
 
-        perfect_time = sum(gears[n].perfect_time for n in ident.gear)
+        perfect_time = sum(gears[n].perfect_time for n in ident.gear if n in gears)
         try:
             if meta_scorer is not None:
                 score, meta_trace = meta_scorer(loadout.stats, song, curves, perfect_time)

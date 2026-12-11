@@ -12,7 +12,7 @@ def _catalog(version: int) -> dict:
 
 
 def _registry(version: int):
-    return prepare._ga_registry(_catalog(version), MINIS, "Vibe", "Flow", np.zeros(10, dtype=np.int32))[0]
+    return prepare._pool_registry(_catalog(version), MINIS, "Vibe", "Flow", np.zeros(10, dtype=np.int32))[0]
 
 
 def test_ga_registry_reuses_a_pool_key_and_evicts_the_least_recently_used():
@@ -29,33 +29,33 @@ def test_ga_registry_reuses_a_pool_key_and_evicts_the_least_recently_used():
     prepare._PREP_CACHE.clear()
 
 
-def test_in_place_gear_catalog_mutations_invalidate_digest_and_pruned_pools():
+def test_in_place_gear_catalog_mutations_invalidate_digest_and_pool_caches():
     from dataclasses import replace
     from gear_optimizer.pipeline import pools
 
     prepare._PREP_CACHE.clear()
-    pools._PRUNED_GEAR_POOL_CACHE.clear()
+    pools._GEAR_POOL_CACHE.clear()
     fixed = np.zeros(10, dtype=np.int32)
     gears = _catalog(0)
 
-    reg0, gpu0, *_rest, key0 = prepare._ga_registry(gears, MINIS, "Vibe", "Flow", fixed)
-    # Replacing an item in place on the same dict object must not hit stale digest or pruned pool caches.
+    reg0, gpu0, *_rest, key0 = prepare._pool_registry(gears, MINIS, "Vibe", "Flow", fixed)
+    # Replacing an item in place on the same dict object must not hit stale digest or pool caches.
     gears["Hat 0"] = make_gear("Hat 0", "Hat", Vibe=95)
-    reg1, gpu1, *_rest, key1 = prepare._ga_registry(gears, MINIS, "Vibe", "Flow", fixed)
+    reg1, gpu1, *_rest, key1 = prepare._pool_registry(gears, MINIS, "Vibe", "Flow", fixed)
     assert key1 != key0 and reg1 is not reg0
     assert not np.array_equal(gpu0["item_stats"], gpu1["item_stats"])
 
     # Mutating a Gear's stats mapping in place must also invalidate both caches.
     gears["Hat 0"].stats["Vibe"] = 120
-    reg2, gpu2, *_rest, key2 = prepare._ga_registry(gears, MINIS, "Vibe", "Flow", fixed)
+    reg2, gpu2, *_rest, key2 = prepare._pool_registry(gears, MINIS, "Vibe", "Flow", fixed)
     assert key2 != key1 and reg2 is not reg1
     assert not np.array_equal(gpu1["item_stats"], gpu2["item_stats"])
 
     # Changing Perfect Time in place must produce a distinct registry holding the updated Perfect Time.
     gears["Hat 0"] = replace(gears["Hat 0"], perfect_time=12)
-    reg3, *_rest, key3 = prepare._ga_registry(gears, MINIS, "Vibe", "Flow", fixed)
+    reg3, *_rest, key3 = prepare._pool_registry(gears, MINIS, "Vibe", "Flow", fixed)
     assert key3 != key2 and reg3 is not reg2
     assert reg3.id_to_item[reg3.slot_start[0]].perfect_time == 12
 
     prepare._PREP_CACHE.clear()
-    pools._PRUNED_GEAR_POOL_CACHE.clear()
+    pools._GEAR_POOL_CACHE.clear()

@@ -48,7 +48,7 @@ class SongSolve:
     tier: str
     timed: TimedSong
     curves: StatCurves
-    loadouts: tuple[SolvedLoadout, ...]  # the selected GA surface, best first
+    loadouts: tuple[SolvedLoadout, ...]  # the exact selected surface, best first
     fg: tuple[tuple[int, SolvedFg], ...]  # (index into loadouts, its FG result) in the FG stage's order (FG score)
 
 

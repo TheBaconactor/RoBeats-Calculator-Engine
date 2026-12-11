@@ -28,7 +28,7 @@ It runs from the command line over a queue of charts or as an HTTP service, and 
 
 | Stage | Method | Guarantee |
 |---|---|---|
-| Gear and Mini search | Multi-start genetic search on the GPU (Taichi on Vulkan) | Heuristic: bounded by its search budget, no optimality proof |
+| Gear and Mini search | Voronoi Branch-and-Cut with GPU bounds and scoring (Taichi on Vulkan) | Exact for the eligible item pools and modeled scoring surfaces |
 | Fever timing | Non-dominated frontier of the reachable timelines | Exact |
 | Force Greats | Frontier of reachable response surfaces under lane, chart-order and timing limits | Exact |
 | Gems | Bounded search over the frontier surfaces a loadout reaches | Exact for that loadout |
@@ -80,10 +80,8 @@ twice to force an exit, or create `bin/STOP`.
 | | `Difficulty` | `All` | `Easy`, `Normal`, `Hard` or `All` |
 | | `TargetPrimary`, `TargetSecondary` | `All` | Colors to include, e.g. `Rush` or `Flow,Beat` |
 | | `LoopForever` | `false` | Rescan and solve the queue again when it finishes |
-| `[IterationEngine]` | `SongRepeats` | `1` | Runs per solve (a chart in one timing mode), each with its own search seed |
+| `[IterationEngine]` | `SongRepeats` | `1` | Runs per solve (a chart in one timing mode) |
 | | `SongQueueLimit` | `0` (no limit) | Solve runs per pass: the queue takes the solves the database lacks first, then the least recently solved |
-| | `GA_SearchDepth` | `210` | Search generations over all populations (42 each by default) |
-| | `GA_MultiStart` | `5` | Independent search populations |
 | | `Workers` | `0` (by machine) | Solve processes; `0` picks one per logical performance core on a Windows hybrid CPU (the first three quarters on the P-cores, the rest on the E-cores), else a quarter of the logical cores |
 | | `MemorySoftLimitGB` | `0` (off) | The run's memory limit: a worker past its share (the limit / `Workers`) is replaced after its song |
 | | `MemorySoftLimitPercent` | platform default | The same limit as a share of physical memory (`0` disables) |
@@ -118,7 +116,7 @@ flowchart LR
     A["Chart and catalog data"] --> B["Song preparation"]
     B --> C["Exact fever-timing frontier"]
     B --> D["Exact Force Great frontier"]
-    C --> E["GPU genetic search"]
+    C --> E["Exact gear and Mini search"]
     D --> E
     E --> F["Force Great gems and exact replay"]
     F --> G["Base leaderboard"]
@@ -130,10 +128,9 @@ flowchart LR
 1. **Prepare.** Read the chart, gear, Mini and stat data, and materialize song-specific state such as Mini Ascension.
 2. **Frontiers.** Load or build the fever-timing and Force Great frontiers: every non-dominated way to play the chart,
    cached per chart and rebuilt only when the logic that produced them changes.
-3. **Search.** The genetic search runs on one GPU thread; its loadouts read the frontiers to score whole builds, each
-   with its best gems and its exact score.
-4. **Finish.** An exact CPU search places the loadouts' Force Great gems, an exact replay confirms every score, and the
-   winners go to the Base and Force Great leaderboards. A stored build keeps the replay witness that proves it is
+3. **Search.** CPU branch-and-cut traverses the item pools using GPU bounds and gem scoring. Force Great eligibility
+   requires its score to exceed Base for the same loadout.
+4. **Finish.** Exact replay confirms each stored score, and the winners go to the Base and Force Great leaderboards. A stored build keeps the replay witness that proves it is
    playable, which later turns into a note-by-note plan.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) has the full flow, and [`docs/math/`](docs/math/) has the mathematics.
@@ -146,9 +143,9 @@ RoBeats-Calculator-Engine/
 ├── config.ini                # Chart and queue selection
 ├── gear_optimizer/
 │   ├── pipeline/             # A solve end to end: queue, preparation, search, Force Greats, storing
-│   ├── solver/               # Search and exact scoring: GA pipeline, gem search, timing envelope, score tables
+│   ├── solver/               # Search and exact scoring: branch-and-cut, gem search, timing envelope, score tables
 │   ├── frontier/             # Exact timing and Force Great frontiers and their caches (CPU, Numba)
-│   ├── gpu/                  # Everything Taichi: fields, kernels, the genetic search and the GPU's owner thread
+│   ├── gpu/                  # Everything Taichi: fields, kernels, batch scoring, scans and the GPU's owner thread
 │   ├── reverse/              # Score reverse-lookup: from a shown score to the set behind it, or why there is none
 │   ├── trace/                # Stored builds to playable note plans, and their physical replay checks
 │   ├── store/                # The results database: schema, boards, reads and writes

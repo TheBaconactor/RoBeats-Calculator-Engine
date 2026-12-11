@@ -50,6 +50,8 @@ def reachable_ftff_keys(item_stats, slot_start, slot_count, base_fixed_stats_arr
     reach = np.zeros((side, side), dtype=bool)
     reach[min(int(base_fixed_stats_arr[3]), MAX_STAT), min(int(base_fixed_stats_arr[4]), MAX_STAT)] = True
     for start, count in zip(slot_start, slot_count):
+        if count <= 0:
+            continue  # empty gear/mini slot contributes (0, 0)
         nxt = np.zeros((side, side), dtype=bool)
         for d_ft, d_ff in set(map(tuple, item_stats[start : start + count, 3:5].tolist())):
             if d_ft == 0 and d_ff == 0:

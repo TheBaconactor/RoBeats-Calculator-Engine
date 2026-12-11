@@ -13,9 +13,14 @@ The repository has two supported runtime surfaces:
 - the HTTP service, which isolates each optimization request and launches the
   command-line optimizer in a child process.
 
-The outer genetic search is heuristic and budget-bounded. Exactness claims apply
-to evaluation of supported score and timing surfaces and to canonical rescore,
-not to exhaustive enumeration of every possible loadout.
+The outer Base and Force Greats search (`gear_optimizer/solver/exact_bnb.py`,
+`gear_optimizer/solver/exact_dual.py`) uses capless GPU-accelerated exact
+Voronoi Branch-and-Cut for Base and GPU point-wise Pincer Branch-and-Cut
+(coupled Step-Up + Step-Down Base dominance with a 10-price pre-gem dual) for
+Force Greats. With hierarchical region splitting and resumable chunked DFS with
+online bound raising, it proves exact `#1..#51` loadouts across the entire pool
+(both Base and eligible `FG > Base`) without cap-exhausted approximations, and
+passes every retained loadout through canonical integer rescore.
 
 ## Command-line optimizer
 
@@ -29,7 +34,7 @@ flowchart TD
     F --> G["Startup CPU work: timeline and FG frontier caches"]
     G --> I["pipeline.workers.solve_queue: one process per worker"]
     I --> J["Song preparation"]
-    J --> K["GA (one of the run's GPU processes), then the FG turn"]
+    J --> K["Exact Base search (one of the run's GPU processes), then the FG turn"]
     K --> L["Decode and host-only exact FG materialization"]
     L --> N["Canonicalization (pipeline.storing)"]
     N --> O["Atomic SQLite persistence"]
@@ -52,7 +57,7 @@ initialized on the process's main thread on macOS) and run the workers' GAs.
 
 `gear_optimizer/pipeline/workers.py` solves the queue on `Workers` processes
 (config.ini). Each worker takes the next task from a shared queue, solves it
-(`pipeline/solve.py`: preparation, the GA on whichever of the run's GPU
+(`pipeline/solve.py`: preparation, the exact Base search on whichever of the run's GPU
 processes takes it first, the FG turn and the host-only finish) and stores it
 (`pipeline/storing.py`), the path the service's persistent worker takes for one
 request with its own GPU executor. A Taichi runtime commits ~1.3 GiB up front on
@@ -61,12 +66,11 @@ the workers also run with one OpenBLAS thread, whose per-core buffers otherwise
 commit ~0.7 GiB per process. Workers report on a pipe of
 their own; the parent counts progress, replaces a worker that left for memory
 or died in a song (that song fails), and stops them all on a stop request or a
-lost GPU. GA seeds are per song, mode and run, so results do not depend on the
-number of workers or on which worker took a song.
+lost GPU.
 
 ```mermaid
 flowchart LR
-    A["Worker: song preparation"] --> B["A GPU process: the GA"]
+    A["Worker: song preparation"] --> B["A GPU process: exact Base search"]
     B --> C["Worker: FG turn, decode, FG planning, host-only FG materialization"]
     C --> D["Worker: canonicalize and store"]
     D --> E[("SQLite")]
@@ -79,7 +83,12 @@ The main execution owners are:
 - `gear_optimizer/pipeline/solve.py` for a song's stages;
 - `gear_optimizer/pipeline/song.py` for the state of a song being solved and
   `pipeline/prepare.py` for its preparation;
-- `gear_optimizer/gpu/ga.py` for the GA on the GPU and `gear_optimizer/solver/ga_selection.py` for the loadouts it hands on;
+- `gear_optimizer/solver/exact_bnb.py` and `gear_optimizer/solver/exact_dual.py`
+  for the capless Exact Voronoi + Pincer Branch-and-Cut solver (Base and Force
+  Greats), `gear_optimizer/gpu/exact_search.py` and `gear_optimizer/gpu/fg_scoring.py` for
+  its GPU operations (exact Base and FG batch scoring, fused 3-wave 1-swap
+  seeding/polish, Base Voronoi scan, and FG point-wise Pincer scan), and
+  `gear_optimizer/solver/loadout_selection.py` for effective-loadout selection;
 - `gear_optimizer/pipeline/fg.py` for Force Great preparation, planning and
   results;
 - `gear_optimizer/pipeline/storing.py` for storing a solved song;
@@ -91,11 +100,18 @@ thread; it never initializes or accesses the GPU.
 
 ## Search, scoring, and Force Great frontiers
 
-### Genetic search
+### Exact Voronoi & Pincer Branch-and-Cut search
 
-- `gear_optimizer/solver/genetic_pipeline.py` constructs native GA requests; the
-  FG stage (`gear_optimizer/pipeline/fg.py`) reads the selected payload it returns.
-- `gear_optimizer/gpu/ga.py` runs a song's GA; `gear_optimizer/gpu/device.py` holds a process's GPU state and a song's uploads.
+- `gear_optimizer/solver/exact_dual.py` extracts exact Base Pareto surfaces and
+  exact-cell reachable FG surfaces and computes 5-price Base and 10-price
+  gem-capped FG dual bounds; `gear_optimizer/solver/exact_bnb.py` runs capless
+  hierarchical Branch-and-Cut + resumable chunked DFS;
+  `gear_optimizer/solver/search_inputs.py` holds `SearchInputs`.
+- `gear_optimizer/gpu/exact_search.py` and `gear_optimizer/gpu/fg_scoring.py` execute
+  exact Base and FG batch gem scoring, fused 3-wave 1-swap seeding/polish, Base
+  Voronoi + 8x8 sub-box scanning, and FG point-wise Pincer scanning on the GPU;
+  `gear_optimizer/gpu/device.py` holds a process's GPU state, song uploads, and
+  per-song GPU Base Pincer DP witness tables.
 - `gear_optimizer/gpu/fields.py` declares the device fields; `gear_optimizer/gpu/kernels.py` and `gear_optimizer/gpu/scoring.py` run on them.
 
 Only `gear_optimizer/gpu/` and `gear_optimizer/reverse/gpu_lines.py` import Taichi; the solver, frontier, trace, and
@@ -136,10 +152,10 @@ change a result. A missing or incompatible exact surface is an error.
 ## Canonicalization and persistence
 
 `gear_optimizer/pipeline/storing.py` stores a solved song in the worker that
-solved it. The song arrives as a `SongSolve` (`pipeline/results.py`: the GA
+solved it. The song arrives as a `SongSolve` (`pipeline/results.py`: the Base search
 surface and the Force Great results the FG stage published);
 `pipeline/canonical.py` turns it into store rows (exact replays, which must
-give the GA's scores, identity and stats, each computed once) and
+give the Base search's scores, identity and stats, each computed once) and
 `store_solve` merges them with `store.db.store_results()` and prints what the
 database holds. Every Force
 Great result the FG stage evaluated stays attached to its loadout with its

@@ -1,8 +1,8 @@
 """A run's queue solved by worker processes around a few GPU processes.
 
 Each worker owns a database connection and takes one task at a time: it solves the song and stores it
-(pipeline.solve.solve_song, pipeline.storing.store_solve: the service worker's path), its GA on whichever of the run's
-GPU processes takes it first. Each GPU process owns a Taichi runtime and runs one GA at a time: a runtime commits
+(pipeline.solve.solve_song, pipeline.storing.store_solve: the service worker's path), its Base search on whichever of the run's
+GPU processes takes it first. Each GPU process owns a Taichi runtime and runs one search at a time: a runtime commits
 ~1.3 GiB up front on Windows, too much to hold one per worker. The parent hands out the tasks, counts progress from the
 workers' events, replaces a worker that left to release memory or died in a task, and stops them all on a stop request
 or a lost GPU. A task travels without its run context: each worker loads the run's catalog. Each worker reports on a
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 _POLL_S = 0.2
 # A worker's exit code when it left to release memory (0: the queue ended, a stop request or a lost GPU).
 _EXIT_FOR_MEMORY = 3
-# The run's GPU processes, each with its own Taichi runtime: one song's GA leaves the GPU mostly idle, so a few run side
+# The run's GPU processes, each with its own Taichi runtime: one song's Base search leaves the GPU mostly idle, so a few run side
 # by side. 16 workers, 200 solves on an RX 7900 XTX: 19.9 s with 1, 14.2 s with 2, 12.5 s with 3, 12.2 s with 4.
 _GPU_PROCESSES = 3
 # How long a GPU process may take to finalize Taichi (persisting the offline kernel cache) once the run ends.
@@ -57,7 +57,7 @@ def solve_queue(
     pending, stop = ctx.Queue(), ctx.Event()
     pending.cancel_join_thread()  # a stopped run leaves tasks unread; exiting must not wait for them
     for index, task in enumerate(tasks):
-        pending.put((index, (task.file_path, task.song_name, task.mode, task.ga_seed, task.repeat_index,
+        pending.put((index, (task.file_path, task.song_name, task.mode, task.repeat_index,
                              task.repeat_total)))
     for _ in range(workers):
         pending.put(None)
@@ -198,11 +198,10 @@ def _worker_main(worker: int, workers: int, pending, events, stop, memory_limit_
     configure_default_logging()
     pin_solve_worker(worker, workers)
     configure_fg_cpu_search_workers(max(1, min(4, (os.cpu_count() or 1) // max(1, workers))))
-    run, paths = settings.read_run_settings(), settings.paths()
+    paths = settings.paths()
     catalog = load_catalog(paths.game_export)
     gears, minis = catalog.gears, catalog.minis
-    context = SharedRunContext(multi_start=run.multi_start, curves=stat_curves(), gears=gears, minis=minis,
-                               ga_depth=run.search_depth)
+    context = SharedRunContext(curves=stat_curves(), gears=gears, minis=minis)
     set_memory_watchdog_limit(memory_limit_bytes)
     conn = schema.connect(paths.database, write=True)
     try:
@@ -210,10 +209,10 @@ def _worker_main(worker: int, workers: int, pending, events, stop, memory_limit_
             item = pending.get()
             if item is None:
                 return
-            index, (file_path, song_name, mode, seed, repeat_index, repeat_total) = item
+            index, (file_path, song_name, mode, repeat_index, repeat_total) = item
             events.send(("start", index))
             try:
-                solved = solve_song(SongTask(file_path, song_name, mode, context, seed, repeat_index, repeat_total),
+                solved = solve_song(SongTask(file_path, song_name, mode, context, repeat_index, repeat_total),
                                     executor)
                 events.send(("done", *store_solve(conn, solved, gears, minis, checkpoint=False)))
             except GpuFatalError as exc:
@@ -244,7 +243,7 @@ class _GpuClient:
         from gear_optimizer.pipeline.song import NativeSongGPUInputs
 
         if args and isinstance(args[0], NativeSongGPUInputs):
-            args = (args[0].as_ga_inputs(), *args[1:])
+            args = (args[0].as_search_inputs(), *args[1:])
         self._sent += 1
         tag = (os.getpid(), self._sent)
         self._calls.put((self._worker, tag, fn, args))

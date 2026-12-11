@@ -179,3 +179,9 @@ def test_shortlist_handles_equal_surfaces_extreme_masks_and_reachable_keys():
         for d_ft, d_ff in set(map(tuple, item_stats[s : s + c, 3:5].tolist())):
             ref_reach[np.minimum(ft + d_ft, MAX_STAT), np.minimum(ff + d_ff, MAX_STAT)] = True
     np.testing.assert_array_equal(got_reach, ref_reach)
+
+    # Empty slots (e.g. custom pool excluding all Hats) contribute (0, 0) instead of zeroing reachability.
+    empty_slot_reach = reachable_ftff_keys(
+        item_stats, np.asarray([0, 0, 3, 6], dtype=np.int32), np.asarray([0, 3, 3, 4], dtype=np.int32), base_fixed
+    )
+    np.testing.assert_array_equal(empty_slot_reach, ref_reach)

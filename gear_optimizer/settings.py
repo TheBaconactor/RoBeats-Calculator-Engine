@@ -14,7 +14,6 @@ Environment variables the engine reads (every one of them):
     TIMELINE_FRONTIER_CACHE_DIR         timing frontier cache             default <bin>/timeline_frontier_cache
     FG_RESPONSE_FRONTIER_CACHE_DIR      Force Great frontier cache        default <bin>/fg_response_frontier_cache
   Run
-    GA_SEED                             fixed search seed (reproducible runs); unset = a fresh seed per run
     TAICHI_VULKAN_VISIBLE_DEVICE        GPU to use when several are visible
     METAFINDER_OUTPUT                   print progress/results to the console (1/0)
     METAFINDER_PROGRESS                 1 forces the progress bar on, 0 off; unset = on in an interactive terminal
@@ -136,8 +135,6 @@ class RunSettings:
     # [IterationEngine]
     song_repeats: int = 1
     song_queue_limit: int = 0  # the first N solve runs of the queue (0: all)
-    search_depth: int = 210  # generations over all runs: 42 per run
-    multi_start: int = 5
     memory_soft_limit_gb: float = 0.0  # 0: no absolute cap
     memory_soft_limit_percent: float | None = None  # None: the platform default; <= 0 disables
     workers: int = 0  # solve processes; 0: cpu_affinity.solve_worker_count()
@@ -152,8 +149,6 @@ _CONFIG_KEYS: dict[tuple[str, str], tuple[str, type]] = {
     ("CalculateSong", "loopforever"): ("loop_forever", bool),
     ("IterationEngine", "songrepeats"): ("song_repeats", int),
     ("IterationEngine", "songqueuelimit"): ("song_queue_limit", int),
-    ("IterationEngine", "ga_searchdepth"): ("search_depth", int),
-    ("IterationEngine", "ga_multistart"): ("multi_start", int),
     ("IterationEngine", "memorysoftlimitgb"): ("memory_soft_limit_gb", float),
     ("IterationEngine", "memorysoftlimitpercent"): ("memory_soft_limit_percent", float),
     ("IterationEngine", "workers"): ("workers", int),
@@ -193,33 +188,9 @@ def read_run_settings(path: Path | None = None) -> RunSettings:
                 continue  # an empty text value means the default (e.g. `Difficulty =` is All)
             values[name] = _parse_value(raw, kind, where=f"{config_file}: [{section}] {key}")
     settings = RunSettings(**values)
-    if (settings.song_repeats < 1 or settings.song_queue_limit < 0 or settings.search_depth < 1
-            or settings.multi_start < 1 or settings.workers < 0):
-        raise ValueError(f"{config_file}: SongRepeats/GA_SearchDepth/GA_MultiStart must be >= 1, SongQueueLimit and "
-                         "Workers >= 0")
+    if settings.song_repeats < 1 or settings.song_queue_limit < 0 or settings.workers < 0:
+        raise ValueError(f"{config_file}: SongRepeats must be >= 1, SongQueueLimit and Workers >= 0")
     return settings
-
-
-# A service request's reasoning level multiplies the default GA search: how deep the GA evolves and how many
-# independent starting populations it runs (~free, they run concurrently on the GPU).
-REASONING_LEVELS = {"default": 1, "strong": 2, "max": 4}
-
-
-def reasoning_search(level: str) -> tuple[int, int]:
-    """(GA search depth, GA multi-start) for a service reasoning level."""
-    multiplier = REASONING_LEVELS[level]
-    defaults = RunSettings()
-    return defaults.search_depth * multiplier, defaults.multi_start * multiplier
-
-
-def ga_seed() -> int | None:
-    value = _env("GA_SEED")
-    if not value:
-        return None
-    try:
-        return int(value)
-    except ValueError as exc:
-        raise ValueError(f"GA_SEED must be an integer, got {value!r}") from exc
 
 
 def vulkan_device() -> str:

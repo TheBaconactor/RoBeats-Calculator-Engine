@@ -135,8 +135,7 @@ the GPU product path; it is not CPU fallback scoring.
 
 The frontier is exact for the supported timing windows, chart ordering, lane
 constraints, and scoring surface. It does not claim to model arbitrary player
-behavior outside those declared actions. The outer gear/Mini genetic search is
-still budget-bounded.
+behavior outside those declared actions. The outer gear/Mini search uses exact branch and bound over the eligible item pools.
 
 ## Verification
 
@@ -144,7 +143,7 @@ Focused reference tests include:
 
 - `tests/test_timeline_frontier_reduction.py`;
 - `tests/test_frontier_producer_invariants.py`; and
-- `tests/test_gpu_ga.py`.
+- `tests/test_gpu_exact_search.py`.
 
 Run CPU/reference coverage first:
 

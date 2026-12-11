@@ -261,11 +261,17 @@ def test_the_solve_headers_come_first_when_a_chart_lacks_them():
     pytest.param({"chartText": "Song Name\tMine\n"}, id="no-song-data"),
     pytest.param({"chartText": "Song Data\n" + "1000\t0\t0\t1\n" * 4001}, id="too-many-events"),
     pytest.param({"chartText": "Song Data\n", "timingMode": "zero_ms"}, id="unknown-timing-mode"),
-    pytest.param({"chartText": "Song Data\n", "reasoning": "extreme"}, id="unknown-reasoning"),
 ])
 def test_a_bad_request_is_refused(data_root, request_payload):
     with pytest.raises(service.RequestError):
         service.parse_request(request_payload)
+
+
+def test_legacy_reasoning_field_is_ignored(data_root):
+    _write_chart(data_root, "Hard", "Feeding [Hard]")
+    plain = service.parse_request({"jobId": "job", "targetSongId": "Feeding [Hard]"})
+    legacy = service.parse_request({"jobId": "job", "targetSongId": "Feeding [Hard]", "reasoning": "max"})
+    assert legacy == plain and legacy.key() == plain.key() and "reasoning" not in legacy.worker_payload()
 
 
 @pytest.mark.parametrize("value", ["..", "...", "", None])
@@ -275,11 +281,12 @@ def test_a_job_id_cannot_climb_out_of_the_run_root(value):
 
 def test_a_clean_official_solve_runs_warm_and_promotes(data_root, worker):
     _write_chart(data_root, "Hard", "Feeding [Hard]")
-    assert service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "reasoning": "strong"}) == [{"loadout_hash": "h"}]
+    assert service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]"}) == [{"loadout_hash": "h"}]
     (request,) = worker
     assert request["worker"] is service._warm_worker
     assert request["promoteTo"] == str(paths().database)
-    assert (request["songName"], request["reasoning"], request["uploaded"]) == ("Feeding [Hard]", "strong", False)
+    assert (request["songName"], request["uploaded"]) == ("Feeding [Hard]", False)
+    assert "reasoning" not in request
 
 
 def test_a_custom_pool_runs_warm_and_never_promotes(data_root, worker):
@@ -317,9 +324,9 @@ def _hold_solves(monkeypatch) -> tuple[threading.Event, threading.Event, list[di
         requests.append(payload)
         started.set()
         assert release.wait(timeout=5.0)
-        if payload["reasoning"] == "max":
+        if "Timing Mode\tprecise" in payload["chartText"]:
             raise RuntimeError("solve failed")
-        return [{"reasoning": payload["reasoning"]}]
+        return [{"songName": payload["songName"]}]
 
     monkeypatch.setattr(service._SolveWorker, "request", request)
     return started, release, requests
@@ -343,7 +350,7 @@ def test_a_retry_joins_the_running_job(data_root, monkeypatch):
     release.set()
     for thread in threads:
         thread.join(timeout=5.0)
-    assert results == [[{"reasoning": "default"}]] * 2
+    assert results == [[{"songName": "Feeding [Hard]"}]] * 2
     assert len(requests) == 1 and service._in_flight == {}
 
 
@@ -354,7 +361,7 @@ def test_a_joined_failure_reaches_both_callers(data_root, monkeypatch):
 
     def call() -> None:
         try:
-            service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "reasoning": "max"})
+            service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "timingMode": "precise"})
         except RuntimeError as exc:
             errors.append(str(exc))
 
@@ -373,9 +380,9 @@ def test_the_same_job_with_other_inputs_solves_apart(data_root, monkeypatch):
     _write_chart(data_root, "Hard", "Feeding [Hard]")
     _started, release, requests = _hold_solves(monkeypatch)
     release.set()
-    for reasoning in ("default", "strong"):
-        service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "reasoning": reasoning})
-    assert [request["reasoning"] for request in requests] == ["default", "strong"]
+    for excluded in ([], ["Some Hat"]):
+        service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "excludeGear": excluded})
+    assert [request["customPool"]["excludeGear"] for request in requests] == [[], ["Some Hat"]]
 
 
 def test_a_draining_service_refuses_new_solves(data_root, worker):

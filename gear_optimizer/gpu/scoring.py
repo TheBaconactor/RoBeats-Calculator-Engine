@@ -1,5 +1,5 @@
 """Taichi scoring: the score of a gem allocation on a surface of the song's timeline frontier, and exact_gem_search, the
-GA's per-cell gem search: every (CM, FM) pair whose admissible bound can beat the best so far, bounded in 2D tiles of
+GPU's per-cell gem search: every (CM, FM) pair whose admissible bound can beat the best so far, bounded in 2D tiles of
 _TILE_CM x _TILE_FM pairs and rows first (PP from the PP/element prefix-argmax table).
 
 A surface's shape (A, E, F, G) gives its notes' sum before the score's floors: base value x (combo x (A x fever + E) + F x
@@ -206,11 +206,6 @@ def _score_note(
 
 
 @ti.func
-def _note_score(base: ti.i32, combo_stat: ti.i32, note: ti.i32, fever_stat: ti.i32, in_fever: ti.u32) -> ti.i32:
-    return _score_note(base, ti.cast(base, ti.f32), combo_stat, note, fever_stat, fields.ref_fm_field[fever_stat], in_fever)
-
-
-@ti.func
 def _surface_score(ctx: SearchContext, base: ti.i32, combo_stat: ti.i32, fever_stat: ti.i32, floor: ti.i32) -> ti.i32:
     """The exact score of a surface; -1 if it stays below `floor`, which the notes past the head and the head's sum before
     floors can tell."""
@@ -385,7 +380,7 @@ def surface_search(
     incumbent: a result under it cannot win) is not scored. Else the scores are the pairs' bounds: no result on the
     surface passes the best of them, and a seed pair's bound starts the pruning.
 
-    When CM and FM gems each gain no more base value than an element gem (every real GA solve), a 2D tile's best base
+    When CM and FM gems each gain no more base value than an element gem (every supported solve), a 2D tile's best base
     value lies at its fewest (CM, FM) gems (PP's share never falls with more leftover) and its highest multipliers at
     its most, so 2-level coarse->fine corner bounds skip dead regions before entering rows or pairs."""
     best = ti.Vector([-1, 0, 0, 0, 0], dt=ti.i32)

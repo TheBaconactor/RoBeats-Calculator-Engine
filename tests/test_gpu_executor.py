@@ -214,18 +214,18 @@ def test_starting_the_gpu_starts_the_executor(monkeypatch):
     assert started == [1]
 
 
-def _inputs(num_runs: int = 1):
-    return types.SimpleNamespace(num_runs=num_runs, timed_song=None, curves=None)
+def _inputs():
+    return types.SimpleNamespace(timed_song=None, curves=None)
 
 
 @pytest.fixture
-def ga_calls(monkeypatch):
-    """gpu.ga.run_ga around a stubbed GA: its outcomes in order, and the resets between them."""
-    from gear_optimizer.gpu import device, ga
+def eval_calls(monkeypatch):
+    """gpu.exact_search.eval_genomes around a stubbed evaluator: its outcomes in order, and the resets between them."""
+    from gear_optimizer.gpu import device, exact_search
 
     calls = types.SimpleNamespace(outcomes=[], runs=0, resets=[])
 
-    def run(_inputs, _seed, _payload, check):
+    def run(_inputs, _genomes, _payload, check, _min_floor, _on_submitted):
         calls.runs += 1
         check("in the test")
         outcome = calls.outcomes.pop(0)
@@ -233,46 +233,74 @@ def ga_calls(monkeypatch):
             raise outcome
         return outcome
 
-    monkeypatch.setattr(ga, "_run_ga", run)
+    monkeypatch.setattr(exact_search, "_eval_genomes", run)
     monkeypatch.setattr(device, "hard_reset", calls.resets.append)
-    monkeypatch.setattr(ga, "build_or_load_timeline_frontier_payload", lambda _song, _curves: types.SimpleNamespace(payload=None))
+    monkeypatch.setattr(exact_search, "build_or_load_timeline_frontier_payload", lambda _song, _curves: types.SimpleNamespace(payload=None))
     return calls
 
 
-def test_a_vulkan_semaphore_failure_restarts_the_ga_on_a_fresh_runtime(ga_calls):
-    from gear_optimizer.gpu.ga import run_ga
+def test_a_vulkan_semaphore_failure_restarts_eval_on_a_fresh_runtime(eval_calls):
+    from gear_optimizer.gpu.exact_search import eval_genomes
 
-    ga_calls.outcomes = [RuntimeError("RHI Error: failed to create semaphore"), "table"]
-    assert run_ga(_inputs(), 1, lambda: False) == "table"
-    assert ga_calls.runs == 2 and len(ga_calls.resets) == 1
+    eval_calls.outcomes = [RuntimeError("RHI Error: failed to create semaphore"), ("res", "stats")]
+    assert eval_genomes(_inputs(), None, lambda: False) == ("res", "stats")
+    assert eval_calls.runs == 2 and len(eval_calls.resets) == 1
 
 
-def test_a_second_vulkan_failure_and_any_other_failure_reach_the_caller(ga_calls):
-    from gear_optimizer.gpu.ga import run_ga
+def test_a_second_vulkan_failure_and_any_other_failure_reach_the_caller(eval_calls):
+    from gear_optimizer.gpu.exact_search import eval_genomes
 
     failure = RuntimeError("failed to create semaphore")
-    ga_calls.outcomes = [failure, failure]
+    eval_calls.outcomes = [failure, failure]
     with pytest.raises(RuntimeError, match="semaphore"):
-        run_ga(_inputs(), 1, lambda: False)
-    ga_calls.outcomes = [ValueError("no")]
+        eval_genomes(_inputs(), None, lambda: False)
+    eval_calls.outcomes = [ValueError("no")]
     with pytest.raises(ValueError, match="no"):
-        run_ga(_inputs(), 1, lambda: False)
-    assert len(ga_calls.resets) == 1
+        eval_genomes(_inputs(), None, lambda: False)
+    assert len(eval_calls.resets) == 1
 
 
-def test_an_abort_stops_the_ga(ga_calls):
+def test_an_abort_stops_eval_and_voronoi_scan(eval_calls):
+    import numpy as np
+
     from gear_optimizer.gpu.executor import is_stop_abort_exception
-    from gear_optimizer.gpu.ga import run_ga
+    from gear_optimizer.gpu.fields import GEM_BUDGET, VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K
+    from gear_optimizer.gpu.exact_search import eval_genomes, voronoi_pincer_scan, voronoi_scan
 
     with pytest.raises(RuntimeError) as failure:
-        run_ga(_inputs(), 1, lambda: True)
+        eval_genomes(_inputs(), None, lambda: True)
     assert is_stop_abort_exception(failure.value)
 
+    dummy = (np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.int32))
+    with pytest.raises(RuntimeError) as v_failure:
+        voronoi_scan(dummy, np.zeros((1, 2)), (np.zeros(2), np.zeros((2, 5))), (0, 1, 0, 1), (1.0, False), lambda: True)
+    assert is_stop_abort_exception(v_failure.value)
 
-def test_a_song_past_the_ga_capacity_is_refused(ga_calls):
-    from gear_optimizer.gpu.fields import MAX_GA_RUNS
-    from gear_optimizer.gpu.ga import run_ga
+    p_surf = (np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.int32))
+    p_dual = (
+        np.zeros((2, 5)), np.zeros((2, 5)), np.zeros((2, GEM_BUDGET + 1)), np.zeros((2, GEM_BUDGET + 1)),
+        np.zeros((VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)), np.zeros((VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)),
+    )
+    with pytest.raises(RuntimeError) as p_failure:
+        voronoi_pincer_scan((None, None), p_surf, p_dual, (0, 1, 0, 1), (1.0, 0.0, 1.0, 0, 0, 6.0, 6.0, False, False, 1, False), lambda: True)
+    assert is_stop_abort_exception(p_failure.value)
 
-    with pytest.raises(ValueError, match="runs"):
-        run_ga(_inputs(MAX_GA_RUNS + 1), 1, lambda: False)
-    assert ga_calls.runs == 0
+
+def test_voronoi_scan_refuses_vertices_past_capacity():
+    import numpy as np
+
+    from gear_optimizer.gpu.fields import GEM_BUDGET, MAX_VORONOI_VERTICES, VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K
+    from gear_optimizer.gpu.exact_search import voronoi_pincer_scan, voronoi_scan
+
+    n = MAX_VORONOI_VERTICES + 1
+    dummy = (np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.int32))
+    with pytest.raises(ValueError, match="vertices"):
+        voronoi_scan(dummy, np.zeros((1, n)), (np.zeros(n), np.zeros((n, 5))), (0, 1, 0, 1), (1.0, False), lambda: False)
+
+    p_surf = (np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.int32))
+    p_dual = (
+        np.zeros((n, 5)), np.zeros((n, 5)), np.zeros((n, GEM_BUDGET + 1)), np.zeros((n, GEM_BUDGET + 1)),
+        np.zeros((VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)), np.zeros((VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)),
+    )
+    with pytest.raises(ValueError, match="vertices"):
+        voronoi_pincer_scan((None, None), p_surf, p_dual, (0, 1, 0, 1), (1.0, 0.0, 1.0, 0, 0, 6.0, 6.0, False, False, 1, False), lambda: False)

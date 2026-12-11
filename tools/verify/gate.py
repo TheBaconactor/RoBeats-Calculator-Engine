@@ -16,7 +16,7 @@ own copy of this file, so a commit that moves engine code moves the imports here
 production: every process gets its own HOME, database and bin.
 
 Speed: one solve pass in a fresh process, priced in wall time, CPU seconds of all its threads and instructions retired
-(macOS). Instructions barely move with machine load, so they carry the speed verdict; GPU time shows only in the GA
+(macOS). Instructions barely move with machine load, so they carry the speed verdict; GPU time shows only in the Base search
 stage's wall time, so run `ab` for that.
 """
 
@@ -64,7 +64,6 @@ CHARTS = (
 )
 _CONFIG = "[CalculateSong]\nLoopForever = false\n\n[IterationEngine]\nSongRepeats = 1\nWorkers = 1\n"
 _TIER = "T5"
-_SEED = "1234"
 # Rewritten by every solve: not outputs.
 _TIME_COLUMNS = {"last_updated", "meta_updated", "fg_updated"}
 _SOLVE_STAGES = ("prepare", "ga", "fg", "finish", "store")
@@ -176,13 +175,12 @@ def profile(run: Path) -> None:
         catalog = load_catalog(paths.game_export)
         gears, minis = catalog.gears, catalog.minis
         schema.ensure(paths.database)
-        tasks = build_queue(run_settings, SharedRunContext(multi_start=run_settings.multi_start, curves=stat_curves(),
-                                                           gears=gears, minis=minis, ga_depth=run_settings.search_depth))
+        tasks = build_queue(run_settings, SharedRunContext(curves=stat_curves(), gears=gears, minis=minis))
         executor = start_gpu_executor()
     with clock("warmup"):  # numba's and the kernels' first load belongs to no song
         solve.solve_song(tasks[0], executor)
     clock.priced(prepare, "prepare_native_song", "prepare")
-    clock.priced(solve, "run_ga", "ga")
+    clock.priced(solve, "run_exact_search", "ga")
     clock.priced(fg, "fg_turn", "fg")
     clock.priced(solve, "finish_song", "finish")
     conn = schema.connect(paths.database, write=True)
@@ -379,7 +377,6 @@ def _environment(inputs: Path, run: Path) -> dict[str, str]:
     return env | {
         "HOME": str(run / "home"),
         "PYTHONPATH": str(TREE),
-        "GA_SEED": _SEED,
         "EVOLUTION_DB_PATH": str(run / "result.db"),
         "METAFINDER_CONFIG_PATH": str(inputs / "config.ini"),
         "METAFINDER_PROGRESS": "0",

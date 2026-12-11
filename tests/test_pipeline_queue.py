@@ -1,23 +1,19 @@
-import zlib
-
 import pytest
 
 from gear_optimizer.core.timing_modes import NON_PRECISE, PRECISE
 from gear_optimizer.domain.jobs import SharedRunContext
-from gear_optimizer.pipeline import queue as queue_module
 from gear_optimizer.pipeline.queue import build_queue
 from gear_optimizer.settings import RunSettings
 from gear_optimizer.store import db, schema
 from tests.store_support import result
 
-CONTEXT = SharedRunContext(multi_start=1, curves=None, gears={}, minis={}, ga_depth=1)
+CONTEXT = SharedRunContext(curves=None, gears={}, minis={})
 
 
 @pytest.fixture
 def data(tmp_path, monkeypatch):
     monkeypatch.setenv("ROBEATSMETA_OPTIMIZER_DATA_DIR", str(tmp_path / "Data"))
     monkeypatch.setenv("EVOLUTION_DB_PATH", str(tmp_path / "results.db"))
-    monkeypatch.delenv("GA_SEED", raising=False)
     schema.ensure(tmp_path / "results.db")
     return tmp_path
 
@@ -89,29 +85,13 @@ def test_a_chart_without_a_song_name_is_an_error(data):
         build_queue(RunSettings(), CONTEXT)
 
 
-def _expected_seed(base, song, mode, run):
-    crc = zlib.crc32(f"{song}\0{mode}".encode("utf-8", errors="replace"))
-    return ((base & 0xFFFFFFFF) + crc + run * 0x9E3779B1) & 0xFFFFFFFF
-
-
-def test_every_run_has_its_own_seed_stable_per_song_mode_and_run_with_ga_seed(data, monkeypatch):
+def test_repeated_solves_keep_their_queue_order_and_labels(data):
     _chart(data, "Hard", "A")
     _chart(data, "Normal", "Pinned", mode=NON_PRECISE)
-    monkeypatch.setenv("GA_SEED", "1337")
     tasks = build_queue(RunSettings(song_repeats=2), CONTEXT)
-    assert [(t.song_name, t.mode, t.repeat_index, t.ga_seed) for t in tasks] == [
-        (song, mode, run, _expected_seed(1337, song, mode, run))
+    assert [(t.song_name, t.mode, t.repeat_index, t.repeat_total) for t in tasks] == [
+        (song, mode, run, 2)
         for song, mode in (("A", PRECISE), ("A", NON_PRECISE), ("Pinned", NON_PRECISE))
         for run in (1, 2)
     ]
     assert [t.label for t in tasks[:2]] == ["A (precise, Run 1/2)", "A (precise, Run 2/2)"]
-    monkeypatch.setenv("GA_SEED", "not-an-int")
-    with pytest.raises(ValueError, match="GA_SEED must be an integer"):
-        build_queue(RunSettings(), CONTEXT)
-
-
-def test_without_ga_seed_the_seeds_are_random_and_never_repeat_in_a_queue(data, monkeypatch):
-    _chart(data, "Hard", "A", mode=PRECISE)
-    seeds = iter([7, 7, 0])
-    monkeypatch.setattr(queue_module.secrets, "randbits", lambda _bits: next(seeds))
-    assert [t.ga_seed for t in build_queue(RunSettings(song_repeats=2), CONTEXT)] == [7, 0]

@@ -4,17 +4,13 @@ Charts: Data/<Difficulty>/*.txt for config.ini's Difficulty, kept when their Son
 colors are among TargetPrimary / TargetSecondary (comma, pipe or slash lists; All, Any or * for every color). A chart is
 solved in its Timing Mode header's mode, else in both, Precise first. The results database orders the solves: the
 ones it has not stored (by chart), then the stored ones by when they were last solved, so a stopped run continues
-where it stopped. Each solve runs SongRepeats times; SongQueueLimit keeps the first N runs (0: all). Every run has its
-own GA seed: with GA_SEED stable per song, mode and run (a mode solves the same alone or beside the other), else
-random.
+where it stopped. Each solve runs SongRepeats times; SongQueueLimit keeps the first N runs (0: all).
 """
 
 from __future__ import annotations
 
 import logging
 import re
-import secrets
-import zlib
 from pathlib import Path
 
 from gear_optimizer import settings
@@ -35,7 +31,7 @@ def build_queue(run: RunSettings, context: SharedRunContext) -> list[SongTask]:
     last_solved = _last_solved(charts)
     solves = [(chart, mode) for chart in charts for mode in _modes(chart)]
     solves.sort(key=lambda solve: _queue_key(solve, last_solved))
-    tasks = _seeded_tasks(solves, run, context)
+    tasks = _tasks(solves, run, context)
     if run.song_queue_limit:
         tasks = tasks[: run.song_queue_limit]
     unsolved = sum(1 for chart, mode in solves if (mode, chart.name) not in last_solved)
@@ -47,7 +43,7 @@ def build_queue(run: RunSettings, context: SharedRunContext) -> list[SongTask]:
 def chart_tasks(path: Path, run: RunSettings, context: SharedRunContext) -> list[SongTask]:
     """One chart's solves, for a caller that picks the chart itself (the service)."""
     chart = _Chart(path, "Hard", read_header(path))
-    return _seeded_tasks([(chart, mode) for mode in _modes(chart)], run, context)
+    return _tasks([(chart, mode) for mode in _modes(chart)], run, context)
 
 
 def chart_tasks_from_text(
@@ -56,7 +52,7 @@ def chart_tasks_from_text(
     """One in-memory chart's solves without touching disk (the service worker's hot path)."""
     parsed = parse_chart(chart_text, source=source)
     chart = _Chart(source, "Hard", parsed.header, parsed=parsed)
-    return _seeded_tasks([(chart, mode) for mode in _modes(chart)], run, context)
+    return _tasks([(chart, mode) for mode in _modes(chart)], run, context)
 
 
 class _Chart:
@@ -119,23 +115,9 @@ def _queue_key(solve: tuple[_Chart, str], last_solved: dict[tuple[str, str], flo
             _SOLVE_ORDER.index(mode))
 
 
-def _seeded_tasks(solves: list[tuple[_Chart, str]], run: RunSettings, context: SharedRunContext) -> list[SongTask]:
-    seed_base = settings.ga_seed()
-    used: set[int] = set()
-    tasks = []
-    for chart, mode in solves:
-        for repeat in range(1, run.song_repeats + 1):
-            if seed_base is not None:
-                crc = zlib.crc32(f"{chart.name}\0{mode}".encode("utf-8", errors="replace"))
-                seed = ((seed_base & 0xFFFFFFFF) + crc + repeat * 0x9E3779B1) & 0xFFFFFFFF
-                while seed in used:
-                    seed = (seed + 1) & 0xFFFFFFFF
-            else:
-                seed = secrets.randbits(32)
-                while seed in used:
-                    seed = secrets.randbits(32)
-            used.add(seed)
-            tasks.append(
-                SongTask(chart.path, chart.name, mode, context, seed, repeat, run.song_repeats, chart=chart.parsed)
-            )
-    return tasks
+def _tasks(solves: list[tuple[_Chart, str]], run: RunSettings, context: SharedRunContext) -> list[SongTask]:
+    return [
+        SongTask(chart.path, chart.name, mode, context, repeat, run.song_repeats, chart=chart.parsed)
+        for chart, mode in solves
+        for repeat in range(1, run.song_repeats + 1)
+    ]

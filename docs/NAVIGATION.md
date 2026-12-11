@@ -24,10 +24,10 @@ Use this page to find the current owner of a behavior. The
 - The queue (the solves of the run's charts, unsolved and least recently solved first):
   `gear_optimizer/pipeline/queue.py`
 - The queue on worker processes: `gear_optimizer/pipeline/workers.py`
-- A song end to end (preparation, GA and FG turn, finish): `gear_optimizer/pipeline/solve.py`
+- A song end to end (preparation, exact Base search, FG turn, finish): `gear_optimizer/pipeline/solve.py`
 - A song being solved and its preparation: `gear_optimizer/pipeline/song.py`,
   `gear_optimizer/pipeline/prepare.py`
-- The GA of a song: `gear_optimizer/gpu/ga.py`, its inputs and host half `gear_optimizer/solver/genetic_pipeline.py`, its selection `gear_optimizer/solver/ga_selection.py`
+- Exact Base and Force Greats search: `gear_optimizer/solver/exact_bnb.py`, its dual and surface extraction `gear_optimizer/solver/exact_dual.py`, its GPU operations `gear_optimizer/gpu/exact_search.py` and `gear_optimizer/gpu/fg_scoring.py`, its inputs `gear_optimizer/solver/search_inputs.py`, and its effective-loadout selection `gear_optimizer/solver/loadout_selection.py`
 - Force Great stage (scoring bundle, the payload's FG scores, the stored surface and its FG results):
   `gear_optimizer/pipeline/fg.py`
 - Progress and the NEW-record counter: `gear_optimizer/ui/runtime_ui.py`
@@ -37,7 +37,8 @@ Use this page to find the current owner of a behavior. The
 
 ## Solver and exact scoring
 
-- Genetic pipeline: `gear_optimizer/solver/genetic_pipeline.py`
+- Capless Exact Voronoi & Pincer Branch-and-Cut solver (Base and FG): `gear_optimizer/solver/exact_bnb.py`, `gear_optimizer/solver/exact_dual.py`
+- Song inputs: `gear_optimizer/solver/search_inputs.py`
 - Scoring package: `gear_optimizer/solver/scoring/`
 - Fever timeline: `gear_optimizer/solver/fever_timeline.py`
 - Exact timing frontier:
@@ -55,7 +56,7 @@ Use this page to find the current owner of a behavior. The
 
 - Single GPU owner (one thread runs every GPU call): `gear_optimizer/gpu/executor.py`
 - A process's GPU state and a song's uploads: `gear_optimizer/gpu/device.py`
-- Fields, kernels and scoring functions: `gear_optimizer/gpu/fields.py`, `gear_optimizer/gpu/kernels.py`, `gear_optimizer/gpu/scoring.py`
+- Fields, kernels and scoring functions: `gear_optimizer/gpu/fields.py`, `gear_optimizer/gpu/kernels.py`, `gear_optimizer/gpu/scoring.py`, `gear_optimizer/gpu/fg_scoring.py`
 
 ## Data and persistence
 
