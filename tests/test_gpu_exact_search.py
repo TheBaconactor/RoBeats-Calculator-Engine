@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import taichi as ti
 
-from gear_optimizer.gpu import device, fields, ga, kernels
+from gear_optimizer.gpu import device, fields, exact_search, kernels
 from gear_optimizer.gpu.scoring import (
     GpuColorFlags,
     _best_pp_gems,
@@ -22,18 +22,18 @@ from gear_optimizer.gpu.scoring import (
 )
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT
 from gear_optimizer.solver.base_stats import COLOR_TO_STAT_INDEX
-from gear_optimizer.solver.ga_selection import effective_tables, select_top_effective
+from gear_optimizer.solver.loadout_selection import effective_tables, select_top_effective
 from tests.exact_bnb_support import cpu_voronoi_pincer_scanner, cpu_voronoi_scanner
-from tests.gpu_support import PRIMARY, SECONDARY, ga_inputs, registry, sample_genomes, song
+from tests.gpu_support import PRIMARY, SECONDARY, search_inputs, registry, sample_genomes, song
 
 pytestmark = pytest.mark.gpu
 
 
 def test_eval_genomes_repeats_and_matches_batch_splitting(monkeypatch):
-    inputs = ga_inputs()
+    inputs = search_inputs()
     genomes = sample_genomes(inputs, n=48, seed=17)
-    res, stats = ga.eval_genomes(inputs, genomes, lambda: False)
-    res2, stats2 = ga.eval_genomes(inputs, genomes, lambda: False)
+    res, stats = exact_search.eval_genomes(inputs, genomes, lambda: False)
+    res2, stats2 = exact_search.eval_genomes(inputs, genomes, lambda: False)
     np.testing.assert_array_equal(res2, res)
     np.testing.assert_array_equal(stats2, stats)
 
@@ -43,21 +43,21 @@ def test_eval_genomes_repeats_and_matches_batch_splitting(monkeypatch):
     assert np.all(res[:, 0] > 0)
     assert np.all(res[:, 1:7].sum(axis=1) == GEM_BUDGET), "every gem spent"
 
-    monkeypatch.setattr(ga, "_BATCH_GENOMES", 16)
-    res_split, stats_split = ga.eval_genomes(inputs, genomes, lambda: False)
+    monkeypatch.setattr(exact_search, "_BATCH_GENOMES", 16)
+    res_split, stats_split = exact_search.eval_genomes(inputs, genomes, lambda: False)
     np.testing.assert_array_equal(res_split, res)
     np.testing.assert_array_equal(stats_split, stats)
 
 
 def test_eval_seed_and_polish_expands_two_waves_and_matches_eval_genomes():
-    inputs = ga_inputs()
+    inputs = search_inputs()
     centers = sample_genomes(inputs, n=4, seed=99)
-    seed_res, _ = ga.eval_genomes(inputs, centers, lambda: False)
-    genomes, res, stats = ga.eval_seed_and_polish(inputs, centers, lambda: False, n_expand=2, n_polish=3)
+    seed_res, _ = exact_search.eval_genomes(inputs, centers, lambda: False)
+    genomes, res, stats = exact_search.eval_seed_and_polish(inputs, centers, lambda: False, n_expand=2, n_polish=3)
     assert genomes.shape[0] > centers.shape[0]
     assert np.all(np.diff(genomes[:, 6:9], axis=1) >= 0), "minis sorted"
     assert int(res[:, 0].max()) >= int(seed_res[:, 0].max()), "polish cannot worsen seed best"
-    ref_res, ref_stats = ga.eval_genomes(inputs, genomes, lambda: False)
+    ref_res, ref_stats = exact_search.eval_genomes(inputs, genomes, lambda: False)
     np.testing.assert_array_equal(res, ref_res)
     np.testing.assert_array_equal(stats, ref_stats)
 
@@ -70,7 +70,7 @@ def test_eval_seed_and_polish_expands_two_waves_and_matches_eval_genomes():
 
 
 def test_voronoi_scan_bounds_cpu_reference_on_base(monkeypatch):
-    curves = ga.stat_curves()
+    curves = exact_search.stat_curves()
     rng = np.random.default_rng(20261208)
     n_u, n_j = 12, 4
     eff = np.column_stack([
@@ -94,8 +94,8 @@ def test_voronoi_scan_bounds_cpu_reference_on_base(monkeypatch):
     cpu_scan = cpu_voronoi_scanner(curves)
     c_sl, _c_wpt, c_cp, c_box, (cb_sl, cb_cp, cb_mn) = cpu_scan((eff, mm), relief, (values, prices), box, params)
     # Exercise multi-chunk scanning as well as normal single-chunk scanning.
-    monkeypatch.setattr(ga, "MAX_VORONOI_SURFACES", 5)
-    g_sl, _g_wpt, g_cp, g_box, (gb_sl, gb_cp, gb_mn) = ga.voronoi_scan(
+    monkeypatch.setattr(exact_search, "MAX_VORONOI_SURFACES", 5)
+    g_sl, _g_wpt, g_cp, g_box, (gb_sl, gb_cp, gb_mn) = exact_search.voronoi_scan(
         (eff, mm), relief, (values, prices), box, params, lambda: False
     )
 
@@ -118,7 +118,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     """GPU `voronoi_pincer_scan` must soundly upper-bound CPU `cpu_voronoi_pincer_scanner` across chunks."""
     from gear_optimizer.frontier.timeline_cache import build_timeline_payload
 
-    curves = ga.stat_curves()
+    curves = exact_search.stat_curves()
     s = song(n_notes=60, name="PincerParity")
     payload = build_timeline_payload(s, curves)
     rng = np.random.default_rng(20261209)
@@ -159,8 +159,8 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     c_sl, _cwpt, _cwpre, _cwk, c_cp, c_pmn, c_box, c_alive, (cb_sl, cb_cp, cb_mn, cb_pmn, _) = cpu_pincer(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params
     )
-    monkeypatch.setattr(ga, "MAX_PINCER_SURFACES", 5)
-    g_sl, _gwpt, _gwpre, _gwk, g_cp, g_pmn, g_box, g_alive, (gb_sl, gb_cp, gb_mn, gb_pmn, gb_cells) = ga.voronoi_pincer_scan(
+    monkeypatch.setattr(exact_search, "MAX_PINCER_SURFACES", 5)
+    g_sl, _gwpt, _gwpre, _gwk, g_cp, g_pmn, g_box, g_alive, (gb_sl, gb_cp, gb_mn, gb_pmn, gb_cells) = exact_search.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params, lambda: False
     )
 
@@ -183,7 +183,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
 
     # Sound tile-compacting coarse stride (`stride=4, do_sub=False`) must also enclose exact CPU `c_alive` and `c_box`.
     params_s4 = (*params[:7], False, True, 4, False)
-    _s4_sl, _s4_wpt, _s4_wpre, _s4_wk, _s4_cp, _s4_pmn, g4_box, g4_alive, g4_subs = ga.voronoi_pincer_scan(
+    _s4_sl, _s4_wpt, _s4_wpre, _s4_wk, _s4_cp, _s4_pmn, g4_box, g4_alive, g4_subs = exact_search.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params_s4, lambda: False
     )
     assert g4_subs is None
@@ -191,7 +191,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     assert g4_box[0] <= c_box[0] and g4_box[1] >= c_box[1]
     assert g4_box[2] <= c_box[2] and g4_box[3] >= c_box[3]
 
-    _, _, _, _, _, _, tile_box, tile_alive, (tile_sl, tile_cp, tile_mn, tile_pmn, tile_cells) = ga.voronoi_pincer_scan(
+    _, _, _, _, _, _, tile_box, tile_alive, (tile_sl, tile_cp, tile_mn, tile_pmn, tile_cells) = exact_search.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm),
         (lams, mus, v_elem, v_free, cost_e, cost_f), box, (*params[:-2], 2, True), lambda: False,
     )
@@ -227,7 +227,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     assert len(points) > 0
     assert np.all(np.any(covered, axis=1))
 
-    probe = ga.voronoi_pincer_scan(
+    probe = exact_search.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f),
         box, (*params[:-1], False), lambda: False,
     )
@@ -236,7 +236,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
         np.testing.assert_array_equal(actual, expected)
     assert not probe[8][-1].size
 
-    higher_floor = ga.voronoi_pincer_scan(
+    higher_floor = exact_search.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm),
         (lams, mus, v_elem, v_free, cost_e, cost_f), box, (1.0e9, *params[1:]), lambda: False,
     )
@@ -245,14 +245,14 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
 
 
 def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():
-    first, second = ga_inputs(song(name="First")), ga_inputs(song(n_notes=80, name="Second"))
+    first, second = search_inputs(song(name="First")), search_inputs(song(n_notes=80, name="Second"))
     genomes = sample_genomes(second, n=16, seed=7)
     device.ensure_ready()
     fields.ga_eval_cache_results.fill(0)
     device.hard_reset("a fresh memo")
-    fresh = ga.eval_genomes(second, genomes, lambda: False)
-    ga.eval_genomes(first, sample_genomes(first, n=16, seed=8), lambda: False)
-    again = ga.eval_genomes(second, genomes, lambda: False)
+    fresh = exact_search.eval_genomes(second, genomes, lambda: False)
+    exact_search.eval_genomes(first, sample_genomes(first, n=16, seed=8), lambda: False)
+    again = exact_search.eval_genomes(second, genomes, lambda: False)
     np.testing.assert_array_equal(again[0], fresh[0])
     np.testing.assert_array_equal(again[1], fresh[1])
     flags = gpu_color_flags(second.color_flags)
@@ -588,10 +588,10 @@ def _exhaustive_winners(n_genomes: int, flags, shortlist) -> np.ndarray:
 
 @pytest.mark.parametrize("n_notes, multipliers, elements", [(400, 1, 1), (40, 1, 1), (400, 0, 1), (400, 0, 60), (2000, 0, 60)])
 def test_the_culled_shortlist_search_finds_the_exhaustive_winners_every_time(n_notes, multipliers, elements):
-    inputs = ga_inputs(song(n_notes=n_notes, name=f"Exhaustive {n_notes}"), multipliers=multipliers, elements=elements)
+    inputs = search_inputs(song(n_notes=n_notes, name=f"Exhaustive {n_notes}"), multipliers=multipliers, elements=elements)
     n_genomes = 24
     device.ensure_ready()
-    device.upload_timeline(inputs.timed_song.timeline_key, ga.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload)
+    device.upload_timeline(inputs.timed_song.timeline_key, exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload)
     device.upload_items(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr)
     kernels.load_population_kernel(sample_genomes(inputs, n_genomes), n_genomes)
     flags = gpu_color_flags(inputs.color_flags)
@@ -633,7 +633,7 @@ def test_the_score_of_a_cell_is_its_best_surface():
     }
     out = np.zeros(1, dtype=np.int32)
     _surface_rows(out)
-    curves = ga.stat_curves().f32
+    curves = exact_search.stat_curves().f32
     base = float(curves["Perfect Points"][0])
     combo, fever = float(curves["Combo Multiplier"][0]), float(curves["Fever Multiplier"][0])
     assert out[0] == int(np.float32(np.float32(base * combo) * fever))
@@ -662,7 +662,7 @@ def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, se
         tuple(np.round(ts, 3).tolist()), mode="precise", name=f"FgParity_{primary}_{secondary}",
         difficulty="Hard", primary=primary, secondary=secondary,
     )
-    curves = ga.stat_curves()
+    curves = exact_search.stat_curves()
     with temporary_frontier_cache_scope(tmp_path):
         ensure_cache(timed, curves)
         bundle = load_scoring_bundle(timed, curves)
@@ -680,9 +680,7 @@ def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, se
         base_components=stats, song=timed, curves=curves, selected_color=primary, scoring_bundle=bundle, memo=GemMemo()
     )
     gpu_u = fg_scoring.eval_fg_batch(stats, timed, primary, bundle, abort_requested=lambda: False)
-    assert set(cpu_u) == set(gpu_u)
-    for key, cw in cpu_u.items():
-        assert gpu_u[key].inner_row[0] == cw.inner_row[0]
+    assert gpu_u == cpu_u
 
     floors = np.empty(n, dtype=np.int64)
     for i, row in enumerate(stats.tolist()):
@@ -693,18 +691,14 @@ def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, se
         scoring_bundle=bundle, floors=floors, memo=GemMemo(),
     )
     gpu_f = fg_scoring.eval_fg_batch(stats, timed, primary, bundle, floors=floors, abort_requested=lambda: False)
-    assert set(cpu_f) == set(gpu_f)
-    for key, cw in cpu_f.items():
-        assert gpu_f[key].inner_row[0] == cw.inner_row[0]
+    assert gpu_f == cpu_f
 
     # Force work-queue overflow halving path on the 2-color case.
     if primary == "Rush":
         monkeypatch.setattr(fg_scoring, "FG_MAX_WORK", 512)
         gpu_split = fg_scoring.eval_fg_batch(stats[:16], timed, primary, bundle, floors=floors[:16], abort_requested=lambda: False)
         sub_cpu = {tuple(row): cpu_f[tuple(row)] for row in stats[:16].tolist() if tuple(row) in cpu_f}
-        assert set(sub_cpu) == set(gpu_split)
-        for key, cw in sub_cpu.items():
-            assert gpu_split[key].inner_row[0] == cw.inner_row[0]
+        assert gpu_split == sub_cpu
 
 
 def test_gpu_extract_fg_pincer_bounds_cpu_reference(tmp_path):
@@ -718,8 +712,8 @@ def test_gpu_extract_fg_pincer_bounds_cpu_reference(tmp_path):
 
     ts = np.concatenate([np.linspace(0.2, 14.0, 40), np.linspace(14.15, 22.0, 80)])
     timed = make_song(tuple(np.round(ts, 3).tolist()), mode="precise", name="ExtParity", difficulty="Hard", primary="Rush", secondary="Chill")
-    curves = ga.stat_curves()
-    inputs = ga_inputs(timed)
+    curves = exact_search.stat_curves()
+    inputs = search_inputs(timed)
     payload = build_timeline_payload(timed, curves)
     with temporary_frontier_cache_scope(tmp_path):
         ensure_cache(timed, curves)

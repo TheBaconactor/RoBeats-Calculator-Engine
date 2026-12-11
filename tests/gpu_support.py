@@ -1,4 +1,4 @@
-"""A small solver setup for GPU tests: a registry of real shape, a chart, and GaInputs for them."""
+"""A small solver setup for GPU tests: a registry of real shape, a chart, and SearchInputs for them."""
 
 import numpy as np
 
@@ -7,7 +7,7 @@ from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_fronti
 from gear_optimizer.gamedata import empty_stats, stat_curves
 from gear_optimizer.solver.base_stats import build_stats_array
 from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_keys
-from gear_optimizer.solver.genetic_pipeline import GaInputs
+from gear_optimizer.solver.search_inputs import SearchInputs
 from gear_optimizer.solver.item_registry import ItemRegistry
 from tests.items_support import make_gear, make_song_mini
 from tests.songs_support import make_song
@@ -52,7 +52,7 @@ def song(*, n_notes: int = 400, name: str = "GPU test song"):
     )
 
 
-def sample_genomes(inputs: GaInputs, n: int = 24, seed: int = 20260612) -> np.ndarray:
+def sample_genomes(inputs: SearchInputs, n: int = 24, seed: int = 20260612) -> np.ndarray:
     """Deterministic sample of `n` valid genomes from `inputs`'s pools (distinct sorted minis)."""
     rng = np.random.default_rng(seed)
     out = np.empty((n, 9), dtype=np.int32)
@@ -64,7 +64,7 @@ def sample_genomes(inputs: GaInputs, n: int = 24, seed: int = 20260612) -> np.nd
     return out
 
 
-def ga_inputs(timed=None, *, multipliers: int = 1, elements: int = 1) -> GaInputs:
+def search_inputs(timed=None, *, multipliers: int = 1, elements: int = 1) -> SearchInputs:
     timed = timed if timed is not None else song()
     curves = stat_curves()
     arrays = registry(multipliers, elements).to_gpu_arrays()
@@ -74,7 +74,7 @@ def ga_inputs(timed=None, *, multipliers: int = 1, elements: int = 1) -> GaInput
     base_fixed = np.asarray(build_stats_array(empty_stats()), dtype=np.int32)
     flags = build_color_flags(PRIMARY, SECONDARY, PRIMARY)
     payload = build_or_load_timeline_frontier_payload(timed, curves).payload
-    return GaInputs(
+    return SearchInputs(
         timed_song=timed,
         curves=curves,
         color_flags=flags,

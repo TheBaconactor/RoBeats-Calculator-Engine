@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from gear_optimizer.solver.ga_selection import effective_tables, select_top_effective
+from gear_optimizer.solver.loadout_selection import effective_tables, select_top_effective
 from tests.gpu_support import PRIMARY, SECONDARY, registry
 
 

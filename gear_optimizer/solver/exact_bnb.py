@@ -41,8 +41,8 @@ from .exact_dual import (
     _row_worth,
     _worst_cell_target,
 )
-from .ga_selection import GaSelection, select_top_effective
-from .genetic_pipeline import GaInputs
+from .loadout_selection import LoadoutSelection, select_top_effective
+from .search_inputs import SearchInputs
 
 _MIN_CUT_GAIN = 0.05
 _SUB_SIDE = 8
@@ -118,7 +118,7 @@ class DualState:
 class ExactBaseSolve:
     """Result of the exact capless Voronoi Branch-and-Cut Base search."""
 
-    selection: GaSelection
+    selection: LoadoutSelection
     dual: DualState
     survivors_evaluated: int
 
@@ -839,7 +839,7 @@ def _max_base_phi(shapes: np.ndarray, box: tuple[int, int, int, int], curves: St
 
 
 def solve_base_exact(
-    inputs: GaInputs,
+    inputs: SearchInputs,
     payload: TimelineFrontierGridPayload,
     effective: tuple[np.ndarray, np.ndarray],
     evaluate_batch: BatchEvaluator,
@@ -1072,7 +1072,7 @@ def _score_and_record_precomputed(
         _refresh_tk(elig, tk_box, limit)
 
 
-def _genomes_base_stats7(genomes: np.ndarray, inputs: GaInputs) -> np.ndarray:
+def _genomes_base_stats7(genomes: np.ndarray, inputs: SearchInputs) -> np.ndarray:
     """Compute exact pre-gem `[PP, CM, FM, primary, secondary, FT, FF]` for `(N, 9)` genomes on CPU."""
     st = inputs.base_fixed_stats_arr[None, :] + inputs.item_stats[genomes].sum(axis=1)
     cf = inputs.color_flags
@@ -1094,7 +1094,7 @@ def _score_and_record_fg(
     min_fg_floor: int,
     limit: int,
     pre_eks: list[tuple[int, ...]] | None = None,
-    inputs: GaInputs | None = None,
+    inputs: SearchInputs | None = None,
 ) -> None:
     """Evaluate exact Base and eligible-floored FG scores for `genomes`, recording all `FG > Base` winners.
 
@@ -1152,8 +1152,8 @@ def _score_and_record_fg(
 
 
 def _seed_fg_eligible(
-    inputs: GaInputs,
-    selection: GaSelection,
+    inputs: SearchInputs,
+    selection: LoadoutSelection,
     evaluators: tuple[BatchEvaluator, FgBatchEvaluator],
     eff_tables: tuple[np.ndarray, np.ndarray],
     state: tuple[dict, dict, set, dict, list[float]],
@@ -1723,7 +1723,7 @@ def _init_pincer_dual(dual: DualState, points: np.ndarray, pp_box: tuple[int, in
 
 
 def _seed_elig_from_base(
-    selection: GaSelection, all_fg: dict[tuple[int, ...], Any], gear_rank: np.ndarray, mini_sig: np.ndarray
+    selection: LoadoutSelection, all_fg: dict[tuple[int, ...], Any], gear_rank: np.ndarray, mini_sig: np.ndarray
 ) -> tuple[set[tuple[int, ...]], set[tuple[int, ...]], dict, dict[tuple[int, ...], int]]:
     """Seed eligible FG incumbents and checked-floor memo from Base's already-scored selection."""
     base_eff: set[tuple[int, ...]] = set()
@@ -1763,9 +1763,8 @@ def _pack_outside_fg(
 
 
 def _prepare_fg_seed_state(
-    selection: GaSelection,
+    selection: LoadoutSelection,
     dual: DualState,
-    seed_fg_rows: dict[tuple[int, ...], Any] | None,
     evaluate_fg: FgBatchEvaluator,
     limit: int,
 ) -> tuple[set[tuple[int, ...]], tuple[dict, dict, set, dict, list[float]]]:
@@ -1780,16 +1779,13 @@ def _prepare_fg_seed_state(
             top_seed_pool = (sp_g[pick], sp_r[pick], sp_s[pick])
         else:
             top_seed_pool = (sp_g, sp_r, sp_s)
-    if seed_fg_rows is None:
-        if top_seed_pool is not None:
-            all_fg = evaluate_fg(
-                np.vstack((selection.base_stats, top_seed_pool[2])),
-                np.concatenate((selection.scores.astype(np.int64) + 1, top_seed_pool[1][:, 0].astype(np.int64) + 1)),
-            )
-        else:
-            all_fg = evaluate_fg(selection.base_stats, selection.scores.astype(np.int64) + 1)
+    if top_seed_pool is not None:
+        all_fg = evaluate_fg(
+            np.vstack((selection.base_stats, top_seed_pool[2])),
+            np.concatenate((selection.scores.astype(np.int64) + 1, top_seed_pool[1][:, 0].astype(np.int64) + 1)),
+        )
     else:
-        all_fg = dict(seed_fg_rows)
+        all_fg = evaluate_fg(selection.base_stats, selection.scores.astype(np.int64) + 1)
     base_eff, scored_eff, elig, checked_floor = _seed_elig_from_base(selection, all_fg, gear_rank, mini_sig)
     tk_box = [0.0]
     _refresh_tk(elig, tk_box, limit)
@@ -1798,10 +1794,9 @@ def _prepare_fg_seed_state(
         sp_g, sp_r, sp_s = top_seed_pool
         keep_idx, keep_ek = _fresh_eff_with_keys(sp_g, gear_rank, mini_sig, scored_eff)
         if keep_idx:
-            if seed_fg_rows is None:
-                for bsc, key in zip(sp_r[keep_idx, 0].tolist(), map(tuple, sp_s[keep_idx].tolist()), strict=True):
-                    if key not in all_fg and bsc + 1 < checked_floor.get(key, 1 << 60):
-                        checked_floor[key] = bsc + 1
+            for bsc, key in zip(sp_r[keep_idx, 0].tolist(), map(tuple, sp_s[keep_idx].tolist()), strict=True):
+                if key not in all_fg and bsc + 1 < checked_floor.get(key, 1 << 60):
+                    checked_floor[key] = bsc + 1
             _score_and_record_precomputed(
                 (sp_g[keep_idx], sp_r[keep_idx], sp_s[keep_idx]), evaluate_fg, eff_tables, fg_state,
                 int(tk_box[0]) if tk_box[0] > 0.0 else 0, limit, keep_ek,
@@ -1810,9 +1805,8 @@ def _prepare_fg_seed_state(
 
 
 def solve_fg_exact(
-    inputs: GaInputs,
-    selection: GaSelection,
-    seed_fg_rows: dict[tuple[int, ...], Any] | None,
+    inputs: SearchInputs,
+    selection: LoadoutSelection,
     frontiers: tuple[FgResponseFrontierScoringBundle, TimelineFrontierGridPayload],
     *,
     limit: int,
@@ -1827,7 +1821,7 @@ def solve_fg_exact(
     empty_out = (np.empty((0, 9), dtype=np.int32), np.empty((0, 7), dtype=np.int32), np.empty((0, 7), dtype=np.int32))
     gear_rank, mini_sig = dual.gear_rank, dual.mini_sig
     evaluators, eff_tables = (evaluate_batch, evaluate_fg), (gear_rank, mini_sig)
-    base_eff, fg_state = _prepare_fg_seed_state(selection, dual, seed_fg_rows, evaluate_fg, limit)
+    base_eff, fg_state = _prepare_fg_seed_state(selection, dual, evaluate_fg, limit)
     elig, all_fg, scored_eff, _checked_floor, tk_box = fg_state
 
     total_notes = timed.fg_inputs.total_notes

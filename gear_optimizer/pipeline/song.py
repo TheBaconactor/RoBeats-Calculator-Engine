@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from gear_optimizer.gamedata import SongMini
-from gear_optimizer.solver.genetic_pipeline import GaInputs
+from gear_optimizer.solver.search_inputs import SearchInputs
 from gear_optimizer.solver.item_registry import ItemRegistry
 from gear_optimizer.solver.timing_envelope import TimedSong
 
@@ -21,18 +21,18 @@ class NativeSongConfig:
 
 
 @dataclass
-class NativeSongGPUInputs(GaInputs):
+class NativeSongGPUInputs(SearchInputs):
     # The song's minis by name (Mini Ascension applied).
     minis_by_name: dict[str, SongMini]
     meta_primary_color: str
     meta_secondary_color: str
     registry: ItemRegistry
-    # The GA selection's effective-loadout tables for the song's colors (solver.ga_selection.effective_tables).
+    # The Base selection's effective-loadout tables for the song's colors (solver.loadout_selection.effective_tables).
     fg_gear_name_rank: np.ndarray
     fg_mini_sig_id: np.ndarray
 
-    def as_ga_inputs(self) -> GaInputs:
-        """Compact GA-only inputs without host item registries or cached FG envelopes."""
+    def as_search_inputs(self) -> SearchInputs:
+        """Compact search inputs without host item registries or cached FG envelopes."""
         timed = self.timed_song
         slim_timed = TimedSong(
             chart=timed.chart,
@@ -47,7 +47,7 @@ class NativeSongGPUInputs(GaInputs):
             exit_ceiling=timed.exit_ceiling,
         )
         slim_timed.__dict__["timeline_key"] = timed.timeline_key
-        return GaInputs(
+        return SearchInputs(
             timed_song=slim_timed,
             curves=self.curves,
             color_flags=self.color_flags,
@@ -65,7 +65,7 @@ class NativeSongFGState:
     fg_response_scoring_bundle: Any | None = None
     # Cached FG bundle key derived once in prepare_native_song (avoids re-hashing 6 note arrays on load).
     fg_bundle_key: tuple | None = None
-    # Optional background Future reading the raw compressed .npz bytes into the memory LRU during prepare + GA.
+    # Optional background Future reading the raw compressed .npz bytes into the memory LRU during preparation and Base search.
     fg_prefetch_future: Any | None = None
 
 

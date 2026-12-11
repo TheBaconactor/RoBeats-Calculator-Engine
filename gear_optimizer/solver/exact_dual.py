@@ -23,7 +23,7 @@ from gear_optimizer.rules import (
     ELEMENT_GEM_GAIN,
 )
 
-from .genetic_pipeline import GaInputs
+from .search_inputs import SearchInputs
 
 _BOUND_EPS = 1.0e-5
 _INIT_SHARPEN = 4
@@ -190,7 +190,7 @@ def _extract_base_surfaces(grid_offset, grid_count, pool_arrays, ftff_box):
 # --- 2. Priced Loadout Space, 5-Price Dual, and 10-Price Gem-Capped Pincer Dual -------------------------------
 
 
-def _build_priced_space(inputs: GaInputs):
+def _build_priced_space(inputs: SearchInputs):
     """Build compact `(space, orig_ids, min_clamped, max_gem, max_pre_pp)` in `[PP, CM, FM, FT, FF, elem]`."""
     cf = inputs.color_flags
     p_cols = (cf["is_p_ft"], cf["is_p_ff"], cf["is_p_fm"], cf["is_p_cm"], cf["is_p_pp"])

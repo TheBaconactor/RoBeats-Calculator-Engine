@@ -29,7 +29,7 @@ from gear_optimizer.solver.exact_bnb import (
     PincerScanner,
     solve_fg_exact,
 )
-from gear_optimizer.solver.ga_selection import GaSelection
+from gear_optimizer.solver.loadout_selection import LoadoutSelection
 from gear_optimizer.trace.materialize import (
     FgTraceMaterializationCache,
     materialize_force_payload_from_response_frontier,
@@ -58,7 +58,7 @@ def prepare_fg_static(song: NativeSong) -> None:
 
 def fg_turn(
     song: NativeSong,
-    selection: GaSelection,
+    selection: LoadoutSelection,
     *,
     dual: DualState,
     payload: Any | None = None,
@@ -66,7 +66,7 @@ def fg_turn(
     extract_fg: FgPincerExtractor,
     evaluate_batch: BatchEvaluator,
     evaluate_fg: FgBatchEvaluator,
-) -> tuple[GaSelection, dict]:
+) -> tuple[LoadoutSelection, dict]:
     """Exact Force Greats search reusing Base's priced space: scores Base's selected loadouts on FG (GPU, floored at
     `Base + 1`), finds provably optimal `FG > Base` contenders via GPU Pincer Branch-and-Cut, and merges outside winners."""
     if selection.scores.shape[0] == 0:
@@ -79,7 +79,6 @@ def fg_turn(
     fg_exact = solve_fg_exact(
         inputs,
         selection,
-        None,
         (fg_scoring_bundle, tl_payload),
         limit=LOADOUTS_PER_SONG_LIMIT,
         context=(dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg),
@@ -89,7 +88,7 @@ def fg_turn(
         return selection, fg_exact.fg_rows
     scores = np.ascontiguousarray(results[:, 0], dtype=np.int32)
     top = int(np.argmax(scores))
-    merged = GaSelection(
+    merged = LoadoutSelection(
         selection.best_score, selection.best_genome, selection.best_results,
         np.concatenate([selection.scores, scores]), np.concatenate([selection.genomes, new_genomes]),
         np.concatenate([selection.results, results]), np.concatenate([selection.base_stats, keys]),
@@ -99,9 +98,9 @@ def fg_turn(
     return merged, fg_exact.fg_rows
 
 
-def _selected_surface(song: NativeSong, selection: GaSelection, fg_rows: dict) -> list[tuple]:
-    """The selection's loadouts (its best, then its rows), one per effective loadout (the higher GA Base score, then the
-    earlier row), as (genome ids with the minis sorted, GA Base score, Base results, item names, pre-gem stats): the Meta
+def _selected_surface(song: NativeSong, selection: LoadoutSelection, fg_rows: dict) -> list[tuple]:
+    """The selection's loadouts (its best, then its rows), one per effective loadout (the higher Base score, then the
+    earlier row), as (genome ids with the minis sorted, Base score, Base results, item names, pre-gem stats): the Meta
     board's candidates (the best LOADOUTS_PER_SONG_LIMIT by Base score), then the FG board's not among them (the best by
     FG score of those whose FG score beats their Base score), each ordered by score, then loadout hash, descending."""
     gpu_inputs = song.gpu_inputs
@@ -164,12 +163,12 @@ def best_fg_results(jobs, materialize, next_best, song_name: str) -> list[tuple[
     return sorted(results, key=lambda item: item[1].score, reverse=True)
 
 
-def finish_fg(song: NativeSong, ga_result: tuple[GaSelection, dict]) -> SongSolve:
+def finish_fg(song: NativeSong, search_result: tuple[LoadoutSelection, dict]) -> SongSolve:
     """The song's SongSolve from its search result: the selected surface, each loadout's FG solve (loadouts with equal
     pre-gem stats share one) and the FG results best_fg_results keeps."""
     gpu_inputs, fg = song.gpu_inputs, song.runtime.fg
     timed, curves, selected = gpu_inputs.timed_song, gpu_inputs.curves, gpu_inputs.meta_primary_color
-    selection, fg_rows = ga_result
+    selection, fg_rows = search_result
     try:
         loadouts, base_stats, perfect_times = [], [], []
         items = gpu_inputs.registry.id_to_item

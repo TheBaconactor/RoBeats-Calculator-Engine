@@ -220,8 +220,8 @@ def _inputs():
 
 @pytest.fixture
 def eval_calls(monkeypatch):
-    """gpu.ga.eval_genomes around a stubbed evaluator: its outcomes in order, and the resets between them."""
-    from gear_optimizer.gpu import device, ga
+    """gpu.exact_search.eval_genomes around a stubbed evaluator: its outcomes in order, and the resets between them."""
+    from gear_optimizer.gpu import device, exact_search
 
     calls = types.SimpleNamespace(outcomes=[], runs=0, resets=[])
 
@@ -233,14 +233,14 @@ def eval_calls(monkeypatch):
             raise outcome
         return outcome
 
-    monkeypatch.setattr(ga, "_eval_genomes", run)
+    monkeypatch.setattr(exact_search, "_eval_genomes", run)
     monkeypatch.setattr(device, "hard_reset", calls.resets.append)
-    monkeypatch.setattr(ga, "build_or_load_timeline_frontier_payload", lambda _song, _curves: types.SimpleNamespace(payload=None))
+    monkeypatch.setattr(exact_search, "build_or_load_timeline_frontier_payload", lambda _song, _curves: types.SimpleNamespace(payload=None))
     return calls
 
 
 def test_a_vulkan_semaphore_failure_restarts_eval_on_a_fresh_runtime(eval_calls):
-    from gear_optimizer.gpu.ga import eval_genomes
+    from gear_optimizer.gpu.exact_search import eval_genomes
 
     eval_calls.outcomes = [RuntimeError("RHI Error: failed to create semaphore"), ("res", "stats")]
     assert eval_genomes(_inputs(), None, lambda: False) == ("res", "stats")
@@ -248,7 +248,7 @@ def test_a_vulkan_semaphore_failure_restarts_eval_on_a_fresh_runtime(eval_calls)
 
 
 def test_a_second_vulkan_failure_and_any_other_failure_reach_the_caller(eval_calls):
-    from gear_optimizer.gpu.ga import eval_genomes
+    from gear_optimizer.gpu.exact_search import eval_genomes
 
     failure = RuntimeError("failed to create semaphore")
     eval_calls.outcomes = [failure, failure]
@@ -265,7 +265,7 @@ def test_an_abort_stops_eval_and_voronoi_scan(eval_calls):
 
     from gear_optimizer.gpu.executor import is_stop_abort_exception
     from gear_optimizer.gpu.fields import GEM_BUDGET, VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K
-    from gear_optimizer.gpu.ga import eval_genomes, voronoi_pincer_scan, voronoi_scan
+    from gear_optimizer.gpu.exact_search import eval_genomes, voronoi_pincer_scan, voronoi_scan
 
     with pytest.raises(RuntimeError) as failure:
         eval_genomes(_inputs(), None, lambda: True)
@@ -290,7 +290,7 @@ def test_voronoi_scan_refuses_vertices_past_capacity():
     import numpy as np
 
     from gear_optimizer.gpu.fields import GEM_BUDGET, MAX_VORONOI_VERTICES, VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K
-    from gear_optimizer.gpu.ga import voronoi_pincer_scan, voronoi_scan
+    from gear_optimizer.gpu.exact_search import voronoi_pincer_scan, voronoi_scan
 
     n = MAX_VORONOI_VERTICES + 1
     dummy = (np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.int32))

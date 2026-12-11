@@ -10,7 +10,7 @@ from gear_optimizer.solver.timing_envelope import TimedSong
 
 
 @dataclass
-class GaInputs:
+class SearchInputs:
     """Song-level item pools, stat curves, color flags, and FT/FF shortlist for exact Base + FG solving."""
 
     timed_song: TimedSong

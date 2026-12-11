@@ -1,4 +1,4 @@
-"""The process's GPU owner: one thread initializes Taichi (its Vulkan runtime belongs to that thread), warms the GA and
+"""The process's GPU owner: one thread initializes Taichi (its Vulkan runtime belongs to that thread), warms the search kernels and
 FG kernels, then runs the calls submitted to it, one at a time, in order.
 
     executor = get_gpu_executor()
@@ -97,11 +97,11 @@ def _stop_this_process(message: str) -> None:
 
 
 def _init_gpu() -> None:
-    """Taichi init + the GA kernel warmups, on the owner thread. Processes sharing the offline cache warm up side by
+    """Taichi init + the search kernel warmups, on the owner thread. Processes sharing the offline cache warm up side by
     side: only Taichi's init and the offline cache dump at shutdown hold the cross-process cache lock."""
-    from . import ga
+    from . import exact_search
 
-    ga.warmup()
+    exact_search.warmup()
 
 
 def _finalize_gpu() -> None:
@@ -136,7 +136,7 @@ class GpuExecutor:
         self._abort.clear()
         self._call_timeout_s = _CALL_TIMEOUT_S if settings.service_mode() else None
         if os.name == "nt":
-            # A thread waiting for the GIL (prep and finish threads beside the GA) waits 5 ms before asking for it, which
+            # A thread waiting for the GIL (prep and finish threads beside the search) waits 5 ms before asking for it, which
             # the default ~15.6 ms timer stretches. The period lasts as long as the process.
             import ctypes
 
@@ -180,7 +180,7 @@ class GpuExecutor:
         return future.result()
 
     def request_abort(self, reason: str) -> None:
-        """Abort the call in progress (the GA checks between its steps) and refuse queued calls until start()."""
+        """Abort the call in progress (the search checks between its steps) and refuse queued calls until start()."""
         self._abort_reason = reason
         self._abort.set()
 

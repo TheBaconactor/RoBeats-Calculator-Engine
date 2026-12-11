@@ -15,7 +15,7 @@ from gear_optimizer.data.loadout_equivalence import effective_mini_signature
 from gear_optimizer.solver.item_registry import MINI_SLOT_INDICES, ItemRegistry
 
 
-class GaSelection(NamedTuple):
+class LoadoutSelection(NamedTuple):
     """The selected Base loadouts. A loadout's `results` are its Base score and gems: [score, FT, FF, PP, CM, FM,
     element]; its `base_stats` its pre-gem [PP, CM, FM, primary, secondary, FT, FF]."""
 
@@ -57,7 +57,7 @@ def select_top_effective(
     gear_rank: np.ndarray,
     mini_sig: np.ndarray,
     limit: int,
-) -> GaSelection:
+) -> LoadoutSelection:
     """Top `limit` distinct effective loadouts by Base score (rows with score <= 0 dropped). Equal effective loadouts
     keep their highest score (earliest on a tie); equal scores rank by item ids descending, then first seen."""
     valid = results[:, 0] > 0
@@ -87,4 +87,4 @@ def select_top_effective(
 
     pick = sorted(kept.values(), key=lambda idx: (-scores_list[idx], [-x for x in g_list[idx]], idx))[:limit]
     sg, sr, sb = g[pick], r[pick], b[pick]
-    return GaSelection(int(sr[0, 0]), sg[0], sr[0], sr[:, 0], sg, sr, sb)
+    return LoadoutSelection(int(sr[0, 0]), sg[0], sr[0], sr[:, 0], sg, sr, sb)

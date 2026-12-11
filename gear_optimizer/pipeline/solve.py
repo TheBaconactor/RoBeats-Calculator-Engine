@@ -1,4 +1,4 @@
-"""A song end to end: prepare_native_song -> run_ga (GPU-accelerated capless Exact Voronoi Branch-and-Cut for Base and
+"""A song end to end: prepare_native_song -> run_exact_search (GPU-accelerated capless Exact Voronoi Branch-and-Cut for Base and
 GPU Point-Wise Pincer Branch-and-Cut for Force Greats, overlapped with loading the FG scoring bundle) -> finish_song
 (decode -> FG plan -> FG materialization -> SongSolve, host only)."""
 
@@ -16,9 +16,9 @@ from gear_optimizer.pipeline.results import SongSolve
 def _gpu_eval_batch(
     inputs: Any, genomes: np.ndarray, min_floor: int, *, on_submitted: Callable[[], None] | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
-    """On the GPU owner thread: exact batch evaluation of genomes via gpu.ga.eval_genomes."""
+    """On the GPU owner thread: exact batch evaluation of genomes via gpu.exact_search.eval_genomes."""
     from gear_optimizer.gpu.executor import get_gpu_executor
-    from gear_optimizer.gpu.ga import eval_genomes
+    from gear_optimizer.gpu.exact_search import eval_genomes
 
     return eval_genomes(inputs, genomes, get_gpu_executor().abort_requested, min_floor=min_floor, on_submitted=on_submitted)
 
@@ -28,7 +28,7 @@ def _gpu_seed_polish(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """On the GPU owner thread: fused 3-wave primal seeding + 1-swap polish."""
     from gear_optimizer.gpu.executor import get_gpu_executor
-    from gear_optimizer.gpu.ga import eval_seed_and_polish
+    from gear_optimizer.gpu.exact_search import eval_seed_and_polish
 
     return eval_seed_and_polish(inputs, centers, get_gpu_executor().abort_requested, on_submitted=on_submitted)
 
@@ -42,7 +42,7 @@ def _gpu_voronoi_scan(
 ):
     """On the GPU owner thread: contention-free Base Voronoi + 8x8 sub-box scan."""
     from gear_optimizer.gpu.executor import get_gpu_executor
-    from gear_optimizer.gpu.ga import voronoi_scan
+    from gear_optimizer.gpu.exact_search import voronoi_scan
 
     return voronoi_scan(surfaces, relief, vertices, box, params, get_gpu_executor().abort_requested)
 
@@ -56,7 +56,7 @@ def _gpu_pincer_scan(
 ):
     """On the GPU owner thread: exact point-wise FG Pincer Voronoi + 8x8 sub-box scan."""
     from gear_optimizer.gpu.executor import get_gpu_executor
-    from gear_optimizer.gpu.ga import voronoi_pincer_scan
+    from gear_optimizer.gpu.exact_search import voronoi_pincer_scan
 
     return voronoi_pincer_scan(timeline_ctx, surfaces, dual_tables, box, params, get_gpu_executor().abort_requested)
 
@@ -95,7 +95,7 @@ def _gpu_eval_fg_batch(
     )
 
 
-def run_ga(song: Any, executor: Any) -> tuple:
+def run_exact_search(song: Any, executor: Any) -> tuple:
     """Solve a prepared song's Base and FG boards via capless GPU Exact Voronoi + Pincer Branch-and-Cut,
     overlapping FG bundle loading with the fused GPU seed+polish pass."""
     from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
@@ -159,11 +159,11 @@ def run_ga(song: Any, executor: Any) -> tuple:
     )
 
 
-def finish_song(song: Any, ga_result: Any) -> SongSolve:
+def finish_song(song: Any, search_result: Any) -> SongSolve:
     """The SongSolve of a song from its search result (no GPU work)."""
     from gear_optimizer.pipeline.fg import finish_fg
 
-    return finish_fg(song, ga_result)
+    return finish_fg(song, search_result)
 
 
 def solve_song(task: SongTask, executor: Any) -> SongSolve:
@@ -171,4 +171,4 @@ def solve_song(task: SongTask, executor: Any) -> SongSolve:
     from gear_optimizer.pipeline.prepare import prepare_native_song
 
     song = prepare_native_song(task)
-    return finish_song(song, run_ga(song, executor))
+    return finish_song(song, run_exact_search(song, executor))

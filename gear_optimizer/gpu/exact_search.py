@@ -17,7 +17,7 @@ from gear_optimizer.frontier.timeline_producer import GRID_SIZE
 from gear_optimizer.frontier.types import SurfacePool
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_keys
-from gear_optimizer.solver.genetic_pipeline import GaInputs
+from gear_optimizer.solver.search_inputs import SearchInputs
 from gear_optimizer.solver.timing_envelope import TimedSong
 
 from . import device, fg_scoring, fields, kernels
@@ -44,7 +44,7 @@ _DUMMY_I32_2D = np.zeros((1, 1), dtype=np.int32)
 _NO_TIMING_CELLS = np.empty((0, 8), dtype=np.int32)
 
 
-def _prepare_eval_device(inputs: GaInputs, payload: Any) -> tuple[Any, tuple[object]]:
+def _prepare_eval_device(inputs: SearchInputs, payload: Any) -> tuple[Any, tuple[object]]:
     device.ensure_ready()
     if payload is not None:
         device.upload_timeline(None if inputs.timed_song is None else inputs.timed_song.timeline_key, payload)
@@ -53,7 +53,7 @@ def _prepare_eval_device(inputs: GaInputs, payload: Any) -> tuple[Any, tuple[obj
 
 
 def _eval_genomes(
-    inputs: GaInputs,
+    inputs: SearchInputs,
     genomes: np.ndarray,
     payload: Any,
     check: Callable[[str], None],
@@ -78,7 +78,7 @@ def _eval_genomes(
 
 
 def _eval_seed_and_polish(
-    inputs: GaInputs,
+    inputs: SearchInputs,
     centers: np.ndarray,
     payload: Any,
     check: Callable[[str], None],
@@ -119,7 +119,7 @@ def _eval_seed_and_polish(
 
 
 def _run_with_timeline(
-    inputs: GaInputs, abort_requested: Callable[[], bool], run_fn: Callable[[Any, Callable[[str], None]], Any]
+    inputs: SearchInputs, abort_requested: Callable[[], bool], run_fn: Callable[[Any, Callable[[str], None]], Any]
 ) -> Any:
     def check(where: str) -> None:
         if abort_requested():
@@ -138,7 +138,7 @@ def _run_with_timeline(
 
 
 def eval_genomes(
-    inputs: GaInputs,
+    inputs: SearchInputs,
     genomes: np.ndarray,
     abort_requested: Callable[[], bool],
     *,
@@ -153,7 +153,7 @@ def eval_genomes(
 
 
 def eval_seed_and_polish(
-    inputs: GaInputs,
+    inputs: SearchInputs,
     centers: np.ndarray,
     abort_requested: Callable[[], bool],
     *,
@@ -376,7 +376,7 @@ def _warmup_song() -> TimedSong:
     """A synthetic 48-note song whose Perfect envelopes are the chart itself."""
     timestamps = np.linspace(0.0, 18.0, 48, dtype=np.float32)
     chart = Chart(
-        header={"Song Name": "__ga_warmup__", "Difficulty": "Warmup", "Primary Color": "Rush", "Secondary Color": "Flow"},
+        header={"Song Name": "__exact_search_warmup__", "Difficulty": "Warmup", "Primary Color": "Rush", "Secondary Color": "Flow"},
         timestamps=timestamps,
         note_types=np.zeros((timestamps.shape[0],), dtype=np.int16),
         lanes=np.arange(timestamps.shape[0], dtype=np.int32) % 4,
@@ -399,7 +399,7 @@ def warmup() -> None:
     slot_count = np.full(MAX_SLOTS, 3, dtype=np.int32)
     base_fixed = np.zeros(fields.ITEM_STAT_DIM, dtype=np.int32)
     color_flags = build_color_flags("Rush", "Flow", "Rush")
-    inputs = GaInputs(
+    inputs = SearchInputs(
         timed_song=song,
         curves=curves,
         color_flags=color_flags,

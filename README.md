@@ -28,7 +28,7 @@ It runs from the command line over a queue of charts or as an HTTP service, and 
 
 | Stage | Method | Guarantee |
 |---|---|---|
-| Gear and Mini search | Multi-start genetic search on the GPU (Taichi on Vulkan) | Heuristic: bounded by its search budget, no optimality proof |
+| Gear and Mini search | Voronoi Branch-and-Cut with GPU bounds and scoring (Taichi on Vulkan) | Exact for the eligible item pools and modeled scoring surfaces |
 | Fever timing | Non-dominated frontier of the reachable timelines | Exact |
 | Force Greats | Frontier of reachable response surfaces under lane, chart-order and timing limits | Exact |
 | Gems | Bounded search over the frontier surfaces a loadout reaches | Exact for that loadout |
@@ -116,7 +116,7 @@ flowchart LR
     A["Chart and catalog data"] --> B["Song preparation"]
     B --> C["Exact fever-timing frontier"]
     B --> D["Exact Force Great frontier"]
-    C --> E["GPU genetic search"]
+    C --> E["Exact gear and Mini search"]
     D --> E
     E --> F["Force Great gems and exact replay"]
     F --> G["Base leaderboard"]
@@ -128,10 +128,9 @@ flowchart LR
 1. **Prepare.** Read the chart, gear, Mini and stat data, and materialize song-specific state such as Mini Ascension.
 2. **Frontiers.** Load or build the fever-timing and Force Great frontiers: every non-dominated way to play the chart,
    cached per chart and rebuilt only when the logic that produced them changes.
-3. **Search.** The genetic search runs on one GPU thread; its loadouts read the frontiers to score whole builds, each
-   with its best gems and its exact score.
-4. **Finish.** An exact CPU search places the loadouts' Force Great gems, an exact replay confirms every score, and the
-   winners go to the Base and Force Great leaderboards. A stored build keeps the replay witness that proves it is
+3. **Search.** CPU branch-and-cut traverses the item pools using GPU bounds and gem scoring. Force Great eligibility
+   requires its score to exceed Base for the same loadout.
+4. **Finish.** Exact replay confirms each stored score, and the winners go to the Base and Force Great leaderboards. A stored build keeps the replay witness that proves it is
    playable, which later turns into a note-by-note plan.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) has the full flow, and [`docs/math/`](docs/math/) has the mathematics.
@@ -144,9 +143,9 @@ RoBeats-Calculator-Engine/
 ├── config.ini                # Chart and queue selection
 ├── gear_optimizer/
 │   ├── pipeline/             # A solve end to end: queue, preparation, search, Force Greats, storing
-│   ├── solver/               # Search and exact scoring: GA pipeline, gem search, timing envelope, score tables
+│   ├── solver/               # Search and exact scoring: branch-and-cut, gem search, timing envelope, score tables
 │   ├── frontier/             # Exact timing and Force Great frontiers and their caches (CPU, Numba)
-│   ├── gpu/                  # Everything Taichi: fields, kernels, the genetic search and the GPU's owner thread
+│   ├── gpu/                  # Everything Taichi: fields, kernels, batch scoring, scans and the GPU's owner thread
 │   ├── reverse/              # Score reverse-lookup: from a shown score to the set behind it, or why there is none
 │   ├── trace/                # Stored builds to playable note plans, and their physical replay checks
 │   ├── store/                # The results database: schema, boards, reads and writes

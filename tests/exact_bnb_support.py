@@ -21,8 +21,8 @@ from gear_optimizer.solver.exact_bnb import (
     _SUB_SIDE,
 )
 from gear_optimizer.solver.exact_dual import _PINCER_K_MAX
-from gear_optimizer.solver.ga_selection import select_top_effective
-from gear_optimizer.solver.genetic_pipeline import GaInputs
+from gear_optimizer.solver.loadout_selection import select_top_effective
+from gear_optimizer.solver.search_inputs import SearchInputs
 
 
 @jit(nopython=True, cache=True)
@@ -438,7 +438,7 @@ def cpu_voronoi_scanner(curves: StatCurves) -> VoronoiScanner:
 def cpu_voronoi_pincer_scanner(
     curves: StatCurves, payload: TimelineFrontierGridPayload, *, trace: list[np.ndarray] | None = None
 ) -> PincerScanner:
-    """Reference CPU FG Pincer scanner matching `gpu.ga.voronoi_pincer_scan` for GPU-free soundness & parity tests."""
+    """Reference CPU FG Pincer scanner matching `gpu.exact_search.voronoi_pincer_scan` for GPU-free soundness & parity tests."""
     multipliers = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
     used = int(payload.frontier_pool_used)
     dp_pack = _build_cpu_pincer_base_dp(
@@ -479,7 +479,7 @@ def cpu_voronoi_pincer_scanner(
 
 
 def cpu_seed_and_polish(
-    inputs: GaInputs, evaluate: BatchEvaluator, gear_rank: np.ndarray, mini_sig: np.ndarray, limit: int
+    inputs: SearchInputs, evaluate: BatchEvaluator, gear_rank: np.ndarray, mini_sig: np.ndarray, limit: int
 ) -> SeedPolishEvaluator:
     """Reference CPU 2-wave 1-swap seeder matching GPU `eval_seed_and_polish` for GPU-free unit tests."""
 

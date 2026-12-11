@@ -16,7 +16,7 @@ own copy of this file, so a commit that moves engine code moves the imports here
 production: every process gets its own HOME, database and bin.
 
 Speed: one solve pass in a fresh process, priced in wall time, CPU seconds of all its threads and instructions retired
-(macOS). Instructions barely move with machine load, so they carry the speed verdict; GPU time shows only in the GA
+(macOS). Instructions barely move with machine load, so they carry the speed verdict; GPU time shows only in the Base search
 stage's wall time, so run `ab` for that.
 """
 
@@ -180,7 +180,7 @@ def profile(run: Path) -> None:
     with clock("warmup"):  # numba's and the kernels' first load belongs to no song
         solve.solve_song(tasks[0], executor)
     clock.priced(prepare, "prepare_native_song", "prepare")
-    clock.priced(solve, "run_ga", "ga")
+    clock.priced(solve, "run_exact_search", "ga")
     clock.priced(fg, "fg_turn", "fg")
     clock.priced(solve, "finish_song", "finish")
     conn = schema.connect(paths.database, write=True)

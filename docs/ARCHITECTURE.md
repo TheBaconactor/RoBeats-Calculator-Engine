@@ -34,7 +34,7 @@ flowchart TD
     F --> G["Startup CPU work: timeline and FG frontier caches"]
     G --> I["pipeline.workers.solve_queue: one process per worker"]
     I --> J["Song preparation"]
-    J --> K["GA (one of the run's GPU processes), then the FG turn"]
+    J --> K["Exact Base search (one of the run's GPU processes), then the FG turn"]
     K --> L["Decode and host-only exact FG materialization"]
     L --> N["Canonicalization (pipeline.storing)"]
     N --> O["Atomic SQLite persistence"]
@@ -57,7 +57,7 @@ initialized on the process's main thread on macOS) and run the workers' GAs.
 
 `gear_optimizer/pipeline/workers.py` solves the queue on `Workers` processes
 (config.ini). Each worker takes the next task from a shared queue, solves it
-(`pipeline/solve.py`: preparation, the GA on whichever of the run's GPU
+(`pipeline/solve.py`: preparation, the exact Base search on whichever of the run's GPU
 processes takes it first, the FG turn and the host-only finish) and stores it
 (`pipeline/storing.py`), the path the service's persistent worker takes for one
 request with its own GPU executor. A Taichi runtime commits ~1.3 GiB up front on
@@ -70,7 +70,7 @@ lost GPU.
 
 ```mermaid
 flowchart LR
-    A["Worker: song preparation"] --> B["A GPU process: the GA"]
+    A["Worker: song preparation"] --> B["A GPU process: exact Base search"]
     B --> C["Worker: FG turn, decode, FG planning, host-only FG materialization"]
     C --> D["Worker: canonicalize and store"]
     D --> E[("SQLite")]
@@ -85,10 +85,10 @@ The main execution owners are:
   `pipeline/prepare.py` for its preparation;
 - `gear_optimizer/solver/exact_bnb.py` and `gear_optimizer/solver/exact_dual.py`
   for the capless Exact Voronoi + Pincer Branch-and-Cut solver (Base and Force
-  Greats), `gear_optimizer/gpu/ga.py` and `gear_optimizer/gpu/fg_scoring.py` for
+  Greats), `gear_optimizer/gpu/exact_search.py` and `gear_optimizer/gpu/fg_scoring.py` for
   its GPU operations (exact Base and FG batch scoring, fused 3-wave 1-swap
   seeding/polish, Base Voronoi scan, and FG point-wise Pincer scan), and
-  `gear_optimizer/solver/ga_selection.py` for effective-loadout selection;
+  `gear_optimizer/solver/loadout_selection.py` for effective-loadout selection;
 - `gear_optimizer/pipeline/fg.py` for Force Great preparation, planning and
   results;
 - `gear_optimizer/pipeline/storing.py` for storing a solved song;
@@ -106,9 +106,8 @@ thread; it never initializes or accesses the GPU.
   exact-cell reachable FG surfaces and computes 5-price Base and 10-price
   gem-capped FG dual bounds; `gear_optimizer/solver/exact_bnb.py` runs capless
   hierarchical Branch-and-Cut + resumable chunked DFS;
-  `gear_optimizer/solver/genetic_pipeline.py` holds `GaInputs` and the 1-swap
-  helper.
-- `gear_optimizer/gpu/ga.py` and `gear_optimizer/gpu/fg_scoring.py` execute
+  `gear_optimizer/solver/search_inputs.py` holds `SearchInputs`.
+- `gear_optimizer/gpu/exact_search.py` and `gear_optimizer/gpu/fg_scoring.py` execute
   exact Base and FG batch gem scoring, fused 3-wave 1-swap seeding/polish, Base
   Voronoi + 8x8 sub-box scanning, and FG point-wise Pincer scanning on the GPU;
   `gear_optimizer/gpu/device.py` holds a process's GPU state, song uploads, and
@@ -153,10 +152,10 @@ change a result. A missing or incompatible exact surface is an error.
 ## Canonicalization and persistence
 
 `gear_optimizer/pipeline/storing.py` stores a solved song in the worker that
-solved it. The song arrives as a `SongSolve` (`pipeline/results.py`: the GA
+solved it. The song arrives as a `SongSolve` (`pipeline/results.py`: the Base search
 surface and the Force Great results the FG stage published);
 `pipeline/canonical.py` turns it into store rows (exact replays, which must
-give the GA's scores, identity and stats, each computed once) and
+give the Base search's scores, identity and stats, each computed once) and
 `store_solve` merges them with `store.db.store_results()` and prints what the
 database holds. Every Force
 Great result the FG stage evaluated stays attached to its loadout with its

@@ -83,7 +83,13 @@ def test_targeted_nonmatching_mini_survives_initial_pool_filter():
 
 
 @pytest.mark.parametrize("eligible_count", [0, 1, 2])
-def test_pool_rejects_fewer_than_three_eligible_minis_after_custom_exclusions(eligible_count):
+def test_song_preparation_rejects_invalid_pools_before_timeline_preparation(eligible_count, monkeypatch):
+    from gear_optimizer.domain.jobs import SharedRunContext, SongTask
+    from gear_optimizer.frontier import timeline_cache
+    from gear_optimizer.gamedata import stat_curves
+    from gear_optimizer.pipeline import prepare
+    from tests.songs_support import make_chart
+
     eligible = [make_mini(f"Rush Mini {i}", Rush=50) for i in range(3)]
     off_color = [make_mini(f"Chill Mini {i}", Chill=50) for i in range(3)]
     catalog = Catalog({}, {mini.name: mini for mini in eligible + off_color}, {})
@@ -91,9 +97,15 @@ def test_pool_rejects_fewer_than_three_eligible_minis_after_custom_exclusions(el
         "customGear": [], "customMinis": [], "excludeGear": [],
         "excludeMinis": [mini.name for mini in eligible[eligible_count:]],
     })
-    minis = song_minis(catalog.minis.values(), TARGET_SONG, "Rush", "Flow")
+    chart = make_chart([1.0], name=TARGET_SONG)
+    context = SharedRunContext(curves=stat_curves(), gears=catalog.gears, minis=catalog.minis)
+    task = SongTask("<memory>", chart.name, "precise", context, chart=chart)
+    monkeypatch.setattr(
+        timeline_cache, "build_or_load_timeline_frontier_payload",
+        lambda *_: pytest.fail("Invalid item pools must fail before timeline preparation"),
+    )
     with pytest.raises(ValueError, match="At least three eligible minis are required"):
-        initialize_pools(catalog.gears, minis, "Rush", [], s_color="Flow")
+        prepare.prepare_native_song(task)
 
 
 def test_real_export_8_bit_alien_flagged_song_gets_base_pp_and_elemental_bonus():

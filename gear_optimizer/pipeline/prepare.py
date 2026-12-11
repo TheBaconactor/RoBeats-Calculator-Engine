@@ -1,5 +1,5 @@
 """A queue task prepared into a NativeSong: its item pools, registry, timeline frontier payload and GPU inputs (cached
-per song colors and catalog). The FG scoring bundle loads during the GA (pipeline.solve.run_ga)."""
+per song colors and catalog). The FG scoring bundle loads during the Base search (pipeline.solve.run_exact_search)."""
 
 from __future__ import annotations
 
@@ -21,11 +21,11 @@ from gear_optimizer.pipeline.song import (
 )
 from gear_optimizer.solver.base_stats import build_stats_array
 from gear_optimizer.solver.ftff_combos import FtffShortlist, ftff_shortlist, reachable_ftff_keys
-from gear_optimizer.solver.ga_selection import effective_tables
+from gear_optimizer.solver.loadout_selection import effective_tables
 from gear_optimizer.solver.item_registry import ItemRegistry
 from gear_optimizer.solver.song_preparation import build_prepared_song_core
 
-# Per pool key (_ga_registry): the item registry, its GPU arrays, the FG effective-loadout tables, and the reachable
+# Per pool key (_pool_registry): the item registry, its GPU arrays, the FG effective-loadout tables, and the reachable
 # pre-gem (FT, FF) keys. Bounded: a long-lived worker adds one key per custom pool; the least recently used goes first.
 _PREP_CACHE_MAX = 32
 _PREP_CACHE: "OrderedDict[tuple, tuple[ItemRegistry, dict, tuple[np.ndarray, np.ndarray], np.ndarray]]" = OrderedDict()
@@ -52,7 +52,7 @@ def _catalog_digest(gears_digest: bytes, song_minis) -> str:
 _SLOTS = ("Hat", "Neck", "Face", "Shirt", "Back", "Pants")
 
 
-def _ga_registry(gears, song_minis, primary: str, secondary: str, base_fixed_stats: np.ndarray):
+def _pool_registry(gears, song_minis, primary: str, secondary: str, base_fixed_stats: np.ndarray):
     """The song's item registry, GPU arrays, effective-loadout tables (gear name rank, mini signature id),
     reachable pre-gem (FT, FF) keys, and content-derived pool key."""
     from gear_optimizer.pipeline.pools import initialize_pools
@@ -90,11 +90,11 @@ def prepare_native_song(task: SongTask) -> NativeSong:
     fg_bundle_key, fg_prefetch = prefetch_response_frontier_bundle(timed_song, context.curves)
     primary, secondary = timed_song.chart.primary, timed_song.chart.secondary
     base_fixed_stats = np.asarray(build_stats_array(core.fixed_stats), dtype=np.int32)
-    registry, gpu_data, (fg_gear_name_rank, fg_mini_sig_id), reach, pool_key = _ga_registry(
+    registry, gpu_data, (fg_gear_name_rank, fg_mini_sig_id), reach, pool_key = _pool_registry(
         context.gears, core.minis, primary, secondary, base_fixed_stats
     )
     color_flags = build_color_flags(primary, secondary, primary)
-    # The timeline frontier payload is hydrated here (host side, no Taichi), so the GPU owner's upload at the GA turn hits
+    # The timeline frontier payload is hydrated here (host side, no Taichi), so the GPU owner's upload during the Base search hits
     # memory; a payload the startup cache lacks is built and persisted here, off the owner.
     frontier_load = build_or_load_timeline_frontier_payload(timed_song, context.curves)
     payload = frontier_load.payload
