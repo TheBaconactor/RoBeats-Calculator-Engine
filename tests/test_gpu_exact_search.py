@@ -114,6 +114,21 @@ def test_voronoi_scan_bounds_cpu_reference_on_base(monkeypatch):
     assert np.all(gb_mn[active_b] <= cb_mn[active_b])
 
 
+def test_base_voronoi_ties_choose_first_point_across_workers_and_chunks(monkeypatch):
+    n_u = 600
+    eff = np.tile([0.0, 0.0, 0.0, 100.0], (n_u, 1))
+    mm = np.zeros((n_u, 4), dtype=np.int32)
+    relief = np.zeros((n_u, 1))
+    dual = np.array([1000.0]), np.zeros((1, 5))
+    box, params = (10, 20, 30, 40), (10_000.0, True)
+    scan = exact_search.voronoi_scan
+    for chunk_size in (513, n_u):
+        monkeypatch.setattr(exact_search, "MAX_VORONOI_SURFACES", chunk_size)
+        slack, witness, _, _, _ = scan((eff, mm), relief, dual, box, params, lambda: False)
+        assert slack[0, 0] > 0
+        np.testing.assert_array_equal(witness, [[0, 10, 30]])
+
+
 def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     """GPU `voronoi_pincer_scan` must soundly upper-bound CPU `cpu_voronoi_pincer_scanner` across chunks."""
     from gear_optimizer.frontier.timeline_cache import build_timeline_payload
@@ -186,6 +201,17 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     _s4_sl, _s4_wpt, _s4_wpre, _s4_wk, _s4_cp, _s4_pmn, g4_box, g4_alive, g4_subs = exact_search.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params_s4, lambda: False
     )
+    # Changing chunk boundaries must not change the winning point or its paired caps.
+    monkeypatch.setattr(exact_search, "MAX_PINCER_SURFACES", n_u)
+    for scan_params, previous in (
+        (params, (_gwpt, _gwpre, _gwk)), (params_s4, (_s4_wpt, _s4_wpre, _s4_wk)),
+    ):
+        again = exact_search.voronoi_pincer_scan(
+            (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f),
+            box, scan_params, lambda: False,
+        )
+        for actual, expected in zip(again[1:4], previous, strict=True):
+            np.testing.assert_array_equal(actual, expected)
     assert g4_subs is None
     assert np.all(g4_alive[c_alive]), "coarse stride=4 tile compaction must never drop a CPU-surviving surface"
     assert g4_box[0] <= c_box[0] and g4_box[1] >= c_box[1]
@@ -753,3 +779,10 @@ def test_gpu_extract_fg_pincer_bounds_cpu_reference(tmp_path):
     cpu_cells = {(int(r[0]), int(r[2])) for r in c_mm.tolist()}
     assert cpu_cells <= gpu_cells
     assert g_eff.shape[0] >= c_eff.shape[0]
+    timing_keys = g_mm[:, 0] * fields.GRID_SIZE + g_mm[:, 2]
+    assert np.all(timing_keys[1:] >= timing_keys[:-1])
+    again = fg_scoring.extract_fg_pincer_gpu(
+        frontiers, inputs.ftff_shortlist, notes, boxes, (values, prices), fg_params, lambda: False
+    )
+    for actual, expected in zip(again[:3], (g_eff, g_grt, g_mm), strict=True):
+        np.testing.assert_array_equal(actual, expected)

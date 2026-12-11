@@ -23,6 +23,8 @@ GA_RESULT_COLS = 7  # score, FT, FF, PP, CM, FM and element gems
 MAX_VORONOI_SURFACES = 16384
 MAX_PINCER_SURFACES = 131072
 MAX_VORONOI_VERTICES = 32
+VORONOI_WORKERS = 32768
+VORONOI_REDUCERS = 128
 VORONOI_SUB_SIDE = 8
 VORONOI_SUB_BINS = VORONOI_SUB_SIDE * VORONOI_SUB_SIDE
 VORONOI_SLACK_SCALE = 1000.0
@@ -138,10 +140,9 @@ _FIELDS = {
     "vor_su_k_win": (ti.f32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1), 4),
     "vor_su_k_a": (ti.i32, (GRID_SIZE, GRID_SIZE, VORONOI_PINCER_K + 1)),
     "vor_v_sl": (ti.i32, (MAX_VORONOI_VERTICES, MAX_VORONOI_VERTICES)),
-    "vor_v_wsl": (ti.i32, MAX_VORONOI_VERTICES),
-    "vor_v_wpt": (ti.i32, MAX_VORONOI_VERTICES, 3),
-    "vor_v_wpre": (ti.i32, MAX_VORONOI_VERTICES, 2),
-    "vor_v_wk": (ti.i32, MAX_VORONOI_VERTICES, 2),
+    "vor_worker_point": (ti.i32, (MAX_VORONOI_VERTICES, VORONOI_WORKERS), 4),  # slack, surface, CM, FM
+    "vor_witness_partial": (ti.i32, (MAX_VORONOI_VERTICES, VORONOI_REDUCERS)),
+    "vor_worker_caps": (ti.i32, (MAX_VORONOI_VERTICES, VORONOI_WORKERS), 4),  # pre-FT, pre-FF, element cap, free cap
     "vor_v_cp": (ti.i32, (MAX_VORONOI_VERTICES, 5)),
     "vor_box": (ti.i32, 4),
     "vor_b_sl": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, MAX_VORONOI_VERTICES)),

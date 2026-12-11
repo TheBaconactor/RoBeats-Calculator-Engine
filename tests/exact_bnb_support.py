@@ -72,6 +72,7 @@ def _cpu_voronoi_ref(eff_arr, mm_arr, relief, dual_vp, multipliers, box, scan_cf
                     continue
                 bx[0], bx[1] = min(bx[0], cm), max(bx[1], cm)
                 bx[2], bx[3] = min(bx[2], fm), max(bx[3], fm)
+                # Traversal is lexicographic in (surface, CM, FM); retain the first tied witness.
                 if b_min - req > v_sl[m_star, m_star]:
                     v_wpt[m_star, 0], v_wpt[m_star, 1], v_wpt[m_star, 2] = u, cm, fm
                 v_cp[m_star, 1], v_cp[m_star, 2] = max(v_cp[m_star, 1], cm), max(v_cp[m_star, 2], fm)
@@ -384,6 +385,7 @@ def _cpu_pincer_ref(
                 alive[u] = True
                 bx[0], bx[1] = min(bx[0], cm), max(bx[1], cm)
                 bx[2], bx[3] = min(bx[2], fm), max(bx[3], fm)
+                # Traversal is lexicographic in (surface, CM, FM); retain the first tied witness.
                 if b_min - req > v_sl[m_star, m_star]:
                     v_wpt[m_star, 0], v_wpt[m_star, 1], v_wpt[m_star, 2] = u, cm, fm
                     v_wpre[m_star, 0], v_wpre[m_star, 1] = pre_ft, pre_ff

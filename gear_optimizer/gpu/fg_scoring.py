@@ -490,7 +490,7 @@ def extract_fg_pincer_kernel(
                 if u < spec.out_cap:
                     eff_out[u, 0], eff_out[u, 1], eff_out[u, 2], eff_out[u, 3] = ae, ee, fe, ge
                     grt_out[u, 0], grt_out[u, 1], grt_out[u, 2], grt_out[u, 3] = ag, eg, fg, gg
-                    mm_out[u, 0], mm_out[u, 1], mm_out[u, 2], mm_out[u, 3] = ft, ft, ff, ff
+                    mm_out[u, 0], mm_out[u, 1], mm_out[u, 2], mm_out[u, 3] = ft, r, ff, ff
             r += 16
         if loc_c1 >= 0:
             if loc_c0 < fields.vor_box[0]:
@@ -1243,7 +1243,10 @@ def extract_fg_pincer_gpu(
         read_fg_ext_surfaces_kernel(
             n_ext, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, eff_np, grt_np, mm_np
         )
-        return eff_np, grt_np, mm_np, (int(meta[1]), int(meta[2]), int(meta[3]), int(meta[4]))
+        # Atomic append order depends on GPU scheduling. Restore the source order before assigning witness indices.
+        order = np.lexsort((mm_np[:, 1], mm_np[:, 2], mm_np[:, 0]))
+        mm_np[:, 1] = mm_np[:, 0]
+        return eff_np[order], grt_np[order], mm_np[order], (int(meta[1]), int(meta[2]), int(meta[3]), int(meta[4]))
 
     return device.with_vulkan_retry(run)
 
