@@ -29,17 +29,17 @@ def test_ga_registry_reuses_a_pool_key_and_evicts_the_least_recently_used():
     prepare._PREP_CACHE.clear()
 
 
-def test_in_place_gear_catalog_mutations_invalidate_digest_and_pruned_pools():
+def test_in_place_gear_catalog_mutations_invalidate_digest_and_pool_caches():
     from dataclasses import replace
     from gear_optimizer.pipeline import pools
 
     prepare._PREP_CACHE.clear()
-    pools._PRUNED_GEAR_POOL_CACHE.clear()
+    pools._GEAR_POOL_CACHE.clear()
     fixed = np.zeros(10, dtype=np.int32)
     gears = _catalog(0)
 
     reg0, gpu0, *_rest, key0 = prepare._pool_registry(gears, MINIS, "Vibe", "Flow", fixed)
-    # Replacing an item in place on the same dict object must not hit stale digest or pruned pool caches.
+    # Replacing an item in place on the same dict object must not hit stale digest or pool caches.
     gears["Hat 0"] = make_gear("Hat 0", "Hat", Vibe=95)
     reg1, gpu1, *_rest, key1 = prepare._pool_registry(gears, MINIS, "Vibe", "Flow", fixed)
     assert key1 != key0 and reg1 is not reg0
@@ -58,4 +58,4 @@ def test_in_place_gear_catalog_mutations_invalidate_digest_and_pruned_pools():
     assert reg3.id_to_item[reg3.slot_start[0]].perfect_time == 12
 
     prepare._PREP_CACHE.clear()
-    pools._PRUNED_GEAR_POOL_CACHE.clear()
+    pools._GEAR_POOL_CACHE.clear()

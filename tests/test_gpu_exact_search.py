@@ -262,6 +262,22 @@ def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():
     assert int(fields.ga_search_count[0]) == 0
 
 
+def test_a_floored_evaluation_does_not_populate_the_base_memo():
+    inputs = search_inputs()
+    genome = sample_genomes(inputs, n=1, seed=17)
+    expected = exact_search.eval_genomes(inputs, genome, lambda: False, min_floor=0)
+    fields.ga_eval_cache_results.fill(0)
+
+    floor = int(expected[0][0, 0]) + 1
+    floored = exact_search.eval_genomes(inputs, genome, lambda: False, min_floor=floor)
+    assert 0 <= int(floored[0][0, 0]) < floor
+
+    after = exact_search.eval_genomes(inputs, genome, lambda: False, min_floor=0)
+    np.testing.assert_array_equal(after[0], expected[0])
+    np.testing.assert_array_equal(after[1], expected[1])
+    assert int(fields.ga_search_count[0]) > 0
+
+
 @ti.kernel
 def _find_representatives(n_genomes: ti.i32):
     """The test harness's representative pass: the production stages of evaluate_kernel, on stats the test uploaded."""
@@ -273,7 +289,7 @@ def _find_representatives(n_genomes: ti.i32):
 
 @ti.kernel
 def _scatter_results(n_genomes: ti.i32):
-    kernels._scatter_results(n_genomes)
+    kernels._scatter_results(n_genomes, 0)
 
 
 def _prepare_memo(stats):

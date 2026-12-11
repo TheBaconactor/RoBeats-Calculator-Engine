@@ -4,10 +4,14 @@ tries and keeps no FG result."""
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
 from gear_optimizer.pipeline.fg import FG_PLAN_TRIES, best_fg_results
+from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
+from gear_optimizer.solver.item_registry import ItemRegistry
+from gear_optimizer.solver.loadout_selection import LoadoutSelection
 from gear_optimizer.trace.reconstruct import UnplayableTrace
 
 
@@ -89,7 +93,6 @@ def test_finish_fg_skips_non_winning_meta_loadouts(monkeypatch):
 
     monkeypatch.setattr(fg_stage, "_selected_surface", lambda _song, _sel, _rows: surface_rows)
     monkeypatch.setattr(fg_stage, "fg_solve_result", lambda *, score_row, **_kw: score_row)
-    monkeypatch.setattr(fg_stage, "release_fg_response_song_memory", lambda _k: None)
     materialized: list[int] = []
 
     def fake_materialize(**kw):
@@ -113,6 +116,104 @@ def test_finish_fg_skips_non_winning_meta_loadouts(monkeypatch):
         gpu_inputs=gpu_inputs, config=SimpleNamespace(db_key="Song"),
         runtime=SimpleNamespace(fg=SimpleNamespace(fg_response_scoring_bundle=SimpleNamespace(cache_key="k"))),
     )
-    solved = fg_stage.finish_fg(song, (None, fg_rows))
+    solved = fg_stage.finish_fg(song, fg_stage.FgCandidates(None, fg_rows, 0))
     assert materialized == [150_000]
     assert [(idx, fg.score) for idx, fg in solved.fg] == [(n_meta, 150_000)]
+
+
+
+def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch):
+    from gear_optimizer.pipeline import fg as fg_stage
+    from gear_optimizer.frontier import fg_cache
+    from gear_optimizer.pipeline.solve import finish_song
+    from tests.items_support import make_gear, make_song_mini
+
+    slots = ["Hat", "Neck", "Face", "Shirt", "Back", "Pants"]
+    gear_pool = {slot: [] for slot in slots}
+    for i in range(LOADOUTS_PER_SONG_LIMIT + 52):
+        gear_pool["Hat"].append(make_gear(f"Hat {i:03d}", slot="Hat", **{"Perfect Points": i + 1}))
+    for slot in slots[1:]:
+        gear_pool[slot].append(make_gear(f"{slot} Gear", slot=slot))
+    minis = [make_song_mini(f"Mini {i}", **{"Perfect Points": i + 1, "Rush": i + 1}) for i in range(3)]
+    registry = ItemRegistry(gear_pool, minis, slots)
+    arrays = registry.to_gpu_arrays()
+    other_ids = [registry.item_to_id[(i, f"{slot} Gear")] for i, slot in enumerate(slots[1:], start=1)]
+    mini_ids = [registry.item_to_id[(6, mini.name)] for mini in minis]
+
+    genomes, base_scores = [], []
+    for i in range(LOADOUTS_PER_SONG_LIMIT + 52):
+        hat_id = registry.item_to_id[(0, f"Hat {i:03d}")]
+        genomes.append((hat_id, *other_ids, *mini_ids))
+        base_scores.append(200_000 + i if i < LOADOUTS_PER_SONG_LIMIT else 100_000 + i - LOADOUTS_PER_SONG_LIMIT)
+    genomes = np.asarray(genomes, dtype=np.int32)
+    base_scores = np.asarray(base_scores, dtype=np.int32)
+    results = np.zeros((len(genomes), 7), dtype=np.int32)
+    results[:, 0] = base_scores
+    selection = LoadoutSelection(
+        int(base_scores[0]), genomes[0], results[0], base_scores, genomes, results,
+        np.zeros((len(genomes), 7), dtype=np.int32),
+    )
+
+    fixed = np.zeros(10, dtype=np.int32)
+    fg_rows = {}
+    for i, (genome, base_score) in enumerate(zip(genomes, base_scores, strict=True)):
+        totals = loadout_totals(build_stats_dict(fixed + arrays["item_stats"][genome].sum(axis=0)), "Rush", "Chill")
+        fg_score = int(base_score) if i < LOADOUTS_PER_SONG_LIMIT else 150_000 + i - LOADOUTS_PER_SONG_LIMIT
+        fg_rows[tuple(totals)] = SimpleNamespace(best_score=fg_score, surface=(fg_score,), inner_row=(fg_score,))
+
+    monkeypatch.setattr(fg_stage, "fg_solve_result", lambda *, score_row, **_kw: score_row)
+    monkeypatch.setattr(fg_stage, "bundle_without_surface", lambda bundle, exclude: bundle)
+    monkeypatch.setattr(fg_stage, "score_fg_base_components", lambda **_kw: fg_rows)
+    releases = []
+    monkeypatch.setattr(fg_cache, "release_fg_response_song_memory", releases.append)
+    materialized = []
+
+    def fake_materialize(**kw):
+        materialized.append((kw["paired_base_score"], kw["result"].best_score))
+        if kw["paired_base_score"] == 100_051:
+            raise UnplayableTrace("note_graph: exact input order has no legal bounded hit")
+        return {
+            "Score": kw["result"].best_score, "BaseScore": kw["paired_base_score"], "GemCounts": {}, "FT": 0, "FF": 0,
+            "Selected Element": "Rush", "Stats": kw["base_stats"], "response_surface": tuple(range(11)),
+            "ForceGreats": {"final_score": kw["result"].best_score, "frontier_trace": [{"ok": 1}]},
+        }
+
+    monkeypatch.setattr(fg_stage, "materialize_force_payload_from_response_frontier", fake_materialize)
+    timed = SimpleNamespace(
+        mode="precise", chart=SimpleNamespace(name="Song"),
+        fg_inputs=SimpleNamespace(primary_color="Rush", secondary_color="Chill"),
+    )
+    gpu_inputs = SimpleNamespace(
+        timed_song=timed, curves="curves", meta_primary_color="Rush", meta_secondary_color="Chill",
+        item_stats=arrays["item_stats"], base_fixed_stats_arr=fixed,
+        minis_by_name={mini.name: mini for mini in minis}, registry=registry,
+    )
+    song = SimpleNamespace(
+        gpu_inputs=gpu_inputs, config=SimpleNamespace(db_key="Song"),
+        runtime=SimpleNamespace(fg=SimpleNamespace(fg_response_scoring_bundle=SimpleNamespace(cache_key="k"))),
+    )
+
+    # The exact search stopped at 51 FG candidates. The worst candidate it
+    # left out becomes the last playable winner after the best plan drops out.
+    lowest_fg = LOADOUTS_PER_SONG_LIMIT
+    keep = np.arange(len(genomes)) != lowest_fg
+    initial = selection._replace(
+        scores=base_scores[keep], genomes=genomes[keep], results=results[keep],
+        base_stats=selection.base_stats[keep],
+    )
+    expansions = []
+
+    def expand(limit):
+        expansions.append(limit)
+        assert all(base_score != 100_000 for base_score, _ in materialized)
+        assert song.runtime.fg.fg_response_scoring_bundle.cache_key == "k"
+        return fg_stage.FgCandidates(selection, fg_rows, 0)
+
+    solved = finish_song(song, (fg_stage.FgCandidates(initial, fg_rows, 150_001), expand))
+
+    assert expansions == [2 * LOADOUTS_PER_SONG_LIMIT]
+    assert releases == ["k"]
+    assert sum(1 for base_score, _score in materialized if base_score == 100_051) == 2 * FG_PLAN_TRIES
+    assert materialized[-1] == (100_000, 150_000)
+    assert [index for index, _fg in solved.fg] == list(range(51, 2 * LOADOUTS_PER_SONG_LIMIT))
+    assert len(solved.loadouts) == 2 * LOADOUTS_PER_SONG_LIMIT

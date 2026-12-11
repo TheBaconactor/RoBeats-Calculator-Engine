@@ -19,14 +19,18 @@ import numpy as np
 import pytest
 
 from gear_optimizer.core.color_flags import build_color_flags
+from gear_optimizer.data.loadout_equivalence import effective_mini_signature
 from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
 from gear_optimizer.frontier.timeline_cache import build_timeline_payload
 from gear_optimizer.gamedata import stat_curves
+from gear_optimizer.pipeline.pools import initialize_pools
 from gear_optimizer.solver.base_stats import COLOR_TO_STAT_INDEX
 from gear_optimizer.solver.exact_bnb import ExactCallbacks, select_top_effective, solve_base_exact, solve_fg_exact
 from gear_optimizer.solver.fg_scoring import score_fg_base_components
 from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_keys
 from gear_optimizer.solver.gem_search import GemMemo, gem_winners
+from gear_optimizer.solver.item_registry import ItemRegistry
+from gear_optimizer.solver.loadout_selection import effective_tables
 from gear_optimizer.solver.search_inputs import SearchInputs
 from gear_optimizer.solver.scoring.fever_solver import _base_surface_pool
 from tests.exact_bnb_support import (
@@ -36,6 +40,7 @@ from tests.exact_bnb_support import (
     cpu_voronoi_scanner,
 )
 from tests.fg_cache_support import ensure_cache, load_scoring_bundle
+from tests.items_support import make_gear, make_song_mini
 from tests.songs_support import make_song
 
 
@@ -258,6 +263,134 @@ def test_exact_bnb_matches_bruteforce_top_k(seed, primary, secondary, mode, high
     assert submitted_calls == [1]
     got_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(exact.selection.genomes.tolist(), exact.selection.scores.tolist(), strict=True)}
     _assert_ranked_leaderboard_matches(got_by_eff, bf_by_eff, limit)
+
+
+def test_exact_top51_search_matches_unpruned_pool_enumeration(tmp_path):
+    slots = ["Hat", "Neck", "Face", "Shirt", "Back", "Pants"]
+    gears = {}
+    for slot in slots:
+        stats = {"Perfect Points": 15, "Combo Multiplier": 8, "Fever Multiplier": 6, "Rush": 10, "Chill": 5}
+        if slot == "Hat":
+            stats["Fever Time"], stats["Fever Fill Rate"] = 135, 15
+        gears[f"{slot} Gear"] = make_gear(f"{slot} Gear", slot=slot, **stats)
+    weak_hat = dict(gears["Hat Gear"].stats) | {"Perfect Points": 8, "Combo Multiplier": 4, "Fever Multiplier": 3, "Rush": 5, "Chill": 2}
+    gears["Weak Hat"] = make_gear("Weak Hat", slot="Hat", **weak_hat)
+    gears["Third Hat"] = make_gear("Third Hat", slot="Hat", **(weak_hat | {"Perfect Points": 7}))
+    minis = [
+        make_song_mini(
+            f"Mini {k}",
+            **{
+                "Perfect Points": 20 + k, "Combo Multiplier": 10 + k, "Fever Multiplier": 8 + k,
+                "Rush": 20 + k, "Chill": 8 + k,
+            },
+        )
+        for k in range(6)
+    ]
+
+    ts = np.concatenate([np.linspace(0.2, 4.0, 6), np.linspace(4.2, 5.16, 8)])
+    timestamps = tuple(np.round(ts, 3).tolist())
+    song = make_song(timestamps, mode="precise", name="Exact Pool Oracle", difficulty="Hard", primary="Rush", secondary="Chill")
+    curves = stat_curves()
+    payload = build_timeline_payload(song, curves)
+    flags = build_color_flags("Rush", "Chill", "Rush")
+    fixed = np.zeros(10, dtype=np.int32)
+    fixed[0], fixed[COLOR_TO_STAT_INDEX["Rush"]] = 10, 20
+
+    def built_inputs(gear_pool, mini_pool):
+        registry = ItemRegistry(gear_pool, mini_pool, slots)
+        arrays = registry.to_gpu_arrays()
+        inputs = SearchInputs(
+            timed_song=song, curves=curves, color_flags=flags, item_stats=arrays["item_stats"],
+            slot_start=arrays["slot_start"], slot_count=arrays["slot_count"], base_fixed_stats_arr=fixed,
+            ftff_shortlist=ftff_shortlist(
+                payload,
+                reach=reachable_ftff_keys(arrays["item_stats"], arrays["slot_start"], arrays["slot_count"], fixed),
+                color_flags=flags,
+            ),
+        )
+        return inputs, registry, *effective_tables(registry, "Rush", "Chill")
+
+    def named_key(registry, genome):
+        items = registry.decode_genome(genome)
+        return (
+            *sorted(item.name for item in items[:6]),
+            *sorted(effective_mini_signature(item.stats, "Rush", "Chill", "Rush") for item in items[6:9]),
+        )
+
+    def keyed_eligible(genomes, base_scores, base_stats, fg_rows, registry):
+        out = {}
+        for genome, base_score, stats in zip(genomes.tolist(), base_scores.tolist(), base_stats.tolist(), strict=True):
+            winner = fg_rows.get(tuple(stats))
+            if winner is None or int(winner.inner_row[0]) <= int(base_score):
+                continue
+            key = named_key(registry, genome)
+            out[key] = max(int(winner.inner_row[0]), out.get(key, -1))
+        return out
+
+    oracle_pool = {slot: [gears[f"{slot} Gear"]] for slot in slots}
+    oracle_pool["Hat"] += [gears["Weak Hat"], gears["Third Hat"]]
+    oracle_inputs, oracle_registry, oracle_gear_rank, oracle_mini_sig = built_inputs(oracle_pool, minis)
+    production_pool, production_minis = initialize_pools(gears, minis, "Rush", slots, s_color="Chill")
+    production_inputs, production_registry, production_gear_rank, production_mini_sig = built_inputs(production_pool, production_minis)
+    limit = 51
+
+    oracle_evaluate = _cpu_eval_factory(oracle_inputs)
+    all_genomes = _all_legal_genomes(oracle_inputs)
+    assert len(all_genomes) == 60
+    bf_res, bf_stats = oracle_evaluate(all_genomes, 0, None)
+    bf_sel = select_top_effective(all_genomes, bf_res, bf_stats, oracle_gear_rank, oracle_mini_sig, limit)
+    bf_base = {
+        named_key(oracle_registry, genome): int(score)
+        for genome, score in zip(bf_sel.genomes.tolist(), bf_sel.scores.tolist(), strict=True)
+    }
+
+    production_evaluate = _cpu_eval_factory(production_inputs)
+    callbacks = ExactCallbacks(
+        seed_and_polish=cpu_seed_and_polish(production_inputs, production_evaluate, production_gear_rank, production_mini_sig, limit),
+        voronoi_scan=cpu_voronoi_scanner(curves),
+    )
+    exact_base = solve_base_exact(
+        production_inputs, payload, (production_gear_rank, production_mini_sig), production_evaluate, limit=limit, callbacks=callbacks
+    )
+    got_base = {
+        named_key(production_registry, genome): int(score)
+        for genome, score in zip(exact_base.selection.genomes.tolist(), exact_base.selection.scores.tolist(), strict=True)
+    }
+    _assert_ranked_leaderboard_matches(got_base, bf_base, limit)
+
+    with temporary_frontier_cache_scope(tmp_path):
+        ensure_cache(song, curves)
+        bundle = load_scoring_bundle(song, curves)
+    bf_fg_rows = score_fg_base_components(
+        base_components=bf_stats, song=song, curves=curves, selected_color="Rush", scoring_bundle=bundle, memo=GemMemo()
+    )
+    bf_fg = keyed_eligible(all_genomes, bf_res[:, 0], bf_stats, bf_fg_rows, oracle_registry)
+    assert len(bf_fg) == len(all_genomes)
+
+    fg_memo = GemMemo()
+
+    def cpu_fg(bc, floors):
+        return score_fg_base_components(
+            base_components=bc, song=song, curves=curves, selected_color="Rush", scoring_bundle=bundle, floors=floors, memo=fg_memo
+        )
+
+    exact_fg = solve_fg_exact(
+        production_inputs, exact_base.selection, (bundle, payload), limit=limit,
+        context=(
+            exact_base.dual, cpu_voronoi_pincer_scanner(curves, payload), cpu_fg_pincer_extractor(curves),
+            production_evaluate, cpu_fg,
+        ),
+    )
+    got_fg = keyed_eligible(
+        exact_base.selection.genomes, exact_base.selection.scores, exact_base.selection.base_stats,
+        exact_fg.fg_rows, production_registry,
+    )
+    outside_genomes, outside_results, outside_stats = exact_fg.outside_loadouts
+    for key, score in keyed_eligible(
+        outside_genomes, outside_results[:, 0], outside_stats, exact_fg.fg_rows, production_registry
+    ).items():
+        got_fg[key] = max(score, got_fg.get(key, -1))
+    _assert_ranked_leaderboard_matches(got_fg, bf_fg, limit)
 
 
 @pytest.mark.parametrize(

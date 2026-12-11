@@ -252,7 +252,7 @@ def _resolve_representatives(n_genomes: ti.i32):
 
 
 @ti.func
-def _scatter_results(n_genomes: ti.i32):
+def _scatter_results(n_genomes: ti.i32, min_floor: ti.i32):
     for g in range(n_genomes):
         rep = fields.ga_exact_eval_rep_idx[g]
         if rep != g:
@@ -261,7 +261,7 @@ def _scatter_results(n_genomes: ti.i32):
         if g < fields.ga_eval_dirty_count[0]:
             slot = fields.ga_eval_dirty_slots[g]
             owner = fields.ga_eval_cache_owner[slot]
-            if owner < n_genomes:
+            if owner < n_genomes and (min_floor == 0 or fields.chunk_best_results[owner, 0] - 1 >= min_floor):
                 for i in ti.static(range(7)):
                     fields.ga_eval_cache_stats[slot][i] = ti.cast(fields.genome_base_stats[owner][i], ti.i32)
                 for i in ti.static(range(GA_WINNER_COLS)):
@@ -492,7 +492,7 @@ def _evaluate_range(n_genomes: ti.i32, flags: GpuColorFlags, combos: _I32_ARRAY,
     _filter_survivors(n_genomes, flags, combos)
     _search_combos(n_genomes, flags, combos)
     _finish_lanes(n_genomes)
-    _scatter_results(n_genomes)
+    _scatter_results(n_genomes, min_floor)
 
 
 @ti.kernel

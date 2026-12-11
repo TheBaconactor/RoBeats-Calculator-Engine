@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from heapq import heapify, heappop, heappush
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -19,7 +19,6 @@ from gear_optimizer.data.loadout_hashing import loadout_hash_from_sig_strings
 from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
 from gear_optimizer.pipeline.results import SolvedLoadout, SongSolve, solved_fg
 from gear_optimizer.pipeline.song import NativeSong
-from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
 from gear_optimizer.solver.exact_bnb import (
     BatchEvaluator,
@@ -35,7 +34,7 @@ from gear_optimizer.trace.materialize import (
     materialize_force_payload_from_response_frontier,
 )
 from gear_optimizer.trace.reconstruct import UnplayableTrace
-from gear_optimizer.frontier.fg_cache import load_response_frontier_scoring_bundle, release_fg_response_song_memory
+from gear_optimizer.frontier.fg_cache import load_response_frontier_scoring_bundle
 from gear_optimizer.solver.fg_scoring import bundle_without_surface, fg_solve_result, score_fg_base_components
 from gear_optimizer.stats import GEM_KINDS, apply_gems, gems
 
@@ -56,36 +55,41 @@ def prepare_fg_static(song: NativeSong) -> None:
     )
 
 
+class FgCandidates(NamedTuple):
+    selection: LoadoutSelection
+    rows: dict
+    unsearched_score: int
+
+
 def fg_turn(
     song: NativeSong,
     selection: LoadoutSelection,
     *,
     dual: DualState,
-    payload: Any | None = None,
+    payload: Any,
     pincer_scan: PincerScanner,
     extract_fg: FgPincerExtractor,
     evaluate_batch: BatchEvaluator,
     evaluate_fg: FgBatchEvaluator,
-) -> tuple[LoadoutSelection, dict]:
+    limit: int,
+) -> FgCandidates:
     """Exact Force Greats search reusing Base's priced space: scores Base's selected loadouts on FG (GPU, floored at
     `Base + 1`), finds provably optimal `FG > Base` contenders via GPU Pincer Branch-and-Cut, and merges outside winners."""
     if selection.scores.shape[0] == 0:
-        return selection, {}
+        return FgCandidates(selection, {}, 0)
     inputs = song.gpu_inputs
-    timed, curves = inputs.timed_song, inputs.curves
     fg_scoring_bundle = song.runtime.fg.fg_response_scoring_bundle
-    tl_payload = payload if payload is not None else build_or_load_timeline_frontier_payload(timed, curves).payload
 
     fg_exact = solve_fg_exact(
         inputs,
         selection,
-        (fg_scoring_bundle, tl_payload),
-        limit=LOADOUTS_PER_SONG_LIMIT,
+        (fg_scoring_bundle, payload),
+        limit=limit,
         context=(dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg),
     )
     new_genomes, results, keys = fg_exact.outside_loadouts
     if new_genomes.shape[0] == 0:
-        return selection, fg_exact.fg_rows
+        return FgCandidates(selection, fg_exact.fg_rows, fg_exact.unsearched_score)
     scores = np.ascontiguousarray(results[:, 0], dtype=np.int32)
     top = int(np.argmax(scores))
     merged = LoadoutSelection(
@@ -95,7 +99,7 @@ def fg_turn(
     )
     if scores[top] > selection.best_score:
         merged = merged._replace(best_score=int(scores[top]), best_genome=new_genomes[top], best_results=results[top])
-    return merged, fg_exact.fg_rows
+    return FgCandidates(merged, fg_exact.fg_rows, fg_exact.unsearched_score)
 
 
 def _selected_surface(song: NativeSong, selection: LoadoutSelection, fg_rows: dict) -> list[tuple]:
@@ -139,7 +143,7 @@ def _selected_surface(song: NativeSong, selection: LoadoutSelection, fg_rows: di
     taken = {key for key, _loadout in meta}
     fg_board = sorted(((key, loadout) for key, loadout in best.items()
                        if key not in taken and fg_score(loadout) > loadout[1]),
-                      key=lambda item: (fg_score(item[1]), item[0]), reverse=True)[:LOADOUTS_PER_SONG_LIMIT]
+                      key=lambda item: (fg_score(item[1]), item[0]), reverse=True)
     return [loadout for _key, loadout in meta + fg_board]
 
 
@@ -159,72 +163,73 @@ def best_fg_results(jobs, materialize, next_best, song_name: str) -> list[tuple[
             logger.warning("%s: FG plan %d of loadout %d is unplayable: %s", song_name, tries, index, exc)
             if tries < FG_PLAN_TRIES:
                 lower = next_best(index, result)
-                heappush(line, (-lower.best_score, order, index, lower, tries + 1))
+                if lower is not None:
+                    heappush(line, (-lower.best_score, order, index, lower, tries + 1))
     return sorted(results, key=lambda item: item[1].score, reverse=True)
 
 
-def finish_fg(song: NativeSong, search_result: tuple[LoadoutSelection, dict]) -> SongSolve:
+def finish_fg(song: NativeSong, candidates: FgCandidates) -> SongSolve:
     """The song's SongSolve from its search result: the selected surface, each loadout's FG solve (loadouts with equal
     pre-gem stats share one) and the FG results best_fg_results keeps."""
     gpu_inputs, fg = song.gpu_inputs, song.runtime.fg
     timed, curves, selected = gpu_inputs.timed_song, gpu_inputs.curves, gpu_inputs.meta_primary_color
-    selection, fg_rows = search_result
-    try:
-        loadouts, base_stats, perfect_times = [], [], []
-        items = gpu_inputs.registry.id_to_item
-        for genome, score, (_s, ft, ff, pp, cm, fm, ov), names, pre_gem in _selected_surface(song, selection, fg_rows):
-            allocation = gems(pp=pp, cm=cm, fm=fm, ft=ft, ff=ff, element=ov)
-            loadouts.append(SolvedLoadout(tuple(names[:6]), tuple(names[6:]), tuple(allocation[k] for k in GEM_KINDS),
-                                          apply_gems(pre_gem, allocation, selected), int(score)))
-            base_stats.append(pre_gem)
-            perfect_times.append(sum(items[item_id].perfect_time for item_id in genome[:6] if item_id > 0))
-        song_inputs = timed.fg_inputs
-        solves: dict[tuple, Any] = {}
-        jobs = []
-        for index, stats in enumerate(base_stats):
-            key = tuple(sorted(stats.items()))
-            if key not in solves:
-                totals = loadout_totals(stats, song_inputs.primary_color, song_inputs.secondary_color)
-                score_row = fg_rows.get(totals)
-                solves[key] = (
-                    None
-                    if score_row is None
-                    else fg_solve_result(
-                        score_row=score_row, base_stats=stats, selected_color=selected,
-                        scoring_bundle=fg.fg_response_scoring_bundle,
-                    )
-                )
-            solve = solves[key]
-            # Only loadouts whose FG score strictly beats their Base score are eligible for the FG board; excluding
-            # non-winning meta loadouts prevents them from crowding out eligible FG board winners in best_fg_results.
-            if solve is not None and solve.best_score > loadouts[index].score:
-                jobs.append((index, solve))
-        trace_cache = FgTraceMaterializationCache()
-
-        def materialize(index: int, result: Any) -> Any:
-            payload_fg = materialize_force_payload_from_response_frontier(
-                base_stats=base_stats[index], paired_base_score=loadouts[index].score, selected_element=selected,
-                result=result, song=timed, curves=curves, trace_cache=trace_cache,
-                perfect_time=perfect_times[index],
-            )
-            return solved_fg(payload_fg, default_element=selected)
-
-        without: dict[int, Any] = {}
-
-        def next_best(index: int, result: Any) -> Any:
-            stats = base_stats[index]
-            bundle = without[index] = bundle_without_surface(without.get(index, fg.fg_response_scoring_bundle), result.surface)
+    selection, fg_rows, _unsearched_score = candidates
+    loadouts, base_stats, perfect_times = [], [], []
+    items = gpu_inputs.registry.id_to_item
+    for genome, score, (_s, ft, ff, pp, cm, fm, ov), names, pre_gem in _selected_surface(song, selection, fg_rows):
+        allocation = gems(pp=pp, cm=cm, fm=fm, ft=ft, ff=ff, element=ov)
+        loadouts.append(SolvedLoadout(tuple(names[:6]), tuple(names[6:]), tuple(allocation[k] for k in GEM_KINDS),
+                                      apply_gems(pre_gem, allocation, selected), int(score)))
+        base_stats.append(pre_gem)
+        perfect_times.append(sum(items[item_id].perfect_time for item_id in genome[:6] if item_id > 0))
+    song_inputs = timed.fg_inputs
+    solves: dict[tuple, Any] = {}
+    jobs = []
+    for index, stats in enumerate(base_stats):
+        key = tuple(sorted(stats.items()))
+        if key not in solves:
             totals = loadout_totals(stats, song_inputs.primary_color, song_inputs.secondary_color)
-            rows = score_fg_base_components(base_components=np.asarray([totals], dtype=np.int32), song=timed, curves=curves,
-                                            selected_color=selected, scoring_bundle=bundle)
-            return fg_solve_result(score_row=rows[totals], base_stats=stats, selected_color=selected, scoring_bundle=bundle)
+            score_row = fg_rows.get(totals)
+            solves[key] = (
+                None
+                if score_row is None
+                else fg_solve_result(
+                    score_row=score_row, base_stats=stats, selected_color=selected,
+                    scoring_bundle=fg.fg_response_scoring_bundle,
+                )
+            )
+        solve = solves[key]
+        # Only loadouts whose FG score strictly beats their Base score are eligible for the FG board; excluding
+        # non-winning meta loadouts prevents them from crowding out eligible FG board winners in best_fg_results.
+        if solve is not None and solve.best_score > loadouts[index].score:
+            jobs.append((index, solve))
+    trace_cache = FgTraceMaterializationCache()
 
-        results = best_fg_results(jobs, materialize, next_best, timed.chart.name)
-    finally:
-        # The surfaces (~0.5-1.5 GB) are not read again; a later access rebuilds them from the on-disk bundle.
-        release_fg_response_song_memory(fg.fg_response_scoring_bundle.cache_key)
-        fg.fg_response_scoring_bundle = None
+    def materialize(index: int, result: Any) -> Any:
+        payload_fg = materialize_force_payload_from_response_frontier(
+            base_stats=base_stats[index], paired_base_score=loadouts[index].score, selected_element=selected,
+            result=result, song=timed, curves=curves, trace_cache=trace_cache,
+            perfect_time=perfect_times[index],
+        )
+        return solved_fg(payload_fg, default_element=selected)
+
+    without: dict[int, Any] = {}
+
+    def next_best(index: int, result: Any) -> Any:
+        stats = base_stats[index]
+        bundle = without[index] = bundle_without_surface(without.get(index, fg.fg_response_scoring_bundle), result.surface)
+        totals = loadout_totals(stats, song_inputs.primary_color, song_inputs.secondary_color)
+        rows = score_fg_base_components(base_components=np.asarray([totals], dtype=np.int32), song=timed, curves=curves,
+                                        selected_color=selected, scoring_bundle=bundle)
+        score_row = rows.get(totals)
+        if score_row is None or int(score_row.inner_row[0]) <= loadouts[index].score:
+            return None
+        return fg_solve_result(score_row=score_row, base_stats=stats, selected_color=selected, scoring_bundle=bundle)
+
+    results = best_fg_results(jobs, materialize, next_best, timed.chart.name)
+    kept = sorted(set(range(min(len(loadouts), LOADOUTS_PER_SONG_LIMIT))) | {index for index, _ in results})
+    rank = {index: row for row, index in enumerate(kept)}
     return SongSolve(
         song=str(song.config.db_key), tier=OPTIMIZER_BASELINE_TEAM_BUFF, timed=timed, curves=curves,
-        loadouts=tuple(loadouts), fg=tuple(results),
+        loadouts=tuple(loadouts[i] for i in kept), fg=tuple((rank[i], result) for i, result in results),
     )

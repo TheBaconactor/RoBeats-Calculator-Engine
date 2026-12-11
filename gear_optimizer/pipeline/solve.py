@@ -151,19 +151,38 @@ def run_exact_search(song: Any, executor: Any) -> tuple:
         on_submitted=None if fg_loaded else load_fg,
         callbacks=ExactCallbacks(seed_and_polish=seed_and_polish, voronoi_scan=scan_voronoi),
     )
-    if song.runtime.fg.fg_response_scoring_bundle is None:
-        prepare_fg_static(song)
-    return fg_turn(
-        song, exact.selection, dual=exact.dual, payload=payload,
-        pincer_scan=scan_pincer, extract_fg=extract_fg_pincer, evaluate_batch=evaluate_batch, evaluate_fg=evaluate_fg,
-    )
+    load_fg()
+
+    def search_fg(limit: int):
+        return fg_turn(
+            song, exact.selection, dual=exact.dual, payload=payload, limit=limit,
+            pincer_scan=scan_pincer, extract_fg=extract_fg_pincer, evaluate_batch=evaluate_batch, evaluate_fg=evaluate_fg,
+        )
+
+    return search_fg(LOADOUTS_PER_SONG_LIMIT), search_fg
 
 
 def finish_song(song: Any, search_result: Any) -> SongSolve:
-    """The SongSolve of a song from its search result (no GPU work)."""
+    """Materialize the FG board, expanding the exact search if it omitted possible refill rows."""
+    from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
+    from gear_optimizer.frontier.fg_cache import release_fg_response_song_memory
     from gear_optimizer.pipeline.fg import finish_fg
 
-    return finish_fg(song, search_result)
+    candidates, search_fg = search_result
+    limit = LOADOUTS_PER_SONG_LIMIT
+    fg = song.runtime.fg
+    try:
+        while True:
+            solved = finish_fg(song, candidates)
+            if not candidates.unsearched_score or (
+                len(solved.fg) == LOADOUTS_PER_SONG_LIMIT and solved.fg[-1][1].score >= candidates.unsearched_score
+            ):
+                return solved
+            limit *= 2
+            candidates = search_fg(limit)
+    finally:
+        release_fg_response_song_memory(fg.fg_response_scoring_bundle.cache_key)
+        fg.fg_response_scoring_bundle = None
 
 
 def solve_song(task: SongTask, executor: Any) -> SongSolve:

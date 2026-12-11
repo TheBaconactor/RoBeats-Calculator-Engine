@@ -45,7 +45,7 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
         eval_calls.append(("fg", base_components, song_arg, selected_color, scoring_bundle, floors, abort_requested))
         return {"fg": "ok"}
 
-    def fg_turn(song, selection, *, dual=None, payload=None, pincer_scan=None, extract_fg=None, evaluate_batch=None, evaluate_fg=None):
+    def fg_turn(song, selection, *, dual=None, payload=None, pincer_scan=None, extract_fg=None, evaluate_batch=None, evaluate_fg=None, limit=None):
         assert not on_executor.is_set()
         assert song.runtime.fg.fg_response_scoring_bundle == "bundle"
         assert callable(pincer_scan) and callable(extract_fg) and callable(evaluate_batch) and callable(evaluate_fg)
@@ -70,7 +70,7 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
             finally:
                 on_executor.clear()
 
-    assert solve_module.run_exact_search(song, _Executor()) == "search result"
+    assert solve_module.run_exact_search(song, _Executor())[0] == "search result"
     assert eval_calls == [
         ("seed", song.gpu_inputs, abort.is_set),
         ("fg", "stats", "timed", "Rush", "bundle", "floors", abort.is_set),
@@ -102,7 +102,7 @@ def test_fg_bundle_prep_skips_reload_when_already_loaded_or_retried(monkeypatch)
     monkeypatch.setattr(fg_stage, "fg_turn", lambda song, sel, **_kw: (song.runtime.fg.fg_response_scoring_bundle, sel))
 
     song = _mock_song()
-    assert solve_module.run_exact_search(song, SimpleNamespace(call=lambda fn, *a, **kw: fn(*a, **kw))) == ("bundle", "selection")
+    assert solve_module.run_exact_search(song, SimpleNamespace(call=lambda fn, *a, **kw: fn(*a, **kw)))[0] == ("bundle", "selection")
     assert len(prep_calls) == 1
 
     seen_cb = []
@@ -112,7 +112,7 @@ def test_fg_bundle_prep_skips_reload_when_already_loaded_or_retried(monkeypatch)
         return SimpleNamespace(selection="selection", dual="dual")
 
     monkeypatch.setattr(exact_bnb, "solve_base_exact", check_solve)
-    assert solve_module.run_exact_search(song, SimpleNamespace(call=lambda fn, *a, **kw: fn(*a, **kw))) == ("bundle", "selection")
+    assert solve_module.run_exact_search(song, SimpleNamespace(call=lambda fn, *a, **kw: fn(*a, **kw)))[0] == ("bundle", "selection")
     assert seen_cb == [None] and len(prep_calls) == 1
 
 

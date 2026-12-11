@@ -129,6 +129,7 @@ class ExactFgSolve:
 
     fg_rows: dict[tuple[int, ...], Any]
     outside_loadouts: tuple[np.ndarray, np.ndarray, np.ndarray]
+    unsearched_score: int = 0
 
 
 # --- 1. Resumable Chunked Multi-Vertex DFS (Base & FG Pincer) ------------------------------------------------
@@ -1847,13 +1848,13 @@ def solve_fg_exact(
         if len(elig) < limit and cached_zero is None:
             cached_zero = extract_at(0.0)
             if cached_zero[0].shape[0] == 0:
-                return ExactFgSolve(all_fg, empty_out)
+                return ExactFgSolve(all_fg, _pack_outside_fg(elig, base_eff, limit))
 
     fg_dual = dual
     if cached_zero is not None:
         filtered = _filter_fg_dual(dual, cached_zero[2], cached_zero[3])
         if filtered is None:
-            return ExactFgSolve(all_fg, empty_out)
+            return ExactFgSolve(all_fg, _pack_outside_fg(elig, base_eff, limit))
         fg_dual = filtered
         mn, mx = fg_dual.min_s.tolist(), fg_dual.max_s.tolist()
         pp_box = (mn[0], mx[0])
@@ -1922,4 +1923,4 @@ def solve_fg_exact(
         if len(elig) >= limit and tk_box[0] >= slab_t:
             break
 
-    return ExactFgSolve(all_fg, _pack_outside_fg(elig, base_eff, limit))
+    return ExactFgSolve(all_fg, _pack_outside_fg(elig, base_eff, limit), max(0, int(tk_box[0] + 0.5)))
