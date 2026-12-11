@@ -17,8 +17,11 @@ the normal optimizer run.
 - retained scores receive exact CPU reference rescore; and
 - malformed or missing Force Great response surfaces fail loudly.
 
-The result is exact for each supplied retained loadout. It does not turn the
-outer genetic search into an exhaustive loadout search.
+The result is exact for each supplied retained loadout within the selected
+scoring model. The production baseline uses exact loadout search, but the
+baseline winners need not contain the globally optimal loadouts for a
+different Team Buff tier. A derived tier view therefore does not establish
+an exhaustive ranking over the full catalog.
 
 ## Python API
 
