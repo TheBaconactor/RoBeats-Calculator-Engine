@@ -23,9 +23,9 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
     eval_calls, prep_calls, fg_calls, on_executor = [], [], [], threading.Event()
     abort = threading.Event()
 
-    def eval_seed_and_polish(inputs, centers, abort_requested, *, on_submitted=None):
+    def eval_seed_and_polish(inputs, centers, abort_requested, *, neighbors, on_submitted=None):
         assert on_executor.is_set()
-        eval_calls.append(("seed", inputs, abort_requested))
+        eval_calls.append(("seed", inputs, centers, neighbors, abort_requested))
         if on_submitted is not None:
             on_submitted()
         return "g", "r", "s"
@@ -33,7 +33,7 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
     def solve_base(inputs, payload, effective, evaluate_batch, *, limit, on_submitted=None, callbacks=None):
         assert not on_executor.is_set()
         assert effective == (5, 6) and limit == LOADOUTS_PER_SONG_LIMIT and payload == "payload"
-        assert callbacks.seed_and_polish("centers", on_submitted) == ("g", "r", "s")
+        assert callbacks.seed_and_polish("centers", "neighbors", on_submitted) == ("g", "r", "s")
         return SimpleNamespace(selection="selection", dual="dual")
 
     def prepare_fg_static(song):
@@ -72,7 +72,7 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
 
     assert solve_module.run_exact_search(song, _Executor())[0] == "search result"
     assert eval_calls == [
-        ("seed", song.gpu_inputs, abort.is_set),
+        ("seed", song.gpu_inputs, "centers", "neighbors", abort.is_set),
         ("fg", "stats", "timed", "Rush", "bundle", "floors", abort.is_set),
     ]
     assert prep_calls == [song]

@@ -86,16 +86,11 @@ VoronoiPincerSpec = ti.types.struct(
 def upload_items_kernel(
     items: ti.types.ndarray(dtype=ti.i32, ndim=2),
     n_items: ti.i32,
-    starts: ti.types.ndarray(dtype=ti.i32, ndim=1),
-    counts: ti.types.ndarray(dtype=ti.i32, ndim=1),
     base_fixed: ti.types.ndarray(dtype=ti.i32, ndim=1),
 ):
-    """Upload the song's item stat rows, slot pools, and fixed stats without padded transfers or host syncs."""
+    """Upload the song's item stat rows and fixed stats without padded transfers or host syncs."""
     for i, j in ti.ndrange(n_items, ti.static(ITEM_STAT_DIM)):
         fields.item_stats[i, j] = items[i, j]
-    for s in ti.static(range(MAX_SLOTS)):
-        fields.slot_start[s] = starts[s]
-        fields.slot_count[s] = counts[s]
     for c in ti.static(range(ITEM_STAT_DIM)):
         fields.base_fixed_stats[c] = base_fixed[c]
 
@@ -529,14 +524,13 @@ def read_evaluated_kernel(n_genomes: ti.i32, out: ti.types.ndarray(dtype=ti.i32,
 
 
 @ti.func
-def _expand_centers_1swap(c_start: ti.i32, c_end: ti.i32):
+def _expand_centers_1swap(c_start: ti.i32, c_end: ti.i32, starts: ti.template(), item_ids: ti.template()):
     """Append all valid 1-swap neighbors of swap_centers[c_start..c_end] into population_indices[swap_count..MAX_GENOMES]."""
     for c in range(c_start, c_end):
         for s in range(6):
-            st, cnt = fields.slot_start[s], fields.slot_count[s]
             cur = fields.swap_centers[c, s]
-            for k in range(cnt):
-                item_id = st + k
+            for k in range(starts[s], starts[s + 1]):
+                item_id = item_ids[k]
                 if item_id != cur:
                     row = ti.atomic_add(fields.swap_count[0], 1)
                     if row < MAX_GENOMES:
@@ -544,10 +538,9 @@ def _expand_centers_1swap(c_start: ti.i32, c_end: ti.i32):
                             fields.population_indices[row, j] = item_id if j == s else fields.swap_centers[c, j]
                         ms = _sort3_i32(fields.swap_centers[c, 6], fields.swap_centers[c, 7], fields.swap_centers[c, 8])
                         fields.population_indices[row, 6], fields.population_indices[row, 7], fields.population_indices[row, 8] = ms[0], ms[1], ms[2]
-        m_st, m_cnt = fields.slot_start[6], fields.slot_count[6]
         m0, m1, m2 = fields.swap_centers[c, 6], fields.swap_centers[c, 7], fields.swap_centers[c, 8]
-        for k in range(m_cnt):
-            item_id = m_st + k
+        for k in range(starts[6], starts[7]):
+            item_id = item_ids[k]
             if item_id != m0 and item_id != m1 and item_id != m2:
                 for ms_idx in ti.static(range(3)):
                     row = ti.atomic_add(fields.swap_count[0], 1)
@@ -600,6 +593,8 @@ def seed_init_expand_kernel(
     n_expand: ti.i32,
     n1_bound: ti.i32,
     n_max_bound: ti.i32,
+    starts: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    item_ids: ti.types.ndarray(dtype=ti.i32, ndim=1),
 ):
     """Wave 1 setup: pad `0..n_max_bound` with `centers[0]`, load `centers`, and append 1-swap neighbors of the last
     `n_expand` centers into `population_indices[0..n1_bound]`."""
@@ -619,14 +614,19 @@ def seed_init_expand_kernel(
     for c in range(eff_expand):
         for s in ti.static(range(MAX_SLOTS)):
             fields.swap_centers[c, s] = centers[start_c + c, s]
-    _expand_centers_1swap(0, eff_expand)
+    _expand_centers_1swap(0, eff_expand, starts, item_ids)
     for _ in range(1):
         if fields.swap_count[0] > n1_bound:
             fields.swap_count[0] = n1_bound
 
 
 @ti.kernel
-def seed_pick_expand_kernel(n_pick: ti.i32, n_bound: ti.i32):
+def seed_pick_expand_kernel(
+    n_pick: ti.i32,
+    n_bound: ti.i32,
+    starts: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    item_ids: ti.types.ndarray(dtype=ti.i32, ndim=1),
+):
     """Wave 2/3 setup: pick up to `n_pick` highest-scoring newly evaluated rows with distinct 7-stat profiles and
     append their 1-swap neighbors into `population_indices[..n_bound]` (queued async before `evaluate_kernel`)."""
     for _ in range(1):
@@ -637,7 +637,7 @@ def seed_pick_expand_kernel(n_pick: ti.i32, n_bound: ti.i32):
         fields.swap_count[1] = g_hi
         fields.swap_count[2] = dst + picked
         fields.swap_count[3] = dst
-    _expand_centers_1swap(fields.swap_count[3], fields.swap_count[2])
+    _expand_centers_1swap(fields.swap_count[3], fields.swap_count[2], starts, item_ids)
     for _ in range(1):
         if fields.swap_count[0] > n_bound:
             fields.swap_count[0] = n_bound

@@ -10,6 +10,8 @@ Every dual bound is 100% sound for arbitrary item stats (including > 160 custom 
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
@@ -251,6 +253,65 @@ def _build_priced_space(inputs: SearchInputs):
         np.clip(max_s + GEM_BUDGET * gains_arr, 0, MAX_STAT),
         max_pre_pp,
     )
+
+
+class DualPool(NamedTuple):
+    space: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    orig_ids: np.ndarray
+
+    @property
+    def neighbors(self) -> tuple[np.ndarray, np.ndarray]:
+        return self.space[1].astype(np.int32), self.orig_ids
+
+
+@jit(nopython=True, cache=True)
+def _nonnegative_frontier(rows, capacity):
+    """Keep enough better rows in each slot to replace one gear or three distinct minis."""
+    keep = np.ones(rows.shape[0], dtype=np.bool_)
+    for i in range(rows.shape[0]):
+        equal = 0
+        dominated_by = 0
+        for j in range(rows.shape[0]):
+            if not keep[j] or j == i:
+                continue
+            strict = False
+            for d in range(6):
+                if rows[j, d] < rows[i, d]:
+                    break
+                strict |= rows[j, d] > rows[i, d]
+            else:
+                if strict:
+                    dominated_by += 1
+                elif j < i:
+                    equal += 1
+                if equal == capacity or dominated_by == capacity:
+                    keep[i] = False
+                    break
+    return np.flatnonzero(keep)
+
+
+def _signed_frontier(rows: np.ndarray, capacity: int) -> np.ndarray:
+    order = np.lexsort((-rows[:, 5], *rows[:, :5].T))
+    keys = rows[order, :5]
+    group = np.empty(len(order), dtype=np.int64)
+    group[0] = 0
+    group[1:] = np.where(np.any(keys[1:] != keys[:-1], axis=1), np.arange(1, len(order)), 0)
+    np.maximum.accumulate(group, out=group)
+    return np.sort(order[np.arange(len(order)) - group < capacity])
+
+
+def _reduce_dual_space(space: tuple, orig_ids: np.ndarray, *, signed: bool) -> DualPool:
+    items, starts, gems, fixed = space
+    select = _signed_frontier if signed else _nonnegative_frontier
+    spans = []
+    for s in range(7):
+        start, end = starts[s], starts[s + 1]
+        spans.append(start + select(items[start:end], 3 if s == 6 else 1))
+    take = np.concatenate(spans)
+    reduced_starts = np.empty_like(starts)
+    reduced_starts[0] = 0
+    np.cumsum([len(span) for span in spans], out=reduced_starts[1:])
+    return DualPool((items[take], reduced_starts, gems, fixed), orig_ids[take])
 
 
 @jit(inline="always")

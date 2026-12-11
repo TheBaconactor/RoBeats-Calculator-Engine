@@ -25,6 +25,7 @@ from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
 
 from .exact_dual import (
+    DualPool,
     _PINCER_K_MAX,
     _SUBGRAD_STEPS,
     _build_priced_space,
@@ -38,6 +39,7 @@ from .exact_dual import (
     _optimize_10p_at,
     _optimize_vertex_at,
     _precompute_pincer_costs,
+    _reduce_dual_space,
     _row_worth,
     _worst_cell_target,
 )
@@ -56,7 +58,9 @@ _NO_TIMING = (np.empty((0, 8), dtype=np.int32), np.empty((0, 0, 5), dtype=np.int
 
 BatchEvaluator = Callable[[np.ndarray, int, Callable[[], None] | None], tuple[np.ndarray, np.ndarray]]
 FgBatchEvaluator = Callable[[np.ndarray, np.ndarray | None], dict[tuple[int, ...], Any]]
-SeedPolishEvaluator = Callable[[np.ndarray, Callable[[], None] | None], tuple[np.ndarray, np.ndarray, np.ndarray]]
+SeedPolishEvaluator = Callable[
+    [np.ndarray, tuple[np.ndarray, np.ndarray], Callable[[], None] | None], tuple[np.ndarray, np.ndarray, np.ndarray]
+]
 VoronoiScanner = Callable[
     [
         tuple[np.ndarray, np.ndarray],
@@ -104,6 +108,7 @@ class DualState:
 
     space: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     orig_ids: np.ndarray
+    signed: DualPool
     gear_rank: np.ndarray
     mini_sig: np.ndarray
     min_s: np.ndarray
@@ -150,35 +155,83 @@ def _piece_bounds(items, starts, tot_prices):
         for j in range(n_j):
             gear_max[s, j] = worth[s0:s1, j].max()
 
-    mini_top3 = np.empty(n_j, dtype=np.float64)
+    mini_best = np.empty((n_j, 3), dtype=np.float64)
+    mini_idx = np.empty((n_j, 3), dtype=np.int64)
     for j in range(n_j):
         f1 = f2 = f3 = -1.0e18
+        i1 = i2 = i3 = -1
         for i in range(m0, m1):
             v = worth[i, j]
             if v > f1:
-                f3, f2, f1 = f2, f1, v
+                f3, i3, f2, i2, f1, i1 = f2, i2, f1, i1, v, i
             elif v > f2:
-                f3, f2 = f2, v
+                f3, i3, f2, i2 = f2, i2, v, i
             elif v > f3:
-                f3 = v
-        mini_top3[j] = f1 + f2 + f3
+                f3, i3 = v, i
+        mini_best[j, 0], mini_best[j, 1], mini_best[j, 2] = f1, f2, f3
+        mini_idx[j, 0], mini_idx[j, 1], mini_idx[j, 2] = i1, i2, i3
 
-    return worth, gear_max, mini_top3
+    return worth, gear_max, mini_best, mini_idx
 
 
 @jit(nopython=True, cache=True)
-def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j):
-    """Order a piece's items and build its suffix lookahead."""
-    worth, gear_max, mini_top3 = bounds
-    n_items, n_j = worth.shape
+def _active_piece_items(starts, bounds, slacks):
+    worth, gear_max, mini_best, mini_idx = bounds
+    lim = slacks + 1.0e-7
+    n_j = lim.size
+    order = np.empty(worth.shape[0], dtype=np.int64)
+    compact = np.zeros_like(starts)
+    w = 0
+    for s in range(6):
+        for i in range(starts[s], starts[s + 1]):
+            for j in range(n_j):
+                if gear_max[s, j] - worth[i, j] > lim[j]:
+                    break
+            else:
+                order[w] = i
+                w += 1
+        if w == compact[s]:
+            return None
+        compact[s + 1] = w
+
+    mini_top3 = np.empty(n_j, dtype=np.float64)
+    for j in range(n_j):
+        mini_top3[j] = mini_best[j, 0] + mini_best[j, 1] + mini_best[j, 2]
+    for i in range(starts[6], starts[7]):
+        for j in range(n_j):
+            f1, f2, f3 = mini_best[j]
+            i1, i2 = mini_idx[j, 0], mini_idx[j, 1]
+            # Sum in descending worth order, as in the full piece ceiling.
+            v = worth[i, j]
+            best = (v + f2) + f3 if i == i1 else (f1 + v) + f3 if i == i2 else (f1 + f2) + v
+            if mini_top3[j] - best > lim[j]:
+                break
+        else:
+            order[w] = i
+            w += 1
+    if w - compact[6] < 3:
+        return None
+    compact[7] = w
+    return compact, order[:w], mini_top3
+
+
+@jit(nopython=True, cache=True)
+def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, slacks):
+    """Compact a piece's eligible items and build suffix lookahead over them."""
+    active = _active_piece_items(starts, bounds, slacks)
+    if active is None:
+        return None
+    starts, order, mini_top3 = active
+    worth, gear_max, _, _ = bounds
+    n_j = worth.shape[1]
     m0, m1 = starts[6], starts[7]
     n_mini = m1 - m0
-    order = np.empty(n_items, dtype=np.int64)
     for s in range(6):
         s0, s1 = starts[s], starts[s + 1]
-        order[s0:s1] = s0 + np.argsort(-worth[s0:s1, primary_j])
+        slot = order[s0:s1]
+        order[s0:s1] = slot[np.argsort(-worth[slot, primary_j])]
 
-    m_order = np.arange(m0, m1, dtype=np.int64)
+    m_order = order[m0:m1]
     for a in range(1, n_mini):
         cur = m_order[a]
         cw, cs, cid = worth[cur, primary_j], mini_sigs[orig_ids[cur]], orig_ids[cur]
@@ -192,7 +245,6 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j):
             else:
                 break
         m_order[b + 1] = cur
-    order[m0:m1] = m_order
 
     gear_short = np.empty((m0, n_j), dtype=np.float64)
     gear_oid = np.empty(m0, dtype=np.int32)
@@ -260,6 +312,7 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j):
             suf_max[s, d] = suf_max[s + 1, d] + col.max()
 
     return (
+        starts,
         (gear_short, gear_oid, mini_w, mini_top3, suf1, suf2, mini_sig, mini_oid),
         (gear_st, mini_st, suf_min, suf_max, msuf1, msuf2, msuf1_hi, msuf2_hi),
     )
@@ -386,16 +439,6 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
         depth_a[0] = -1
         return 0, True
 
-    g_end = np.empty(6, dtype=np.int64)
-    for s in range(6):
-        e = starts[s]
-        while e < starts[s + 1] and gear_short[e, primary_j] <= p_lim:
-            e += 1
-        if e == starts[s]:
-            depth_a[0] = -1
-            return 0, True
-        g_end[s] = e
-
     written, m_top3_p = 0, mini_top3[primary_j]
     pm3, pm4 = v_pmn[0], v_pmn[1]
     ov, leaf_sh = np.empty(5, dtype=np.float64), np.empty(n_j, dtype=np.float64)
@@ -506,7 +549,7 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
             continue
 
         at = pos[depth]
-        if at >= g_end[depth] or used[depth, primary_j] + gear_short[at, primary_j] > p_lim:
+        if at >= starts[depth + 1] or used[depth, primary_j] + gear_short[at, primary_j] > p_lim:
             if depth == 0:
                 depth_a[0] = -1
                 return written, True
@@ -548,19 +591,13 @@ def _eff_key(genome: list[int] | tuple[int, ...], gear_rank: np.ndarray, mini_si
 
 
 @jit(nopython=True, cache=True)
-def _one_swap_batch(centers, slot_start, slot_count):
+def _one_swap_batch(centers, starts, item_ids):
     """Generate all valid 1-swap neighbors of `centers` with sorted mini triples."""
     n_c = centers.shape[0]
-    per = 0
-    for s in range(6):
-        c = int(slot_count[s])
-        if c > 1:
-            per += c - 1
-    m_cnt = int(slot_count[6])
-    per += 3 * (m_cnt - 3)
+    m0_start, m_end = starts[6], starts[7]
+    per = m0_start + 3 * (m_end - m0_start)
     out = np.empty((n_c * per, 9), dtype=np.int32)
     w = 0
-    m_st = int(slot_start[6])
     for ci in range(n_c):
         c0, c1, c2, c3, c4, c5 = centers[ci, 0], centers[ci, 1], centers[ci, 2], centers[ci, 3], centers[ci, 4], centers[ci, 5]
         m0, m1, m2 = centers[ci, 6], centers[ci, 7], centers[ci, 8]
@@ -571,18 +608,17 @@ def _one_swap_batch(centers, slot_start, slot_count):
         if m1 < m0:
             m0, m1 = m1, m0
         for s in range(6):
-            st, cnt = int(slot_start[s]), int(slot_count[s])
             cur = centers[ci, s]
-            for k in range(cnt):
-                item_id = st + k
+            for k in range(starts[s], starts[s + 1]):
+                item_id = item_ids[k]
                 if item_id != cur:
                     out[w, 0], out[w, 1], out[w, 2] = c0, c1, c2
                     out[w, 3], out[w, 4], out[w, 5] = c3, c4, c5
                     out[w, s] = item_id
                     out[w, 6], out[w, 7], out[w, 8] = m0, m1, m2
                     w += 1
-        for k in range(m_cnt):
-            item_id = m_st + k
+        for k in range(m0_start, m_end):
+            item_id = item_ids[k]
             if item_id != m0 and item_id != m1 and item_id != m2:
                 for rep in range(3):
                     a = item_id if rep == 0 else m0
@@ -602,12 +638,12 @@ def _one_swap_batch(centers, slot_start, slot_count):
 
 
 def _expand_neighbors(
-    centers: list[tuple[int, ...]] | np.ndarray, seen: set[tuple[int, ...]], slot_start: np.ndarray, slot_count: np.ndarray
+    centers: list[tuple[int, ...]] | np.ndarray, seen: set[tuple[int, ...]], neighbors: tuple[np.ndarray, np.ndarray]
 ) -> np.ndarray:
     c_arr = np.asarray(centers, dtype=np.int32)
     if c_arr.shape[0] == 0:
         return np.empty((0, 9), dtype=np.int32)
-    raw = _one_swap_batch(c_arr, slot_start, slot_count)
+    raw = _one_swap_batch(c_arr, *neighbors)
     keep: list[int] = []
     for idx, key in enumerate(map(tuple, raw.tolist())):
         if key not in seen:
@@ -772,10 +808,14 @@ def _probe_all_pieces(
             continue
         if bounds is None:
             bounds = _piece_bounds(items6, starts, tot_prices)
-        tables, stat_tables = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, m)
-        state = _init_dfs_state(starts, fixed5, tot_prices.shape[0])
+        m_sl = v_sl[m]
+        prepared = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, m, m_sl)
+        if prepared is None:
+            continue
+        compact, tables, stat_tables = prepared
+        state = _init_dfs_state(compact, fixed5, tot_prices.shape[0])
         w, done = _dfs_piece_chunk(
-            starts, tables, stat_tables,
+            compact, tables, stat_tables,
             (tot_prices, v_sl[m], v_cp[m], v_pmn[m], m, hard_ftff, timing),
             (b_sl[b0 + act_b], b_cp[b0 + act_b], b_mn[b0 + act_b], b_pmn[b0 + act_b]),
             state, buf[written:],
@@ -806,14 +846,17 @@ def _stream_all_pieces(
             continue
         if bounds is None:
             bounds = _piece_bounds(items6, starts, tot_prices)
-        tables, stat_tables = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, m)
-        state = _init_dfs_state(starts, fixed5, tot_prices.shape[0])
         m_sl = v_sl[m] - slack_drop
+        prepared = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, m, m_sl)
+        if prepared is None:
+            continue
+        compact, tables, stat_tables = prepared
+        state = _init_dfs_state(compact, fixed5, tot_prices.shape[0])
         m_bsl = b_sl[b0 + act_b] - slack_drop
         m_bcp, m_bmn, m_bpm = b_cp[b0 + act_b], b_mn[b0 + act_b], b_pmn[b0 + act_b]
         while True:
             w, done = _dfs_piece_chunk(
-                starts, tables, stat_tables,
+                compact, tables, stat_tables,
                 (tot_prices, m_sl, v_cp[m], v_pmn[m], m, hard_ftff, timing),
                 (m_bsl, m_bcp, m_bmn, m_bpm),
                 state, buf,
@@ -853,6 +896,7 @@ def solve_base_exact(
     """Find provably optimal `#1..#limit` Base loadouts via capless GPU Voronoi Branch-and-Cut."""
     gear_rank, mini_sig = effective
     space, orig_ids, min_s, max_s, max_pre_pp = _build_priced_space(inputs)
+    nn = _reduce_dual_space(space, orig_ids, signed=False)
     mn, mx = min_s.tolist(), max_s.tolist()
     used_n = int(payload.frontier_pool_used)
     pool_arrays = (
@@ -865,9 +909,9 @@ def solve_base_exact(
     )
     shapes0, cstart0, cft0, cff0, mm0 = surface_pack
     pp_box, cmfm_box = (mn[0], mx[0]), (mn[1], mx[1], mn[2], mx[2])
-    init_vals, init_prcs, init_rel, winners = _initial_dual(space, orig_ids, inputs.curves, surface_pack, (pp_box, cmfm_box))
+    init_vals, init_prcs, init_rel, winners = _initial_dual(nn.space, nn.orig_ids, inputs.curves, surface_pack, (pp_box, cmfm_box))
 
-    all_g, all_r, all_s = callbacks.seed_and_polish(np.asarray(winners, dtype=np.int32), on_submitted)
+    all_g, all_r, all_s = callbacks.seed_and_polish(np.asarray(winners, dtype=np.int32), nn.neighbors, on_submitted)
     n_eval = all_g.shape[0]
     sel = select_top_effective(all_g, all_r, all_s, gear_rank, mini_sig, limit)
     seen_g: set[tuple[int, ...]] = {tuple(row) for row in all_g.tolist()}
@@ -919,12 +963,12 @@ def solve_base_exact(
         if next_box[0] > next_box[1]:
             return
         cur_box = next_box
-        vals, prcs, rel, _ = _add_base_cuts(space, inputs.curves, pp_box, cells_csr, (vals, prcs, rel), (v_sl, v_wpt), 6, cut_cells)
+        vals, prcs, rel, _ = _add_base_cuts(nn.space, inputs.curves, pp_box, cells_csr, (vals, prcs, rel), (v_sl, v_wpt), 6, cut_cells)
         vor = scanner((shapes, mm_arr), rel, (vals, prcs), cur_box, (tk, True))
         if vor[3][0] > vor[3][1]:
             return
         if float(np.diag(vor[0]).max()) > 70.0 and vals.shape[0] < _MAX_VERTICES:
-            vals, prcs, rel, added = _add_base_cuts(space, inputs.curves, pp_box, cells_csr, (vals, prcs, rel), (vor[0], vor[1]), 6, cut_cells)
+            vals, prcs, rel, added = _add_base_cuts(nn.space, inputs.curves, pp_box, cells_csr, (vals, prcs, rel), (vor[0], vor[1]), 6, cut_cells)
             if added > 0:
                 vor = scanner((shapes, mm_arr), rel, (vals, prcs), vor[3], (tk, True))
                 if vor[3][0] > vor[3][1]:
@@ -940,7 +984,7 @@ def solve_base_exact(
                     eval_fresh(surv, _max_base_phi(shapes, vor[3], inputs.curves))
                 return
             if vals.shape[0] < _MAX_VERTICES:
-                vals, prcs, rel, added = _add_base_cuts(space, inputs.curves, pp_box, cells_csr, (vals, prcs, rel), (vor[0], vor[1]), 6, cut_cells)
+                vals, prcs, rel, added = _add_base_cuts(nn.space, inputs.curves, pp_box, cells_csr, (vals, prcs, rel), (vor[0], vor[1]), 6, cut_cells)
                 if added > 0:
                     vor = scanner((shapes, mm_arr), rel, (vals, prcs), vor[3], (current_tk(), True))
                     if vor[3][0] > vor[3][1]:
@@ -981,7 +1025,8 @@ def solve_base_exact(
         _stream_all_pieces(space, orig_ids, mini_sig, prcs, v_pieces, False, stream_chunk, lambda chunk: eval_fresh(chunk, max_phi))
 
     solve_region(shapes0, (cstart0, cft0, cff0), mm0, cmfm_box, 0)
-    dual = DualState(space, orig_ids, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs, (all_g, all_r, all_s))
+    signed = _reduce_dual_space(space, orig_ids, signed=True)
+    dual = DualState(space, orig_ids, signed, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs, (all_g, all_r, all_s))
     return ExactBaseSolve(sel, dual, n_eval)
 
 
@@ -1161,6 +1206,8 @@ def _seed_fg_eligible(
     limit: int,
     max_rounds: int = 3,
     n_centers: int = 10,
+    *,
+    neighbors: tuple[np.ndarray, np.ndarray],
 ) -> None:
     """Fast 1-swap FG-guided seeding to establish initial `FG > Base` incumbents."""
     elig, _all_fg, scored_eff, _checked, tk_box = state
@@ -1175,7 +1222,7 @@ def _seed_fg_eligible(
                 if len(centers) >= n_centers:
                     break
     for _ in range(max_rounds):
-        nb = _expand_neighbors(centers, seen_g, inputs.slot_start, inputs.slot_count)
+        nb = _expand_neighbors(centers, seen_g, neighbors)
         keep_idx, keep_ek = _fresh_eff_with_keys(nb, gear_rank, mini_sig, scored_eff)
         if not keep_idx:
             break
@@ -1228,11 +1275,14 @@ def _fg_dual_seed_chunk(
         return
     items6, starts, _g6, fixed6 = dual.space
     bounds = _piece_bounds(items6, starts, tot_p)
-    tables, stat_tables = _prep_piece_tables(items6, starts, dual.orig_ids, mini_sig, bounds, wm)
-    st0 = _init_dfs_state(starts, fixed6[:5].astype(np.int32), tot_p.shape[0])
+    prepared = _prep_piece_tables(items6, starts, dual.orig_ids, mini_sig, bounds, wm, v_sl[wm])
+    if prepared is None:
+        return
+    compact, tables, stat_tables = prepared
+    st0 = _init_dfs_state(compact, fixed6[:5].astype(np.int32), tot_p.shape[0])
     seed_buf = np.empty((2048, 9), dtype=np.int32)
     w_s, _ = _dfs_piece_chunk(
-        starts, tables, stat_tables,
+        compact, tables, stat_tables,
         (tot_p, v_sl[wm], v_cp[wm], v_pmn[wm], wm, True, timing),
         (b_sl[b0 + act_b], b_cp[b0 + act_b], b_mn[b0 + act_b], b_pmn[b0 + act_b]),
         st0, seed_buf,
@@ -1284,8 +1334,8 @@ def _pincer_dual_seed(
             ft, ff = int(u_mm[bu, 0]), int(u_mm[bu, 2])
             t_post = np.array([0.0, float(bcm), float(bfm), float(ft), float(ff)], dtype=np.float64)
             p_lo = np.array([0.0, 0.0, 0.0, float(pft), float(pff)], dtype=np.float64)
-            _, _, win = _optimize_10p_at(dual.space, points, pp_box, dual.max_pre_pp, t_post, p_lo, (ke, kf), base_lams[m])
-            ids = dual.orig_ids[win].tolist()
+            _, _, win = _optimize_10p_at(dual.signed.space, points, pp_box, dual.max_pre_pp, t_post, p_lo, (ke, kf), base_lams[m])
+            ids = dual.signed.orig_ids[win].tolist()
             g_ids = (*ids[:6], *sorted(ids[6:9]))
             if g_ids not in wins:
                 wins.append(g_ids)
@@ -1482,7 +1532,7 @@ def _solve_fg_region(
         if filtered is not dual:
             dual = filtered
             pp_box = (int(dual.min_s[0]), int(dual.max_s[0]))
-            b_ve, b_vf = _eval_10p_caps_batch(dual.space, points, pp_box, dual.max_pre_pp, base_pincer[0], base_pincer[1])
+            b_ve, b_vf = _eval_10p_caps_batch(dual.signed.space, points, pp_box, dual.max_pre_pp, base_pincer[0], base_pincer[1])
             base_pincer = (base_pincer[0], base_pincer[1], b_ve, b_vf)
     base_lams, base_mus, base_ve, base_vf = base_pincer
     root_base_n = min(11, base_lams.shape[0])
@@ -1555,7 +1605,7 @@ def _solve_fg_region(
                 if lams.shape[0] >= _MAX_VERTICES:
                     break
             lams, mus, ve, vf, dual_wins, added = _add_pincer_cuts(
-                dual.space, dual.orig_ids, curves, pp_box, u_mm,
+                dual.signed.space, dual.signed.orig_ids, curves, pp_box, u_mm,
                 (lams, mus, ve, vf), p_out[:4], (8, dual.max_pre_pp, cut_keys),
             )
             if dual_wins:
@@ -1682,8 +1732,9 @@ def _filter_fg_dual(dual: DualState, u_mm: np.ndarray, box: tuple[int, int, int,
     min_s += ms[0] + ms[1] + ms[2]
     max_s += ms[-1] + ms[-2] + ms[-3]
     gains = np.array([STAT_GEM_GAIN_NORMAL, STAT_GEM_GAIN_NORMAL, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_FEVER], dtype=np.int64)
+    space = (k_items, k_starts, gems6, fixed6)
     return DualState(
-        (k_items, k_starts, gems6, fixed6), k_orig, dual.gear_rank, dual.mini_sig,
+        space, k_orig, _reduce_dual_space(space, k_orig, signed=True), dual.gear_rank, dual.mini_sig,
         np.clip(min_s, 0, MAX_STAT), np.clip(max_s + GEM_BUDGET * gains, 0, MAX_STAT),
         int(max_s[0]), dual.init_values, dual.init_prices,
     )
@@ -1719,7 +1770,7 @@ def _init_pincer_dual(dual: DualState, points: np.ndarray, pp_box: tuple[int, in
         ], dtype=np.float64),
     ))
     base_mus = np.zeros_like(base_lams)
-    base_ve, base_vf = _eval_10p_caps_batch(dual.space, points, pp_box, dual.max_pre_pp, base_lams, base_mus)
+    base_ve, base_vf = _eval_10p_caps_batch(dual.signed.space, points, pp_box, dual.max_pre_pp, base_lams, base_mus)
     return (cost_e, cost_f, float(w_ov_m_ff), float(w_ov_m_ft)), (base_lams, base_mus, base_ve, base_vf)
 
 
@@ -1844,7 +1895,7 @@ def solve_fg_exact(
         if cached_zero[0].shape[0] == 0:
             return ExactFgSolve(all_fg, empty_out)
     if len(elig) < limit:
-        _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, max_rounds=3, n_centers=10)
+        _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, neighbors=dual.signed.neighbors)
         if len(elig) < limit and cached_zero is None:
             cached_zero = extract_at(0.0)
             if cached_zero[0].shape[0] == 0:
@@ -1889,7 +1940,7 @@ def solve_fg_exact(
                 fg_dual, points, pp_box, base_lams,
                 (
                     lambda arr: _score_and_record_fg(arr, evaluators, eff_tables, fg_state, 0, limit),
-                    lambda: _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit),
+                    lambda: _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, neighbors=dual.signed.neighbors),
                     lambda: len(elig), limit,
                 ),
             )

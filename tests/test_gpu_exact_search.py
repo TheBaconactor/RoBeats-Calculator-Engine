@@ -53,7 +53,20 @@ def test_eval_seed_and_polish_expands_two_waves_and_matches_eval_genomes():
     inputs = search_inputs()
     centers = sample_genomes(inputs, n=4, seed=99)
     seed_res, _ = exact_search.eval_genomes(inputs, centers, lambda: False)
-    genomes, res, stats = exact_search.eval_seed_and_polish(inputs, centers, lambda: False, n_expand=2, n_polish=3)
+    from gear_optimizer.solver.exact_dual import _build_priced_space, _reduce_dual_space
+
+    space, ids, *_ = _build_priced_space(inputs)
+    neighbors = _reduce_dual_space(space, ids, signed=False).neighbors
+    genomes, res, stats = exact_search.eval_seed_and_polish(
+        inputs, centers, lambda: False, neighbors=neighbors, n_expand=2, n_polish=3,
+    )
+    starts, item_ids = neighbors
+    for slot in range(9):
+        pool_slot = min(slot, 6)
+        allowed = {*centers[:, slot], *item_ids[starts[pool_slot]:starts[pool_slot + 1]]}
+        if pool_slot == 6:
+            allowed.update(centers[:, 6:9].ravel())
+        assert set(genomes[:, slot]) <= allowed
     assert genomes.shape[0] > centers.shape[0]
     assert np.all(np.diff(genomes[:, 6:9], axis=1) >= 0), "minis sorted"
     assert int(res[:, 0].max()) >= int(seed_res[:, 0].max()), "polish cannot worsen seed best"
@@ -429,8 +442,6 @@ def test_a_runtime_reset_discards_the_memo():
 def _item_upload_args(fill: int = 0):
     return (
         np.full((8, fields.ITEM_STAT_DIM), fill, dtype=np.int32),
-        np.zeros(fields.MAX_SLOTS, dtype=np.int32),
-        np.ones(fields.MAX_SLOTS, dtype=np.int32),
         np.full(fields.ITEM_STAT_DIM, fill, dtype=np.int32),
     )
 
@@ -608,7 +619,7 @@ def test_the_culled_shortlist_search_finds_the_exhaustive_winners_every_time(n_n
     n_genomes = 24
     device.ensure_ready()
     device.upload_timeline(inputs.timed_song.timeline_key, exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload)
-    device.upload_items(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr)
+    device.upload_items(inputs.item_stats, inputs.base_fixed_stats_arr)
     kernels.load_population_kernel(sample_genomes(inputs, n_genomes), n_genomes)
     flags = gpu_color_flags(inputs.color_flags)
     shortlist = device.upload_shortlist(inputs.ftff_shortlist)

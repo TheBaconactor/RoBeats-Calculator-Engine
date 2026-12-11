@@ -253,7 +253,7 @@ def test_exact_bnb_matches_bruteforce_top_k(seed, primary, secondary, mode, high
 
     submitted_calls: list[int] = []
     callbacks = ExactCallbacks(
-        seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit),
+        seed_and_polish=cpu_seed_and_polish(evaluate, gear_rank, mini_sig, limit),
         voronoi_scan=cpu_voronoi_scanner(inputs.curves),
     )
     exact = solve_base_exact(
@@ -346,7 +346,7 @@ def test_exact_top51_search_matches_unpruned_pool_enumeration(tmp_path):
 
     production_evaluate = _cpu_eval_factory(production_inputs)
     callbacks = ExactCallbacks(
-        seed_and_polish=cpu_seed_and_polish(production_inputs, production_evaluate, production_gear_rank, production_mini_sig, limit),
+        seed_and_polish=cpu_seed_and_polish(production_evaluate, production_gear_rank, production_mini_sig, limit),
         voronoi_scan=cpu_voronoi_scanner(curves),
     )
     exact_base = solve_base_exact(
@@ -421,7 +421,7 @@ def test_exact_fg_eligible_leaderboard_matches_bruteforce(tmp_path, seed, primar
     scanner = cpu_voronoi_scanner(inputs.curves)
     pincer = cpu_voronoi_pincer_scanner(inputs.curves, payload)
     callbacks = ExactCallbacks(
-        seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit),
+        seed_and_polish=cpu_seed_and_polish(evaluate, gear_rank, mini_sig, limit),
         voronoi_scan=scanner,
     )
     exact_base = solve_base_exact(inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks)
@@ -507,7 +507,7 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     )
     bf_elig = _eligible_fg_map(all_genomes, bf_res[:, 0], bf_st, bf_fg_rows, gear_rank, mini_sig)
 
-    callbacks = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner)
+    callbacks = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner)
     exact_base = solve_base_exact(inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks)
     # Prove the counterexample preconditions: Base top-2 has 0 eligible loadouts, and true FG #1 < Base #2!
     elig_in_base_top2 = _eligible_fg_map(
@@ -556,7 +556,7 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path):
 
     scanner = cpu_voronoi_scanner(inputs.curves)
     pincer = cpu_voronoi_pincer_scanner(inputs.curves, payload)
-    callbacks = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner)
+    callbacks = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner)
 
     exact_base = solve_base_exact(
         inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks, stream_chunk=16
@@ -607,7 +607,7 @@ def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path, n_minis):
 
     never_abort = lambda: False
     gpu_eval = lambda genomes, min_floor, on_sub: eval_genomes(inputs, genomes, never_abort, min_floor=min_floor, on_submitted=on_sub)
-    gpu_seed = lambda centers, on_sub: eval_seed_and_polish(inputs, centers, never_abort, on_submitted=on_sub)
+    gpu_seed = lambda centers, neighbors, on_sub: eval_seed_and_polish(inputs, centers, never_abort, neighbors=neighbors, on_submitted=on_sub)
     gpu_scan = lambda surfaces, relief, vertices, box, params: voronoi_scan(surfaces, relief, vertices, box, params, never_abort)
     gpu_pincer = lambda tl_ctx, surfaces, dual_tables, box, params: voronoi_pincer_scan(tl_ctx, surfaces, dual_tables, box, params, never_abort)
 
@@ -653,7 +653,7 @@ def test_fg_unsorted_gear_rank_across_slots_matches_bruteforce(tmp_path):
     assert len(bf_elig) >= limit
 
     callbacks = ExactCallbacks(
-        seed_and_polish=cpu_seed_and_polish(inputs, evaluate, rev_rank, mini_sig, limit),
+        seed_and_polish=cpu_seed_and_polish(evaluate, rev_rank, mini_sig, limit),
         voronoi_scan=cpu_voronoi_scanner(inputs.curves),
     )
     exact_base = solve_base_exact(inputs, payload, (rev_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks)
@@ -675,3 +675,54 @@ def test_fg_unsorted_gear_rank_across_slots_matches_bruteforce(tmp_path):
     )
     got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, rev_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
+
+
+def test_reduced_dual_pools_preserve_exact_caps():
+    from gear_optimizer.solver.exact_dual import _eval_10p_caps_batch, _eval_vertex, _reduce_dual_space
+
+    rng = np.random.default_rng(819)
+    slot = rng.integers(-20, 50, (14, 6))
+    dominated = slot[0] - 1
+    weaker_elem = slot[0].copy()
+    weaker_elem[5] -= 2
+    rows = np.vstack((dominated, weaker_elem, *(slot[0] for _ in range(4)), slot, slot[0] + 1))
+    starts = np.arange(8, dtype=np.int64) * len(rows)
+    items = np.concatenate([rows + index for index in range(7)])
+    ids = np.arange(1, len(items) + 1, dtype=np.int32)
+    full = (items, starts, rng.integers(0, 5, (6, 6)), np.zeros(6, dtype=np.int64))
+    nn = _reduce_dual_space(full, ids, signed=False)
+    signed = _reduce_dual_space(full, ids, signed=True)
+    for reduced in (nn, signed):
+        assert len(reduced.orig_ids) < len(ids)
+        np.testing.assert_array_equal(reduced.space[0], items[reduced.orig_ids - 1])
+    points = stat_curves().f64["Perfect Points"]
+    pp_box = (0, 160)
+    used, win = np.empty(5), np.empty(9, dtype=np.int64)
+    for prices in np.vstack((np.zeros(5), np.eye(5), rng.uniform(0, 8, (32, 5)))):
+        want = _eval_vertex(full, points, pp_box, prices, used, win)
+        got = _eval_vertex(nn.space, points, pp_box, prices, used, win)
+        assert np.float64(got).tobytes() == np.float64(want).tobytes()
+    lams = np.vstack((np.zeros(5), rng.uniform(-8, 8, (32, 5))))
+    mus = np.vstack((np.zeros(5), rng.uniform(0, 3, (32, 5))))
+    want = _eval_10p_caps_batch(full, points, pp_box, 130, lams, mus)
+    got = _eval_10p_caps_batch(signed.space, points, pp_box, 130, lams, mus)
+    assert [a.tobytes() for a in got] == [a.tobytes() for a in want]
+
+
+def test_piece_compaction_respects_every_vertex_and_distinct_minis():
+    from gear_optimizer.solver.exact_bnb import _piece_bounds, _prep_piece_tables
+
+    starts = np.array([0, 2, 3, 4, 5, 6, 7, 12], dtype=np.int64)
+    ids = np.arange(starts[-1], dtype=np.int32)
+    items = np.zeros((len(ids), 6), dtype=np.int64)
+    items[1, 0] = -4
+    items[7:, :2] = [[5, 1], [4, 4], [3, 5], [1, 3], [0, 0]]
+    prices = np.eye(5)[:2].copy()
+    bounds = _piece_bounds(items, starts, prices)
+
+    compact, tables, _ = _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([1.0, 2.0]))
+    np.testing.assert_array_equal(compact, [0, 1, 2, 3, 4, 5, 6, 9])
+    np.testing.assert_array_equal(tables[1], [0, 2, 3, 4, 5, 6])
+    np.testing.assert_array_equal(tables[7], [9, 8, 7])
+    np.testing.assert_array_equal(tables[3], [12, 12])
+    assert _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([0.0, 0.0])) is None
