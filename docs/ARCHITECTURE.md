@@ -13,14 +13,18 @@ The repository has two supported runtime surfaces:
 - the HTTP service, which isolates each optimization request and launches the
   command-line optimizer in a child process.
 
-The outer Base and Force Greats search (`gear_optimizer/solver/exact_bnb.py`,
-`gear_optimizer/solver/exact_dual.py`) uses capless GPU-accelerated exact
-Voronoi Branch-and-Cut for Base and GPU point-wise Pincer Branch-and-Cut
-(coupled Step-Up + Step-Down Base dominance with a 10-price pre-gem dual) for
-Force Greats. With hierarchical region splitting and resumable chunked DFS with
-online bound raising, it proves exact `#1..#51` loadouts across the entire pool
-(both Base and eligible `FG > Base`) without cap-exhausted approximations, and
-passes every retained loadout through canonical integer rescore.
+The production solver separates the two ranking objectives: Base and eligible
+Force Greats (FG > Base for the same effective loadout). Both use a complete
+branch-and-cut traversal of the admitted item pools, accelerated by GPU
+scans and exact gem scoring. The Base solver constructs five-price dual
+ceilings and Voronoi regions; FG adds pre-gem prices and gem caps derived
+from Step-Up and Step-Down Base dominance. Heuristic seeds raise the
+initial score floor but never determine completeness.
+
+The mathematical model, bounds and exactness conditions are described in
+[Exact loadout search](math/EXACT_LOADOUT_SEARCH.md). Up to 51 distinct
+effective results per board are retained, with FG publication subject to
+host replay validation and refill.
 
 ## Command-line optimizer
 
@@ -34,8 +38,8 @@ flowchart TD
     F --> G["Startup CPU work: timeline and FG frontier caches"]
     G --> I["pipeline.workers.solve_queue: one process per worker"]
     I --> J["Song preparation"]
-    J --> K["Exact Base search (one of the run's GPU processes), then the FG turn"]
-    K --> L["Decode and host-only exact FG materialization"]
+    J --> K["CPU exact search with GPU Base and FG callbacks"]
+    K --> L["Host replay, FG refill if needed, canonical rescore"]
     L --> N["Canonicalization (pipeline.storing)"]
     N --> O["Atomic SQLite persistence"]
 ```
@@ -51,14 +55,14 @@ flowchart TD
 
 The parent process runs no GPU work and the workers load no Taichi: the run's
 few GPU processes each own a Taichi/Vulkan runtime (a GPU executor thread,
-initialized on the process's main thread on macOS) and run the workers' GAs.
+initialized on the process's main thread on macOS) and execute the workers' GPU scans, seed/polish and exact scoring requests.
 
 ## Execution and ownership
 
 `gear_optimizer/pipeline/workers.py` solves the queue on `Workers` processes
 (config.ini). Each worker takes the next task from a shared queue, solves it
-(`pipeline/solve.py`: preparation, the exact Base search on whichever of the run's GPU
-processes takes it first, the FG turn and the host-only finish) and stores it
+(`pipeline/solve.py`: preparation, host-side Base and FG traversal using a GPU process for bounds and exact
+scoring, then host replay and refill) and stores it
 (`pipeline/storing.py`), the path the service's persistent worker takes for one
 request with its own GPU executor. A Taichi runtime commits ~1.3 GiB up front on
 Windows, so the run holds a fixed few (`_GPU_PROCESSES`), not one per worker;
@@ -70,9 +74,13 @@ lost GPU.
 
 ```mermaid
 flowchart LR
-    A["Worker: song preparation"] --> B["A GPU process: exact Base search"]
-    B --> C["Worker: FG turn, decode, FG planning, host-only FG materialization"]
-    C --> D["Worker: canonicalize and store"]
+    A["Worker: song preparation"] --> B["Worker: Base branch-and-cut"]
+    B <-->|Scan and score| G["GPU executor process"]
+    B --> C["Worker: FG Pincer search"]
+    C <-->|Scan and score| G
+    C --> F["Worker: replay and FG refill"]
+    F -->|Expand search when needed| C
+    F --> D["Worker: canonicalize and store"]
     D --> E[("SQLite")]
 ```
 
@@ -95,16 +103,17 @@ The main execution owners are:
 - `gear_optimizer/gpu/executor.py` for all GPU execution: in each GPU
   process one owner thread initializes Taichi and runs every GPU call.
 
-Force Great payload materialization is CPU-only and runs on the worker's main
-thread; it never initializes or accesses the GPU.
+Force Great payload materialization is CPU-only. The host reconstructs and validates
+plans, can try the next surface for a rejected plan, and requests a wider exact
+search if the playable board is short or falls below the unsearched cutoff.
+This is separate from normal GPU scoring.
 
 ## Search, scoring, and Force Great frontiers
 
 ### Exact Voronoi & Pincer Branch-and-Cut search
 
-- `gear_optimizer/solver/exact_dual.py` extracts exact Base Pareto surfaces and
-  exact-cell reachable FG surfaces and computes 5-price Base and 10-price
-  gem-capped FG dual bounds; `gear_optimizer/solver/exact_bnb.py` runs capless
+- `gear_optimizer/solver/exact_dual.py` extracts Base Pareto surfaces and computes five-price Base and ten-price
+  gem-capped FG dual bounds; FG surface extraction is on the GPU; `gear_optimizer/solver/exact_bnb.py` runs capless
   hierarchical Branch-and-Cut + resumable chunked DFS;
   `gear_optimizer/solver/search_inputs.py` holds `SearchInputs`.
 - `gear_optimizer/gpu/exact_search.py` and `gear_optimizer/gpu/fg_scoring.py` execute
@@ -140,7 +149,8 @@ Force Great behavior is split by responsibility:
 
 - `gear_optimizer/frontier/` owns the exact numba producer (Base and Force Great) and the disk caches of its output,
   including the startup prebuild; nothing there loads Taichi;
-- `gear_optimizer/solver/fg_scoring.py` owns the exact gem search over a song's scoring bundle;
+- `gear_optimizer/gpu/fg_scoring.py` owns production FG surface screening and exact batch gem scoring;
+- `gear_optimizer/solver/fg_scoring.py` supplies host reference scoring, result decoding and next-surface rescoring for replay retries;
 - `gear_optimizer/trace/` owns a surface's play: trace reconstruction, activation witnesses, the note graph and its hit
   schedule, physical replay and the persisted FG payload; and
 - `gear_optimizer/solver/scoring/` owns canonical exact rescore of retained
@@ -157,10 +167,10 @@ surface and the Force Great results the FG stage published);
 `pipeline/canonical.py` turns it into store rows (exact replays, which must
 give the Base search's scores, identity and stats, each computed once) and
 `store_solve` merges them with `store.db.store_results()` and prints what the
-database holds. Every Force
-Great result the FG stage evaluated stays attached to its loadout with its
-replay, whether or not it beats the meta score; the store's FG board lists
-only those that do.
+database holds. The solve publishes the final Base winners and the playable eligible FG
+winners; candidates considered only for bounds or rejected by replay are
+not included in the stored solve. The database can retain previously stored
+results on a surviving row according to its board merge rules.
 
 The database boundary is `gear_optimizer/store` (see DATABASE_SCHEMA.md):
 `schema` for connections, the DDL and migrations; `boards` for board order and
@@ -222,6 +232,14 @@ requests cannot share mutable optimizer state.
 7. **Fail loudly:** malformed score payloads, missing exact surfaces,
    incompatible schemas, and GPU failures do not produce plausible fallback
    results.
+
+## Search invariants
+
+- A score floor may prune only a region with a sound upper bound below it.
+- Floor-limited Base evaluations must not be cached as unrestricted exact scores.
+- The GPU surface workspace and traversal batch sizes are not search cutoffs.
+- Effective identity is resolved before the top-k cutoff; gear names and three-Mini signature multisets must remain representable.
+- FG replay rejection triggers refill when required, not a heuristic replacement board.
 
 ## Verification layers
 
