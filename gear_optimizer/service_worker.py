@@ -167,7 +167,7 @@ def _merge_traces(
 
 def solve(request: dict[str, Any], executor: Any) -> list[dict[str, Any]]:
     """One chart's T5 leaderboard, solved completely in memory. Direct callers promote synchronously; `main()` hands
-    encoding and SQLite promotion to its background writer, and reports the commit separately for a `waitForPromotion` request."""
+    encoding and SQLite promotion to its background writer, and reports the commit separately for catalog maintenance."""
     from gear_optimizer.pipeline.solve import solve_song
 
     engine_paths = paths()
@@ -257,7 +257,10 @@ def main() -> int:
                     answer = {"ok": True, "loadouts": loadouts}
                 except Exception as exc:
                     # A failed request leaves nothing behind; the worker keeps serving unless its GPU is gone.
-                    answer = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "restart": is_fatal_gpu_error(exc)}
+                    answer = {
+                        "ok": False, "error": f"{type(exc).__name__}: {exc}",
+                        "restart": is_fatal_gpu_error(exc, recognize_driver_messages=False),
+                    }
                 except BaseException as exc:
                     answer = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "restart": True}
                 finally:

@@ -12,7 +12,7 @@ import pytest
 
 from gear_optimizer import robeatsmeta_service as service
 from gear_optimizer import service_worker as worker
-from gear_optimizer.gpu.executor import GpuServiceTimeoutError
+from gear_optimizer.gpu.executor import GpuFatalError, GpuServiceTimeoutError
 
 # The worker's side of the protocol, for the tests of the service's side.
 _FAKE_WORKER = textwrap.dedent("""
@@ -29,6 +29,8 @@ _FAKE_WORKER = textwrap.dedent("""
             print("not json", flush=True)
         if action == "lost-gpu":
             print(json.dumps({"ok": False, "error": "GPU gone", "restart": True}), flush=True)
+            sys.stdin.read()
+            break
         elif action == "fail":
             print(json.dumps({"ok": False, "error": "bad chart", "restart": False}), flush=True)
         else:
@@ -38,6 +40,8 @@ _FAKE_WORKER = textwrap.dedent("""
         elif promotion is not None:
             print(json.dumps({"promotionId": promotion, "error": None}), flush=True)
             promotion = None
+    if promotion is not None:
+        print(json.dumps({"promotionId": promotion, "error": None}), flush=True)
 """)
 
 
@@ -105,6 +109,21 @@ def test_a_lost_process_fails_its_request_and_the_next_one_starts_fresh(solve_wo
         solve_worker.request({"action": action})
     assert solve_worker.request({"n": 1}) == [{"n": 1}]
     assert solve_worker.starts == 2
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_worker_drains_catalog_promotions_on_shutdown_and_reported_gpu_failure(solve_worker, restart):
+    from concurrent.futures import Future
+
+    promotion = Future()
+    solve_worker.request({"n": 1}, promotion=promotion)
+    assert not promotion.done()
+    if restart:
+        with pytest.raises(RuntimeError, match="GPU gone"):
+            solve_worker.request({"action": "lost-gpu"})
+    else:
+        solve_worker.stop()
+    assert promotion.result(timeout=2) is None
 
 
 def test_stray_output_is_not_an_answer(solve_worker):
@@ -202,9 +221,16 @@ def test_a_failed_request_is_answered_and_the_worker_keeps_serving(monkeypatch):
     assert solves == 2
 
 
+def test_chart_error_text_cannot_stop_the_shared_worker(monkeypatch):
+    answers, solves = _serve(monkeypatch, [ValueError("invalid chart field: device lost"), None])
+    assert answers[0]["restart"] is False
+    assert answers[1]["ok"] is True
+    assert solves == 2
+
+
 @pytest.mark.parametrize("failure", [
     GpuServiceTimeoutError("GPU service request timed out"),
-    RuntimeError("Vulkan: VK_ERROR_DEVICE_LOST (device lost)"),
+    GpuFatalError("Vulkan: VK_ERROR_DEVICE_LOST (device lost)"),
 ])
 def test_a_request_that_lost_the_gpu_ends_the_worker(monkeypatch, failure):
     answers, solves = _serve(monkeypatch, [failure, None])

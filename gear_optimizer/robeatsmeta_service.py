@@ -425,8 +425,10 @@ def _run_root() -> Path:
 
 
 class _SolveWorker:
-    """A service_worker process answering one JSON line per request. It starts on its first request and a failure that
-    needs a new process stops it. `frontier_root`: its own frontier caches (default: the shared ones)."""
+    """A warm worker with one solve reply per request and separate catalog commit acknowledgments.
+
+    `frontier_root` overrides the shared frontier caches. A fatal solve stops the worker after its writes drain.
+    """
 
     _module = "gear_optimizer.service_worker"
     _answer = "loadouts"
@@ -509,11 +511,8 @@ class _SolveWorker:
         if graceful:
             with contextlib.suppress(OSError):
                 proc.stdin.close()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                logger.warning("solve worker pid %s did not drain within 5 s; killing", proc.pid)
-        if proc.poll() is None:
+            proc.wait()
+        elif proc.poll() is None:
             with contextlib.suppress(OSError):
                 if hasattr(os, "killpg"):
                     os.killpg(proc.pid, signal.SIGKILL)  # with its GPU children
@@ -555,7 +554,7 @@ class _SolveWorker:
                     with self._promotion_lock:
                         self._promotions.pop(promotion_id, None)
                 if response.get("restart"):
-                    self._stop()
+                    self._stop(graceful=True)
                 raise RuntimeError(response["error"])
             return response[self._answer]
 

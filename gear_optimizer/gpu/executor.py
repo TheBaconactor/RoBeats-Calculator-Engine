@@ -57,7 +57,7 @@ _FATAL_DRIVER_MARKERS = (
 )
 
 
-def is_fatal_gpu_error(exc: BaseException) -> bool:
+def is_fatal_gpu_error(exc: BaseException, *, recognize_driver_messages: bool = True) -> bool:
     """Whether `exc`, or an exception it was raised from, means this process can no longer use its GPU: the engine's
     own GpuFatalError or a driver's device loss."""
     seen: set[int] = set()
@@ -69,7 +69,9 @@ def is_fatal_gpu_error(exc: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, GpuFatalError):
             return True
-        if any(marker in f"{type(current).__name__}: {current}".lower() for marker in _FATAL_DRIVER_MARKERS):
+        if recognize_driver_messages and any(
+            marker in f"{type(current).__name__}: {current}".lower() for marker in _FATAL_DRIVER_MARKERS
+        ):
             return True
         pending += [current.__cause__, current.__context__]
     return False
@@ -201,7 +203,15 @@ class GpuExecutor:
                     raise RuntimeError(f"GpuExecutor aborted: {self._abort_reason}")
                 future.set_result(ctx.run(fn, *args, **kwargs))
             except BaseException as exc:
-                future.set_exception(exc)
+                if not isinstance(exc, GpuFatalError) and is_fatal_gpu_error(exc):
+                    failure = GpuFatalError(str(exc))
+                    failure.__cause__ = exc
+                    future.set_exception(failure)
+                    del failure
+                else:
+                    future.set_exception(exc)
+            finally:
+                del item, future, ctx, fn, args, kwargs
         _finalize_gpu()
 
 
@@ -223,7 +233,10 @@ def start_gpu_executor() -> GpuExecutor:
     if sys.platform == "darwin":
         from . import device
 
-        device.ensure_ready()
+        try:
+            device.ensure_ready()
+        except Exception as exc:
+            raise GpuFatalError(f"GPU runtime initialization failed: {exc}") from exc
     executor = get_gpu_executor()
     executor.start()
     return executor

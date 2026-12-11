@@ -47,6 +47,17 @@ def test_read_header_reads_the_fields_without_the_notes(tmp_path):
     assert header["Song Name"] == "Shared IO Song"
 
 
+@pytest.mark.parametrize("long_notes", [-1, 3, 4])
+def test_chart_rejects_a_long_note_count_outside_its_note_count(tmp_path, long_notes):
+    song_path = tmp_path / "malformed.txt"
+    _write_song(song_path)
+    text = song_path.read_text()
+    song_path.write_text(text.replace("Long Notes\t1", f"Long Notes\t{long_notes}"))
+
+    with pytest.raises(ValueError, match="Long Notes must be between 0 and 2"):
+        read_chart(song_path)
+
+
 def test_read_header_rejects_a_line_without_a_tab(tmp_path):
     song_path = tmp_path / "bad_header.txt"
     song_path.write_text("Song Name\tBad\nPrimary Color: Rush\nSong Data\n0.0 0 0 1\n", encoding="utf-8")
