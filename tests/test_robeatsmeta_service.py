@@ -262,6 +262,7 @@ def test_the_solve_headers_come_first_when_a_chart_lacks_them():
     pytest.param({"chartText": "Song Data\n" + "1000\t0\t0\t1\n" * 4001}, id="too-many-events"),
     pytest.param({"chartText": "Song Data\n", "timingMode": "zero_ms"}, id="unknown-timing-mode"),
     pytest.param({"chartText": "Song Data\n", "reasoning": "extreme"}, id="unknown-reasoning"),
+    pytest.param({"chartText": "Song Data\n", "waitForPromotion": "yes"}, id="nonboolean-promotion-wait"),
 ])
 def test_a_bad_request_is_refused(data_root, request_payload):
     with pytest.raises(service.RequestError):
@@ -560,7 +561,8 @@ def test_a_catalog_pass_solves_the_described_charts_the_catalog_lacks(data_root,
         ("New (Hard) by Artist", "non-precise"),
         ("New (Hard) by Artist", "precise"),
     ]
-    assert all(set(r) == {"jobId", "targetSongId", "timingMode"} for r in solved)
+    assert all(set(r) == {"jobId", "targetSongId", "timingMode", "waitForPromotion"} for r in solved)
+    assert all(r["waitForPromotion"] is True for r in solved)
     assert len({r["jobId"] for r in solved}) == 2
 
 
@@ -806,7 +808,11 @@ def test_a_rebuild_resolves_every_described_chart_built_or_not(data_root, monkey
         ("Built by Artist", "non-precise"), ("Built by Artist", "precise"),
     ]
     # The missing-chart pass names its jobs alike, so a rebuild and that pass over one chart join one solve.
-    assert all(set(r) == {"jobId", "targetSongId", "timingMode"} and r["jobId"].startswith("catalog-") for r in solved)
+    assert all(
+        set(r) == {"jobId", "targetSongId", "timingMode", "waitForPromotion"}
+        and r["jobId"].startswith("catalog-") and r["waitForPromotion"] is True
+        for r in solved
+    )
     assert {k: status[k] for k in ("running", "total", "built", "failed", "stopped")} == {
         "running": False, "total": 4, "built": 2, "failed": 2, "stopped": False,
     }

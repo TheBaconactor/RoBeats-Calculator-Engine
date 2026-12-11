@@ -280,10 +280,13 @@ class SolveRequest:
     uploaded: bool
     custom_pool: dict[str, list[Any]]
     promotes: bool  # into the catalog database
+    wait_for_promotion: bool  # catalog builds count a song only after its catalog write commits
 
     def key(self) -> str:
         """Two requests join only with the same job and the same inputs: job ids can slug alike."""
-        inputs = json.dumps([self.reasoning, self.timing_mode, self.custom_pool, self.chart_text], sort_keys=True)
+        inputs = json.dumps(
+            [self.reasoning, self.timing_mode, self.custom_pool, self.chart_text, self.wait_for_promotion], sort_keys=True
+        )
         return f"{self.job}:{hashlib.sha256(inputs.encode()).hexdigest()[:16]}"
 
     def worker_payload(self) -> dict[str, Any]:
@@ -294,6 +297,7 @@ class SolveRequest:
             "customPool": self.custom_pool,
             "promoteTo": str(paths().database) if self.promotes else None,
             "uploaded": self.uploaded,
+            "waitForPromotion": self.wait_for_promotion,
         }
 
 
@@ -408,8 +412,13 @@ def parse_request(request: dict[str, Any]) -> SolveRequest:
     if reasoning not in REASONING_LEVELS:
         raise RequestError(f"unknown reasoning {request.get('reasoning')!r}")
     pool = _custom_pool(request)
+    wait_for_promotion = request.get("waitForPromotion", False)
+    if not isinstance(wait_for_promotion, bool):
+        raise RequestError("waitForPromotion must be a boolean")
+    promotes = not uploaded_text and not any(pool.values())
     return SolveRequest(job, song_name, _with_solve_headers(chart_text, song_name, timing_mode), timing_mode, reasoning,
-                        uploaded=bool(uploaded_text), custom_pool=pool, promotes=not uploaded_text and not any(pool.values()))
+                        uploaded=bool(uploaded_text), custom_pool=pool, promotes=promotes,
+                        wait_for_promotion=wait_for_promotion and promotes)
 
 
 # --- solves ------------------------------------------------------------------
@@ -700,7 +709,7 @@ def _build_catalog_entry(song_id: str, mode: str) -> bool:
     raises ServiceNotReady. Every pass names a chart's job alike, so two passes over one chart join one solve."""
     digest = hashlib.sha256(f"{song_id}|{mode}".encode()).hexdigest()[:16]
     try:
-        solve({"jobId": f"catalog-{digest}", "targetSongId": song_id, "timingMode": mode})
+        solve({"jobId": f"catalog-{digest}", "targetSongId": song_id, "timingMode": mode, "waitForPromotion": True})
     except ServiceNotReady:
         raise
     except Exception:  # noqa: BLE001 - one bad chart must not stop the rest of the catalog

@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import textwrap
+import threading
 
 import pytest
 
@@ -231,3 +232,91 @@ def test_background_promoter_uses_bounded_queue():
         assert promoter._queue.maxsize == worker._PROMOTE_QUEUE_MAXSIZE
     finally:
         promoter.drain()
+
+
+def test_a_waiting_catalog_build_is_answered_as_failed_when_the_sqlite_write_fails(monkeypatch):
+    import sqlite3
+
+    _quiet_startup(monkeypatch)
+    from gear_optimizer.gpu import executor as gpu_executor
+
+    def solve(_request, _executor):
+        worker._deferred_promotions.get().append(([], {}, "db.sqlite", "precise", "Song", "T5"))
+        return [{"score": 1}]
+
+    def fail_write(_encoded, _target, _mode, _song, _tier):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(worker, "solve", solve)
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", fail_write)
+    monkeypatch.setattr(gpu_executor, "start_gpu_executor", lambda: object())
+    line = json.dumps({"chartText": "c", "songName": "Song", "waitForPromotion": True}) + "\n"
+    monkeypatch.setattr(worker.sys, "stdin", io.StringIO(line))
+    out = io.StringIO()
+    monkeypatch.setattr(worker.sys, "stdout", out)
+
+    assert worker.main() == 0
+    (answer,) = [json.loads(answer) for answer in out.getvalue().splitlines()]
+    assert answer["ok"] is False
+    assert "catalog promotion failed for Song (precise)" in answer["error"]
+    assert answer["restart"] is False
+
+
+def test_a_waiting_catalog_build_is_answered_after_the_sqlite_commit(monkeypatch):
+    _quiet_startup(monkeypatch)
+    from gear_optimizer.gpu import executor as gpu_executor
+
+    def solve(_request, _executor):
+        worker._deferred_promotions.get().append(([], {}, "db.sqlite", "precise", "Song", "T5"))
+        return [{"score": 1}]
+
+    writes: list[str] = []
+    monkeypatch.setattr(worker, "solve", solve)
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", lambda *_args: writes.append("committed"))
+    monkeypatch.setattr(gpu_executor, "start_gpu_executor", lambda: object())
+    line = json.dumps({"chartText": "c", "songName": "Song", "waitForPromotion": True}) + "\n"
+    monkeypatch.setattr(worker.sys, "stdin", io.StringIO(line))
+    out = io.StringIO()
+    monkeypatch.setattr(worker.sys, "stdout", out)
+
+    assert worker.main() == 0
+    assert writes == ["committed"]
+    assert [json.loads(answer) for answer in out.getvalue().splitlines()] == [
+        {"ok": True, "loadouts": [{"score": 1}]}
+    ]
+
+
+def test_a_full_promotion_queue_cannot_stall_the_solve_loop(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def slow_write(_encoded, _target, _mode, song, _tier):
+        if song == "first":
+            started.set()
+            assert release.wait(timeout=5.0)
+
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", slow_write)
+    promoter = worker._BackgroundPromoter(maxsize=1, retry_delays=(0.0,))
+    try:
+        first = promoter.enqueue([], {}, "db.sqlite", "precise", "first", "T5")
+        assert started.wait(timeout=5.0)
+        second = promoter.enqueue([], {}, "db.sqlite", "precise", "second", "T5")
+
+        handed_off: list[object] = []
+
+        def enqueue_third():
+            handed_off.append(promoter.enqueue([], {}, "db.sqlite", "precise", "third", "T5"))
+
+        thread = threading.Thread(target=enqueue_third)
+        thread.start()
+        thread.join(timeout=1.0)
+        assert not thread.is_alive(), "a full promotion queue blocked the handoff"
+        (third,) = handed_off
+        with pytest.raises(RuntimeError, match="promotion queue is full"):
+            third.result()
+    finally:
+        release.set()
+        promoter.drain()
+    assert first.result() is None and second.result() is None

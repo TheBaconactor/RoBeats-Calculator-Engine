@@ -1,10 +1,11 @@
 """The :8765 service's solve process: one JSON request per stdin line, one JSON answer per stdout line. The GPU executor
 keeps Taichi and the kernels warm between requests, responses bypass scratch SQLite and zlib round-trips, uploaded charts
-keep throwaway frontiers purely in memory, and catalog promotions drain on a background FIFO thread."""
+keep throwaway frontiers purely in memory, and catalog promotions drain on a background FIFO thread with optional commit acknowledgment."""
 
 from __future__ import annotations
 
 from contextvars import ContextVar
+from concurrent.futures import Future
 import contextlib
 import json
 import logging
@@ -60,7 +61,7 @@ class _BackgroundPromoter:
         maxsize: int = _PROMOTE_QUEUE_MAXSIZE,
         retry_delays: tuple[float, ...] = _PROMOTE_RETRY_DELAYS_S,
     ) -> None:
-        self._queue: queue.Queue[tuple | None] = queue.Queue(maxsize=maxsize)
+        self._queue: queue.Queue[tuple[tuple, Future] | None] = queue.Queue(maxsize=maxsize)
         self._retry_delays = retry_delays
         self._lock = threading.Lock()
         self._succeeded = 0
@@ -70,8 +71,16 @@ class _BackgroundPromoter:
 
     def enqueue(
         self, merged: list[boards.Row], decoded_traces: dict[str, Traces], target: str, mode: str, song: str, tier: str
-    ) -> None:
-        self._queue.put((merged, decoded_traces, target, mode, song, tier))
+    ) -> Future:
+        """Hand a promotion to the writer without blocking the solve loop; the future completes after its commit."""
+        future: Future = Future()
+        try:
+            self._queue.put_nowait(((merged, decoded_traces, target, mode, song, tier), future))
+        except queue.Full:
+            future.set_exception(RuntimeError(f"catalog promotion queue is full for {song} ({mode})"))
+            with self._lock:
+                self._failed += 1
+        return future
 
     def _promote_with_retry(self, item: tuple) -> bool:
         merged, decoded_traces, target, mode, song, tier = item
@@ -105,10 +114,16 @@ class _BackgroundPromoter:
 
     def _run(self) -> None:
         while True:
-            item = self._queue.get()
-            if item is None:
+            queued = self._queue.get()
+            if queued is None:
                 return
+            item, future = queued
             ok = self._promote_with_retry(item)
+            if ok:
+                future.set_result(None)
+            else:
+                _merged, _decoded_traces, _target, mode, song, _tier = item
+                future.set_exception(RuntimeError(f"catalog promotion failed for {song} ({mode})"))
             with self._lock:
                 if ok:
                     self._succeeded += 1
@@ -151,8 +166,8 @@ def _merge_traces(
 
 
 def solve(request: dict[str, Any], executor: Any) -> list[dict[str, Any]]:
-    """One chart's T5 leaderboard, solved completely in memory. Direct callers promote synchronously; `main()` defers
-    encoding and SQLite promotion until after the JSON reply is flushed."""
+    """One chart's T5 leaderboard, solved completely in memory. Direct callers promote synchronously; `main()` hands
+    encoding and SQLite promotion to its background writer, and a `waitForPromotion` request waits for that commit."""
     from gear_optimizer.pipeline.solve import solve_song
 
     engine_paths = paths()
@@ -220,7 +235,12 @@ def main() -> int:
                     if executor is None:
                         executor = start_gpu_executor()
                         reassert_process_background_only()
-                    answer = {"ok": True, "loadouts": solve(request, executor)}
+                    loadouts = solve(request, executor)
+                    promotions = [promoter.enqueue(*job) for job in deferred]
+                    if request.get("waitForPromotion"):
+                        for promotion in promotions:
+                            promotion.result()
+                    answer = {"ok": True, "loadouts": loadouts}
                 except Exception as exc:
                     # A failed request leaves nothing behind; the worker keeps serving unless its GPU is gone.
                     answer = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "restart": is_fatal_gpu_error(exc)}
@@ -230,8 +250,6 @@ def main() -> int:
                     _deferred_promotions.reset(token)
                 answers.write(json.dumps(answer, separators=(",", ":")) + "\n")
                 answers.flush()
-                for job in deferred:
-                    promoter.enqueue(*job)
                 # Past the memory guard's limit the worker exits after answering; the service starts a fresh one.
                 if answer.get("restart") or memory_release_requested():
                     break
