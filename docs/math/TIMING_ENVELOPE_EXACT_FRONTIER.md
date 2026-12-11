@@ -135,7 +135,10 @@ the GPU product path; it is not CPU fallback scoring.
 
 The frontier is exact for the supported timing windows, chart ordering, lane
 constraints, and scoring surface. It does not claim to model arbitrary player
-behavior outside those declared actions. The outer gear/Mini search uses exact branch and bound over the eligible item pools.
+behavior outside those declared actions. The outer gear/Mini search uses
+[exact Base Voronoi and FG Pincer branch-and-cut](EXACT_LOADOUT_SEARCH.md)
+over the eligible item pools; physical FG replay and refill are separate
+publication steps.
 
 ## Verification
 
