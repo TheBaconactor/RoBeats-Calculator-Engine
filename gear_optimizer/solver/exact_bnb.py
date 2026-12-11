@@ -1058,7 +1058,7 @@ def _score_and_record_precomputed(
                 checked_floor[key] = req
     eks_iter = pre_eks if pre_eks is not None else map(tuple, _eff_keys_batch(genomes, gear_rank, mini_sig).tolist())
     # Skip dominated rows strictly below the current #limit cutoff (keeping all ties at #limit for deterministic hashing).
-    cutoff = int(tk_box[0] + 0.5) if len(elig) >= limit else 0
+    cutoff = max(min_fg_floor, int(tk_box[0] + 0.5) if len(elig) >= limit else 0)
     changed = False
     for idx, (ek, bsc, key) in enumerate(zip(eks_iter, b_scores, st_keys, strict=True)):
         scored_eff.add(ek)
@@ -1073,20 +1073,6 @@ def _score_and_record_precomputed(
         _refresh_tk(elig, tk_box, limit)
 
 
-def _genomes_base_stats7(genomes: np.ndarray, inputs: SearchInputs) -> np.ndarray:
-    """Compute exact pre-gem `[PP, CM, FM, primary, secondary, FT, FF]` for `(N, 9)` genomes on CPU."""
-    st = inputs.base_fixed_stats_arr[None, :] + inputs.item_stats[genomes].sum(axis=1)
-    cf = inputs.color_flags
-    p_w = np.array([cf["is_p_ft"], cf["is_p_ff"], cf["is_p_fm"], cf["is_p_cm"], cf["is_p_pp"]], dtype=np.int32)
-    s_w = np.array([cf["is_s_ft"], cf["is_s_ff"], cf["is_s_fm"], cf["is_s_cm"], cf["is_s_pp"]], dtype=np.int32)
-    out = np.empty((genomes.shape[0], 7), dtype=np.int32)
-    out[:, :3] = st[:, :3]
-    out[:, 3] = st[:, 5:10] @ p_w
-    out[:, 4] = st[:, 5:10] @ s_w
-    out[:, 5:7] = st[:, 3:5]
-    return out
-
-
 def _score_and_record_fg(
     genomes: np.ndarray,
     evaluators: tuple[BatchEvaluator, FgBatchEvaluator],
@@ -1095,59 +1081,11 @@ def _score_and_record_fg(
     min_fg_floor: int,
     limit: int,
     pre_eks: list[tuple[int, ...]] | None = None,
-    inputs: SearchInputs | None = None,
 ) -> None:
-    """Evaluate exact Base and eligible-floored FG scores for `genomes`, recording all `FG > Base` winners.
-
-    When `min_fg_floor > 0` and `inputs` is supplied, scores floored FG first on CPU-summed `base_stats` and calls GPU
-    Base evaluation ONLY on loadouts whose exact FG score reaches `min_fg_floor` (eliminating ~90% of Base GPU work).
-    """
+    """Evaluate Base first so FG scores only cells that can strictly beat that loadout's Base."""
     if genomes.shape[0] == 0:
         return
     evaluate_batch, evaluate_fg = evaluators
-    if min_fg_floor > 0 and inputs is not None:
-        gear_rank, mini_sig = eff_tables
-        elig, all_fg, scored_eff, checked_floor, tk_box = state
-        b_st = _genomes_base_stats7(genomes, inputs)
-        st_keys = [tuple(row) for row in b_st.tolist()]
-        fresh_idx: list[int] = []
-        batch_seen_k: set[tuple[int, ...]] = set()
-        for idx, key in enumerate(st_keys):
-            if key in all_fg or key in batch_seen_k or checked_floor.get(key, 1 << 60) <= min_fg_floor:
-                continue
-            batch_seen_k.add(key)
-            fresh_idx.append(idx)
-        if fresh_idx:
-            extra = evaluate_fg(
-                np.ascontiguousarray(b_st[fresh_idx], dtype=np.int32),
-                np.full(len(fresh_idx), min_fg_floor, dtype=np.int64),
-            )
-            all_fg.update(extra)
-            for key in batch_seen_k:
-                if key not in all_fg and min_fg_floor < checked_floor.get(key, 1 << 60):
-                    checked_floor[key] = min_fg_floor
-        eks_list = pre_eks if pre_eks is not None else list(map(tuple, _eff_keys_batch(genomes, gear_rank, mini_sig).tolist()))
-        cutoff = max(min_fg_floor, int(tk_box[0] + 0.5) if len(elig) >= limit else 0)
-        cand_idx: list[int] = []
-        for idx, (ek, key) in enumerate(zip(eks_list, st_keys, strict=True)):
-            scored_eff.add(ek)
-            w = all_fg.get(key)
-            if w is not None and int(w.inner_row[0]) >= cutoff:
-                cand_idx.append(idx)
-        if not cand_idx:
-            return
-        sub_g = genomes[cand_idx]
-        sub_r, sub_s = evaluate_batch(sub_g, 0, None)
-        changed = False
-        for li, idx in enumerate(cand_idx):
-            ek, key = eks_list[idx], st_keys[idx]
-            fsc = int(all_fg[key].inner_row[0])
-            if fsc > int(sub_r[li, 0]) and (ek not in elig or fsc > elig[ek][0]):
-                elig[ek] = (fsc, key, tuple(sub_g[li].tolist()), sub_r[li].copy(), sub_s[li].copy())
-                changed = True
-        if changed:
-            _refresh_tk(elig, tk_box, limit)
-        return
     b_res, b_st = evaluate_batch(genomes, 0, None)
     _score_and_record_precomputed((genomes, b_res, b_st), evaluate_fg, eff_tables, state, min_fg_floor, limit, pre_eks)
 
@@ -1181,7 +1119,7 @@ def _seed_fg_eligible(
             break
         old_tk = tk_box[0]
         floor_i = int(old_tk + 0.5) if len(elig) >= limit else 0
-        _score_and_record_fg(nb[keep_idx], evaluators, eff_tables, state, floor_i, limit, keep_ek, inputs)
+        _score_and_record_fg(nb[keep_idx], evaluators, eff_tables, state, floor_i, limit, keep_ek)
         if len(elig) >= limit and tk_box[0] <= old_tk + 0.5:
             break
         centers = [v[2] for v in sorted(elig.values(), key=lambda x: -x[0])[:n_centers]]
@@ -1869,7 +1807,7 @@ def solve_fg_exact(
             return 0.0
         old_tk = tk_box[0]
         floor_i = int(old_tk + 0.5) if len(elig) >= limit else 0
-        _score_and_record_fg(genomes[keep_idx], evaluators, eff_tables, fg_state, floor_i, limit, keep_ek, inputs)
+        _score_and_record_fg(genomes[keep_idx], evaluators, eff_tables, fg_state, floor_i, limit, keep_ek)
         new_tk = tk_box[0]
         return max(0.0, (new_tk - old_tk) / max_phi) if new_tk > old_tk and max_phi > 0.0 else 0.0
 
