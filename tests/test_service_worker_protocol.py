@@ -6,6 +6,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -16,6 +17,7 @@ from gear_optimizer.gpu.executor import GpuServiceTimeoutError
 # The worker's side of the protocol, for the tests of the service's side.
 _FAKE_WORKER = textwrap.dedent("""
     import json, sys, time
+    promotion = None
     for line in sys.stdin:
         request = json.loads(line)
         action = request.get("action")
@@ -31,6 +33,11 @@ _FAKE_WORKER = textwrap.dedent("""
             print(json.dumps({"ok": False, "error": "bad chart", "restart": False}), flush=True)
         else:
             print(json.dumps({"ok": True, "loadouts": [request]}), flush=True)
+        if "promotionId" in request:
+            promotion = request["promotionId"]
+        elif promotion is not None:
+            print(json.dumps({"promotionId": promotion, "error": None}), flush=True)
+            promotion = None
 """)
 
 
@@ -54,6 +61,34 @@ def solve_worker(tmp_path, monkeypatch):
 def test_one_process_answers_every_request(solve_worker):
     assert solve_worker.request({"n": 1}) == [{"n": 1}]
     assert solve_worker.request({"n": 2}) == [{"n": 2}]
+    assert solve_worker.starts == 1
+
+
+def test_pending_catalog_promotion_releases_the_solve_slot(solve_worker, monkeypatch):
+    from types import SimpleNamespace
+
+    submitted = threading.Event()
+    request = solve_worker.request
+
+    def observe(payload, *, promotion=None):
+        result = request(payload, promotion=promotion)
+        if promotion is not None:
+            submitted.set()
+        return result
+
+    monkeypatch.setattr(solve_worker, "request", observe)
+    monkeypatch.setattr(service, "_warm_worker", solve_worker)
+    monkeypatch.setattr(service, "_solve_semaphore", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(service, "_SOLVE_TIMEOUT_S", 3)
+    catalog = SimpleNamespace(wait_for_promotion=True, worker_payload=lambda: {"n": 1})
+    optimize = SimpleNamespace(wait_for_promotion=False, worker_payload=lambda: {"n": 2})
+
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        catalog_result = threads.submit(service._run_solve, catalog)
+        assert submitted.wait(timeout=2)
+        assert not catalog_result.done()
+        assert service._run_solve(optimize) == [{"n": 2}]
+        assert catalog_result.result(timeout=2) == [{"n": 1, "promotionId": 0}]
     assert solve_worker.starts == 1
 
 
@@ -251,16 +286,15 @@ def test_a_waiting_catalog_build_is_answered_as_failed_when_the_sqlite_write_fai
     monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
     monkeypatch.setattr(worker.db, "promote_rows", fail_write)
     monkeypatch.setattr(gpu_executor, "start_gpu_executor", lambda: object())
-    line = json.dumps({"chartText": "c", "songName": "Song", "waitForPromotion": True}) + "\n"
+    line = json.dumps({"chartText": "c", "songName": "Song", "promotionId": 7}) + "\n"
     monkeypatch.setattr(worker.sys, "stdin", io.StringIO(line))
     out = io.StringIO()
     monkeypatch.setattr(worker.sys, "stdout", out)
 
     assert worker.main() == 0
-    (answer,) = [json.loads(answer) for answer in out.getvalue().splitlines()]
-    assert answer["ok"] is False
-    assert "catalog promotion failed for Song (precise)" in answer["error"]
-    assert answer["restart"] is False
+    answer, promotion = [json.loads(answer) for answer in out.getvalue().splitlines()]
+    assert answer["ok"] is True
+    assert promotion == {"promotionId": 7, "error": "catalog promotion failed for Song (precise)"}
 
 
 def test_a_waiting_catalog_build_is_answered_after_the_sqlite_commit(monkeypatch):
@@ -276,7 +310,7 @@ def test_a_waiting_catalog_build_is_answered_after_the_sqlite_commit(monkeypatch
     monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
     monkeypatch.setattr(worker.db, "promote_rows", lambda *_args: writes.append("committed"))
     monkeypatch.setattr(gpu_executor, "start_gpu_executor", lambda: object())
-    line = json.dumps({"chartText": "c", "songName": "Song", "waitForPromotion": True}) + "\n"
+    line = json.dumps({"chartText": "c", "songName": "Song", "promotionId": 7}) + "\n"
     monkeypatch.setattr(worker.sys, "stdin", io.StringIO(line))
     out = io.StringIO()
     monkeypatch.setattr(worker.sys, "stdout", out)
@@ -284,7 +318,7 @@ def test_a_waiting_catalog_build_is_answered_after_the_sqlite_commit(monkeypatch
     assert worker.main() == 0
     assert writes == ["committed"]
     assert [json.loads(answer) for answer in out.getvalue().splitlines()] == [
-        {"ok": True, "loadouts": [{"score": 1}]}
+        {"ok": True, "loadouts": [{"score": 1}]}, {"promotionId": 7, "error": None}
     ]
 
 

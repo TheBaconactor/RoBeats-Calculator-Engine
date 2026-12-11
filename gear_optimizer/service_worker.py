@@ -167,7 +167,7 @@ def _merge_traces(
 
 def solve(request: dict[str, Any], executor: Any) -> list[dict[str, Any]]:
     """One chart's T5 leaderboard, solved completely in memory. Direct callers promote synchronously; `main()` hands
-    encoding and SQLite promotion to its background writer, and a `waitForPromotion` request waits for that commit."""
+    encoding and SQLite promotion to its background writer, and reports the commit separately for a `waitForPromotion` request."""
     from gear_optimizer.pipeline.solve import solve_song
 
     engine_paths = paths()
@@ -217,6 +217,17 @@ def main() -> int:
     from gear_optimizer.core.logging_config import configure_default_logging
 
     answers = sys.stdout
+    answer_lock = threading.Lock()
+
+    def send(answer: dict[str, Any]) -> None:
+        with answer_lock:
+            answers.write(json.dumps(answer, separators=(",", ":")) + "\n")
+            answers.flush()
+
+    def acknowledge(promotion_id: int, future: Future) -> None:
+        error = future.exception()
+        send({"promotionId": promotion_id, "error": str(error) if error is not None else None})
+
     with open(os.devnull, "w", encoding="utf-8") as devnull, contextlib.redirect_stdout(devnull):
         sys.__stdout__ = devnull
         configure_default_logging()
@@ -230,16 +241,19 @@ def main() -> int:
             for line in sys.stdin:
                 deferred: list[tuple] = []
                 token = _deferred_promotions.set(deferred)
+                acknowledgment = None
                 try:
                     request = json.loads(line)
                     if executor is None:
                         executor = start_gpu_executor()
                         reassert_process_background_only()
                     loadouts = solve(request, executor)
-                    promotions = [promoter.enqueue(*job) for job in deferred]
-                    if request.get("waitForPromotion"):
-                        for promotion in promotions:
-                            promotion.result()
+                    if "promotionId" in request:
+                        (job,) = deferred
+                        acknowledgment = request["promotionId"], promoter.enqueue(*job)
+                    else:
+                        for job in deferred:
+                            promoter.enqueue(*job)
                     answer = {"ok": True, "loadouts": loadouts}
                 except Exception as exc:
                     # A failed request leaves nothing behind; the worker keeps serving unless its GPU is gone.
@@ -248,8 +262,10 @@ def main() -> int:
                     answer = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "restart": True}
                 finally:
                     _deferred_promotions.reset(token)
-                answers.write(json.dumps(answer, separators=(",", ":")) + "\n")
-                answers.flush()
+                send(answer)
+                if acknowledgment is not None:
+                    promotion_id, future = acknowledgment
+                    future.add_done_callback(lambda done, pid=promotion_id: acknowledge(pid, done))
                 # Past the memory guard's limit the worker exits after answering; the service starts a fresh one.
                 if answer.get("restart") or memory_release_requested():
                     break
