@@ -19,27 +19,22 @@ from ..data.loadout_equivalence import representative_mini_names
 from ..domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
 from ..gamedata import STATS, Gear, Mini
 from ..stats import GEM_KINDS
-from .boards import Row, served_rows
+from .boards import Boards, Row, served_rows
 from .db import load_boards, load_traces, store_results
-from .records import FgResult, Loadout, MetaResult, encode_trace
+from .records import FgResult, Loadout, MetaResult, Traces, encode_trace
 from .schema import connect
 
 _GC_KEYS = ("Perfect Points", "Combo Multiplier", "Fever Multiplier", "Element")
 
 
-def best_loadouts(
-    conn: sqlite3.Connection,
-    mode: str,
-    song: str,
-    tier: str = "T5",
-    *,
-    limit: int = LOADOUTS_PER_SONG_LIMIT,
+def _format_best_loadouts(
+    meta: Sequence[Loadout],
+    fg: Sequence[Loadout],
+    traces: Mapping[str, Traces],
     gears: Mapping[str, Gear] | None = None,
     minis: Mapping[str, Mini] | None = None,
 ) -> list[dict[str, Any]]:
-    meta, fg = served_rows(load_boards(conn, mode, song, tier), limit)
     fg_hashes = {x.loadout_hash for x in fg}
-    traces = load_traces(conn, mode, song, tier, {x.loadout_hash for x in meta} | fg_hashes)
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for x in meta:
@@ -58,6 +53,38 @@ def best_loadouts(
         entry["force"] = fg_payload(x, traces[x.loadout_hash].fg)
         out.append(entry)
     return out
+
+
+def best_loadouts(
+    conn: sqlite3.Connection,
+    mode: str,
+    song: str,
+    tier: str = "T5",
+    *,
+    limit: int = LOADOUTS_PER_SONG_LIMIT,
+    gears: Mapping[str, Gear] | None = None,
+    minis: Mapping[str, Mini] | None = None,
+) -> list[dict[str, Any]]:
+    meta, fg = served_rows(load_boards(conn, mode, song, tier), limit)
+    traces = load_traces(conn, mode, song, tier, {x.loadout_hash for x in meta} | {x.loadout_hash for x in fg})
+    return _format_best_loadouts(meta, fg, traces, gears, minis)
+
+
+def best_loadouts_from_rows(
+    rows: Sequence[Row],
+    traces: Mapping[str, Traces],
+    *,
+    limit: int = LOADOUTS_PER_SONG_LIMIT,
+    gears: Mapping[str, Gear] | None = None,
+    minis: Mapping[str, Mini] | None = None,
+) -> list[dict[str, Any]]:
+    """Format already-merged board rows directly from decoded traces without a SQLite/zlib round-trip."""
+    boards = Boards(
+        [row.loadout for row in rows if row.loadout.on_meta],
+        [row.loadout for row in rows if row.loadout.on_fg],
+    )
+    meta, fg = served_rows(boards, limit)
+    return _format_best_loadouts(meta, fg, traces, gears, minis)
 
 
 def read_best_loadouts(

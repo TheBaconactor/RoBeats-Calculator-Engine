@@ -5,16 +5,19 @@ import json
 import subprocess
 import sys
 import textwrap
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from gear_optimizer import robeatsmeta_service as service
 from gear_optimizer import service_worker as worker
-from gear_optimizer.gpu.executor import GpuServiceTimeoutError
+from gear_optimizer.gpu.executor import GpuFatalError, GpuServiceTimeoutError
 
 # The worker's side of the protocol, for the tests of the service's side.
 _FAKE_WORKER = textwrap.dedent("""
     import json, sys, time
+    promotion = None
     for line in sys.stdin:
         request = json.loads(line)
         action = request.get("action")
@@ -26,10 +29,19 @@ _FAKE_WORKER = textwrap.dedent("""
             print("not json", flush=True)
         if action == "lost-gpu":
             print(json.dumps({"ok": False, "error": "GPU gone", "restart": True}), flush=True)
+            sys.stdin.read()
+            break
         elif action == "fail":
             print(json.dumps({"ok": False, "error": "bad chart", "restart": False}), flush=True)
         else:
             print(json.dumps({"ok": True, "loadouts": [request]}), flush=True)
+        if "promotionId" in request:
+            promotion = request["promotionId"]
+        elif promotion is not None:
+            print(json.dumps({"promotionId": promotion, "error": None}), flush=True)
+            promotion = None
+    if promotion is not None:
+        print(json.dumps({"promotionId": promotion, "error": None}), flush=True)
 """)
 
 
@@ -56,6 +68,34 @@ def test_one_process_answers_every_request(solve_worker):
     assert solve_worker.starts == 1
 
 
+def test_pending_catalog_promotion_releases_the_solve_slot(solve_worker, monkeypatch):
+    from types import SimpleNamespace
+
+    submitted = threading.Event()
+    request = solve_worker.request
+
+    def observe(payload, *, promotion=None):
+        result = request(payload, promotion=promotion)
+        if promotion is not None:
+            submitted.set()
+        return result
+
+    monkeypatch.setattr(solve_worker, "request", observe)
+    monkeypatch.setattr(service, "_warm_worker", solve_worker)
+    monkeypatch.setattr(service, "_solve_semaphore", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(service, "_SOLVE_TIMEOUT_S", 3)
+    catalog = SimpleNamespace(wait_for_promotion=True, worker_payload=lambda: {"n": 1})
+    optimize = SimpleNamespace(wait_for_promotion=False, worker_payload=lambda: {"n": 2})
+
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        catalog_result = threads.submit(service._run_solve, catalog)
+        assert submitted.wait(timeout=2)
+        assert not catalog_result.done()
+        assert service._run_solve(optimize) == [{"n": 2}]
+        assert catalog_result.result(timeout=2) == [{"n": 1, "promotionId": 0}]
+    assert solve_worker.starts == 1
+
+
 def test_a_failed_request_keeps_the_process(solve_worker):
     with pytest.raises(RuntimeError, match="bad chart"):
         solve_worker.request({"action": "fail"})
@@ -69,6 +109,21 @@ def test_a_lost_process_fails_its_request_and_the_next_one_starts_fresh(solve_wo
         solve_worker.request({"action": action})
     assert solve_worker.request({"n": 1}) == [{"n": 1}]
     assert solve_worker.starts == 2
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_worker_drains_catalog_promotions_on_shutdown_and_reported_gpu_failure(solve_worker, restart):
+    from concurrent.futures import Future
+
+    promotion = Future()
+    solve_worker.request({"n": 1}, promotion=promotion)
+    assert not promotion.done()
+    if restart:
+        with pytest.raises(RuntimeError, match="GPU gone"):
+            solve_worker.request({"action": "lost-gpu"})
+    else:
+        solve_worker.stop()
+    assert promotion.result(timeout=2) is None
 
 
 def test_stray_output_is_not_an_answer(solve_worker):
@@ -166,9 +221,16 @@ def test_a_failed_request_is_answered_and_the_worker_keeps_serving(monkeypatch):
     assert solves == 2
 
 
+def test_chart_error_text_cannot_stop_the_shared_worker(monkeypatch):
+    answers, solves = _serve(monkeypatch, [ValueError("invalid chart field: device lost"), None])
+    assert answers[0]["restart"] is False
+    assert answers[1]["ok"] is True
+    assert solves == 2
+
+
 @pytest.mark.parametrize("failure", [
     GpuServiceTimeoutError("GPU service request timed out"),
-    RuntimeError("Vulkan: VK_ERROR_DEVICE_LOST (device lost)"),
+    GpuFatalError("Vulkan: VK_ERROR_DEVICE_LOST (device lost)"),
 ])
 def test_a_request_that_lost_the_gpu_ends_the_worker(monkeypatch, failure):
     answers, solves = _serve(monkeypatch, [failure, None])
@@ -181,3 +243,140 @@ def test_past_the_memory_guard_the_worker_exits_after_answering(monkeypatch):
     answers, solves = _serve(monkeypatch, [None, None])
     assert answers == [{"ok": True, "loadouts": [{"score": 1}]}]
     assert solves == 1
+
+
+def test_background_promoter_retries_transient_sqlite_lock_and_counts_success(monkeypatch):
+    import sqlite3
+
+    calls: list[str] = []
+
+    def fake_promote(_encoded, _target, _mode, song, _tier):
+        calls.append(song)
+        if len(calls) < 3:
+            raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", fake_promote)
+    promoter = worker._BackgroundPromoter(maxsize=4, retry_delays=(0.0, 0.0))
+    promoter.enqueue([], {}, "db.sqlite", "precise", "LockedSong", "T5")
+    promoter.drain()
+    assert calls == ["LockedSong", "LockedSong", "LockedSong"]
+    assert promoter.stats() == {"pending": 0, "succeeded": 1, "failed": 0}
+
+
+def test_background_promoter_counts_permanent_failures_and_keeps_draining(monkeypatch):
+    import sqlite3
+
+    calls: list[str] = []
+
+    def fake_promote(_encoded, _target, _mode, song, _tier):
+        calls.append(song)
+        if song == "AlwaysLocked":
+            raise sqlite3.OperationalError("database is locked")
+        if song == "ReadOnly":
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", fake_promote)
+    promoter = worker._BackgroundPromoter(maxsize=4, retry_delays=(0.0, 0.0))
+    promoter.enqueue([], {}, "db.sqlite", "precise", "AlwaysLocked", "T5")
+    promoter.enqueue([], {}, "db.sqlite", "precise", "ReadOnly", "T5")
+    promoter.enqueue([], {}, "db.sqlite", "precise", "Healthy", "T5")
+    promoter.drain()
+    assert calls == ["AlwaysLocked", "AlwaysLocked", "AlwaysLocked", "ReadOnly", "Healthy"]
+    assert promoter.stats() == {"pending": 0, "succeeded": 1, "failed": 2}
+
+
+def test_background_promoter_uses_bounded_queue():
+    promoter = worker._BackgroundPromoter()
+    try:
+        assert promoter._queue.maxsize == worker._PROMOTE_QUEUE_MAXSIZE
+    finally:
+        promoter.drain()
+
+
+def test_a_waiting_catalog_build_is_answered_as_failed_when_the_sqlite_write_fails(monkeypatch):
+    import sqlite3
+
+    _quiet_startup(monkeypatch)
+    from gear_optimizer.gpu import executor as gpu_executor
+
+    def solve(_request, _executor):
+        worker._deferred_promotions.get().append(([], {}, "db.sqlite", "precise", "Song", "T5"))
+        return [{"score": 1}]
+
+    def fail_write(_encoded, _target, _mode, _song, _tier):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(worker, "solve", solve)
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", fail_write)
+    monkeypatch.setattr(gpu_executor, "start_gpu_executor", lambda: object())
+    line = json.dumps({"chartText": "c", "songName": "Song", "promotionId": 7}) + "\n"
+    monkeypatch.setattr(worker.sys, "stdin", io.StringIO(line))
+    out = io.StringIO()
+    monkeypatch.setattr(worker.sys, "stdout", out)
+
+    assert worker.main() == 0
+    answer, promotion = [json.loads(answer) for answer in out.getvalue().splitlines()]
+    assert answer["ok"] is True
+    assert promotion == {"promotionId": 7, "error": "catalog promotion failed for Song (precise)"}
+
+
+def test_a_waiting_catalog_build_is_answered_after_the_sqlite_commit(monkeypatch):
+    _quiet_startup(monkeypatch)
+    from gear_optimizer.gpu import executor as gpu_executor
+
+    def solve(_request, _executor):
+        worker._deferred_promotions.get().append(([], {}, "db.sqlite", "precise", "Song", "T5"))
+        return [{"score": 1}]
+
+    writes: list[str] = []
+    monkeypatch.setattr(worker, "solve", solve)
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", lambda *_args: writes.append("committed"))
+    monkeypatch.setattr(gpu_executor, "start_gpu_executor", lambda: object())
+    line = json.dumps({"chartText": "c", "songName": "Song", "promotionId": 7}) + "\n"
+    monkeypatch.setattr(worker.sys, "stdin", io.StringIO(line))
+    out = io.StringIO()
+    monkeypatch.setattr(worker.sys, "stdout", out)
+
+    assert worker.main() == 0
+    assert writes == ["committed"]
+    assert [json.loads(answer) for answer in out.getvalue().splitlines()] == [
+        {"ok": True, "loadouts": [{"score": 1}]}, {"promotionId": 7, "error": None}
+    ]
+
+
+def test_a_full_promotion_queue_cannot_stall_the_solve_loop(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def slow_write(_encoded, _target, _mode, song, _tier):
+        if song == "first":
+            started.set()
+            assert release.wait(timeout=5.0)
+
+    monkeypatch.setattr(worker, "encode_rows_traces", lambda merged, _tr: merged)
+    monkeypatch.setattr(worker.db, "promote_rows", slow_write)
+    promoter = worker._BackgroundPromoter(maxsize=1, retry_delays=(0.0,))
+    try:
+        first = promoter.enqueue([], {}, "db.sqlite", "precise", "first", "T5")
+        assert started.wait(timeout=5.0)
+        second = promoter.enqueue([], {}, "db.sqlite", "precise", "second", "T5")
+
+        handed_off: list[object] = []
+
+        def enqueue_third():
+            handed_off.append(promoter.enqueue([], {}, "db.sqlite", "precise", "third", "T5"))
+
+        thread = threading.Thread(target=enqueue_third)
+        thread.start()
+        thread.join(timeout=1.0)
+        assert not thread.is_alive(), "a full promotion queue blocked the handoff"
+        (third,) = handed_off
+        with pytest.raises(RuntimeError, match="promotion queue is full"):
+            third.result()
+    finally:
+        release.set()
+        promoter.drain()
+    assert first.result() is None and second.result() is None

@@ -291,14 +291,12 @@ def test_a_custom_pool_runs_warm_and_never_promotes(data_root, worker):
     assert request["customPool"]["excludeGear"] == ["Some Hat"]
 
 
-def test_an_uploaded_chart_gets_its_own_worker_and_throwaway_frontiers(data_root, worker):
+def test_an_uploaded_chart_runs_warm_with_ephemeral_frontiers_and_never_promotes(data_root, worker):
     service.solve({"jobId": "job", "chartText": "Song Data\n1000\t0\t0\t1\n"})
     (request,) = worker
-    own = request["worker"]
-    assert own is not service._warm_worker
-    assert own._frontier_root == own._root and own._root.parent == data_root / "runs"
+    assert request["worker"] is service._warm_worker
     assert request["promoteTo"] is None and request["uploaded"] is True
-    assert not own._root.exists()
+    assert not (data_root / "runs").exists()
 
 
 def test_a_failed_upload_leaves_no_workspace(data_root, monkeypatch):
@@ -308,7 +306,7 @@ def test_a_failed_upload_leaves_no_workspace(data_root, monkeypatch):
     monkeypatch.setattr(service._SolveWorker, "request", fail)
     with pytest.raises(RuntimeError, match="no T5"):
         service.solve({"jobId": "job", "chartText": "Song Data\n1000\t0\t0\t1\n"})
-    assert list((data_root / "runs").iterdir()) == []
+    assert not (data_root / "runs").exists()
 
 
 def _hold_solves(monkeypatch) -> tuple[threading.Event, threading.Event, list[dict]]:
@@ -553,7 +551,12 @@ def test_a_catalog_pass_solves_the_described_charts_the_catalog_lacks(data_root,
     _write_export(data_root, (1, "Built", "Artist"), (2, "New (Hard)", "Artist"))
     _store_catalog(data_root, "Built by Artist")
     solved: list[dict] = []
-    monkeypatch.setattr(service, "solve", lambda request: solved.append(request) or [])
+    def solve(request, *, wait_for_promotion):
+        assert wait_for_promotion is True
+        solved.append(request)
+        return []
+
+    monkeypatch.setattr(service, "solve", solve)
 
     service.build_missing_catalog_songs()
 
@@ -587,7 +590,8 @@ def test_a_catalog_pass_goes_past_a_failed_chart_and_yields_to_a_drain(data_root
     _write_export(data_root, (1, "A", "Artist"), (2, "B", "Artist"), (3, "C", "Artist"))
     attempted: list[tuple[str, str]] = []
 
-    def solve(request):
+    def solve(request, *, wait_for_promotion):
+        assert wait_for_promotion is True
         attempted.append((request["targetSongId"], request["timingMode"]))
         if request["targetSongId"] == "A by Artist":
             raise RuntimeError("no T5")
@@ -791,7 +795,8 @@ def test_a_rebuild_resolves_every_described_chart_built_or_not(data_root, monkey
     _store_catalog(data_root, "Built by Artist")
     solved: list[dict] = []
 
-    def solve(request):
+    def solve(request, *, wait_for_promotion):
+        assert wait_for_promotion is True
         solved.append(request)
         if request["targetSongId"].startswith("Bad"):
             raise RuntimeError("no T5")
@@ -808,7 +813,10 @@ def test_a_rebuild_resolves_every_described_chart_built_or_not(data_root, monkey
         ("Built by Artist", "non-precise"), ("Built by Artist", "precise"),
     ]
     # The missing-chart pass names its jobs alike, so a rebuild and that pass over one chart join one solve.
-    assert all(set(r) == {"jobId", "targetSongId", "timingMode"} and r["jobId"].startswith("catalog-") for r in solved)
+    assert all(
+        set(r) == {"jobId", "targetSongId", "timingMode"} and r["jobId"].startswith("catalog-")
+        for r in solved
+    )
     assert {k: status[k] for k in ("running", "total", "built", "failed", "stopped")} == {
         "running": False, "total": 4, "built": 2, "failed": 2, "stopped": False,
     }
@@ -821,7 +829,8 @@ def test_one_rebuild_runs_at_a_time_and_a_drain_ends_it(data_root, monkeypatch):
     release = threading.Event()
     attempted: list[str] = []
 
-    def solve(request):
+    def solve(request, *, wait_for_promotion):
+        assert wait_for_promotion is True
         attempted.append(request["targetSongId"])
         release.wait(5)
         raise service.ServiceNotReady("a code update is draining")

@@ -976,7 +976,7 @@ def _score_on_cpu_cores(
     """``_score_grid_loadouts`` over contiguous chunks of loadouts on several cores."""
     count = int(loadouts.shape[0])
     chunk_count = min(_FG_CPU_SEARCH_WORKERS * _FG_CPU_SEARCH_CHUNKS_PER_WORKER, count)
-    if _FG_CPU_SEARCH_WORKERS <= 1 or chunk_count <= 1:
+    if _FG_CPU_SEARCH_WORKERS <= 1 or count < 32 or chunk_count <= 1:
         return _score_grid_loadouts(loadouts, budgets, floors, *shared_args)
     cuts = np.unique(np.linspace(0, count, chunk_count + 1, dtype=np.int64))
     futures = [

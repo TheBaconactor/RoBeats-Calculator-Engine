@@ -18,7 +18,7 @@ import zlib
 from pathlib import Path
 
 from gear_optimizer import settings
-from gear_optimizer.chart import read_header
+from gear_optimizer.chart import Chart, parse_chart, read_header
 from gear_optimizer.core.timing_modes import NON_PRECISE, PRECISE
 from gear_optimizer.domain.jobs import SharedRunContext, SongTask
 from gear_optimizer.settings import DIFFICULTIES, RunSettings
@@ -50,14 +50,23 @@ def chart_tasks(path: Path, run: RunSettings, context: SharedRunContext) -> list
     return _seeded_tasks([(chart, mode) for mode in _modes(chart)], run, context)
 
 
-class _Chart:
-    __slots__ = ("path", "name", "difficulty", "header")
+def chart_tasks_from_text(
+    chart_text: str, run: RunSettings, context: SharedRunContext, *, source: str = "<memory>"
+) -> list[SongTask]:
+    """One in-memory chart's solves without touching disk (the service worker's hot path)."""
+    parsed = parse_chart(chart_text, source=source)
+    chart = _Chart(source, "Hard", parsed.header, parsed=parsed)
+    return _seeded_tasks([(chart, mode) for mode in _modes(chart)], run, context)
 
-    def __init__(self, path: Path, difficulty: str, header: dict[str, str]):
+
+class _Chart:
+    __slots__ = ("path", "name", "difficulty", "header", "parsed")
+
+    def __init__(self, path: Path | str, difficulty: str, header, *, parsed: Chart | None = None):
         name = header.get("Song Name", "")
         if not name:
             raise ValueError(f"{path}: chart has no Song Name header")
-        self.path, self.name, self.difficulty, self.header = str(path), name, difficulty, header
+        self.path, self.name, self.difficulty, self.header, self.parsed = str(path), name, difficulty, header, parsed
 
 
 def _difficulties(run: RunSettings) -> tuple[str, ...]:
@@ -126,5 +135,7 @@ def _seeded_tasks(solves: list[tuple[_Chart, str]], run: RunSettings, context: S
                 while seed in used:
                     seed = secrets.randbits(32)
             used.add(seed)
-            tasks.append(SongTask(chart.path, chart.name, mode, context, seed, repeat, run.song_repeats))
+            tasks.append(
+                SongTask(chart.path, chart.name, mode, context, seed, repeat, run.song_repeats, chart=chart.parsed)
+            )
     return tasks

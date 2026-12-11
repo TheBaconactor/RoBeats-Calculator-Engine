@@ -69,6 +69,10 @@ class NativeSongGPUInputs(GaInputs):
 class NativeSongFGState:
     # The song's FG scoring bundle (pipeline.fg.prepare_fg_static), released once its FG results are materialized.
     fg_response_scoring_bundle: Any | None = None
+    # Cached FG bundle key derived once in prepare_native_song (avoids re-hashing 6 note arrays on load).
+    fg_bundle_key: tuple | None = None
+    # Optional background Future reading the raw compressed .npz bytes into the memory LRU during prepare + GA.
+    fg_prefetch_future: Any | None = None
 
 
 @dataclass

@@ -21,7 +21,7 @@ from gear_optimizer.frontier.cache import (
     cache_version,
     write_atomically,
 )
-from gear_optimizer.frontier.cache_scope import scoped_frontier_cache_dir
+from gear_optimizer.frontier.cache_scope import ephemeral_timeline_store, scoped_frontier_cache_dir
 from gear_optimizer.frontier.timeline_cache_serde import PAYLOAD_ARRAYS, encode_payload_npz
 from gear_optimizer.frontier.timeline_producer import (
     TimelineFrontierGridPayload,
@@ -250,6 +250,25 @@ def build_or_load_timeline_frontier_payload(
     candidate frontier.
     """
     global _last_load
+    ephemeral_store = ephemeral_timeline_store()
+    if ephemeral_store is not None:
+        t0 = time.perf_counter()
+        _check_note_count(song)
+        cache_key = _song_cache_key(song, curves)
+        cached_ephemeral = ephemeral_store.get(cache_key)
+        if cached_ephemeral is not None:
+            return cached_ephemeral
+        payload = build_timeline_payload(song, curves)
+        ephemeral_store[cache_key] = FrontierCacheLoad(
+            payload=payload, cache_key=cache_key, disk_path=Path(), cache_source="memory", elapsed_ms=0.0
+        )
+        return FrontierCacheLoad(
+            payload=payload,
+            cache_key=cache_key,
+            disk_path=Path(),
+            cache_source="built",
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
     cached = _last_load
     if cached is not None and cached[0] is song and cached[1] is curves:
         if _frontier_disk_cache_dir() == cached[2] and _frontier_payload_memory.get(cached[4].cache_key) is cached[3]:

@@ -67,7 +67,7 @@ def search_fg_loadouts(
         contenders = list(beam)
         if fresh_idx:
             fresh_arr = np.ascontiguousarray(hood_totals[fresh_idx], dtype=np.int32)
-            fresh_genomes = hood[fresh_idx].tolist()
+            fresh_genomes = hood[fresh_idx]
             for start in range(0, len(fresh_keys), _CHUNK):
                 stop = start + _CHUNK
                 chunk_keys = fresh_keys[start:stop]
@@ -77,7 +77,7 @@ def search_fg_loadouts(
                 for pos, key in enumerate(chunk_keys):
                     winner = rows.get(key)
                     if winner is not None:
-                        found[key] = (tuple(fresh_genomes[start + pos]), winner)
+                        found[key] = (tuple(fresh_genomes[start + pos].tolist()), winner)
                         contenders.append(key)
                     else:
                         pruned.add(key)

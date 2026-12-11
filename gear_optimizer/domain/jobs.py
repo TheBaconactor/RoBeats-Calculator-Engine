@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 from gear_optimizer.gamedata import Gear, Mini, StatCurves
+
+if TYPE_CHECKING:
+    from gear_optimizer.chart import Chart
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +32,7 @@ class SongTask:
     ga_seed: int | None = None
     repeat_index: int = 0  # the run number (1-based) of a song solved repeat_total times
     repeat_total: int = 0
+    chart: Chart | None = None  # pre-parsed chart when supplied in memory (skips disk read)
 
     @property
     def label(self) -> str:

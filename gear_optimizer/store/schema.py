@@ -21,7 +21,8 @@ class StoreVersionError(RuntimeError):
 def connect(path: str | os.PathLike[str], *, write: bool = False, timeout: float = 30.0) -> sqlite3.Connection:
     """Open the results database. A writer creates or migrates it; a reader requires the current version."""
     if write:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        if os.fspath(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(os.fspath(path), timeout=timeout)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")

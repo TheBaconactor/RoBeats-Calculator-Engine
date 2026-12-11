@@ -100,6 +100,9 @@ def parse_chart(text: str, *, source: str = "chart") -> Chart:
             raise ValueError(f"{source}: {key} header must be one of {ELEMENTS}, got {header.get(key)!r}")
     if not rows:
         raise ValueError(f"{source}: no notes (missing 'Song Data' section?)")
+    long_notes = _header_number(header, "Long Notes", int, source)
+    if not 0 <= long_notes < len(rows):
+        raise ValueError(f"{source}: Long Notes must be between 0 and {len(rows) - 1}")
 
     timestamps = np.asarray([row[0] for row in rows], dtype=np.float32)
     lanes = np.asarray([row[1] for row in rows], dtype=np.int32)
@@ -113,7 +116,7 @@ def parse_chart(text: str, *, source: str = "chart") -> Chart:
         note_types=np.ascontiguousarray(note_types[order]),
         lanes=np.ascontiguousarray(lanes[order]),
         last_note_time=_header_number(header, "Last Note Time", float, source),
-        long_notes=_header_number(header, "Long Notes", int, source),
+        long_notes=long_notes,
     )
 
 

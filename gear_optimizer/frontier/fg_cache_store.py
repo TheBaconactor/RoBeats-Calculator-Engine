@@ -10,16 +10,20 @@ so its metadata and tables always come from one write.
 
 from __future__ import annotations
 
+import io
 import logging
+import threading
 import tokenize
 import zipfile
 import zlib
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
 
 from gear_optimizer.core.array_signature import array_sig16
 from gear_optimizer.frontier.cache import FrontierCache, write_atomically
+from gear_optimizer.frontier.cache_scope import frontier_cache_is_ephemeral
 from gear_optimizer.rules import MAX_STAT
 
 from .fg_cache_keys import fg_response_cache_version, fg_response_disk_cache_dir, fg_response_frontier_bundle_cache_key
@@ -123,29 +127,125 @@ def purge_stale_version_cache_files(*, authorize_rotation: bool = False) -> int:
     return removed
 
 
+# Compressed .npz bytes LRU (~176 KB median per bundle -> ~1,100 hot charts in 192 MiB), avoiding repeat HDD reads
+# without keeping large decoded surface pools resident.
+_RAW_BUNDLE_MAX_BYTES = 192 * 1024 * 1024
+
+
+class _RawBundleBytesLru:
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max(0, int(max_bytes))
+        self._entries: OrderedDict[tuple, bytes] = OrderedDict()
+        self._used_bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple) -> bytes | None:
+        with self._lock:
+            raw = self._entries.get(key)
+            if raw is not None:
+                self._entries.move_to_end(key)
+            return raw
+
+    def put(self, key: tuple, raw: bytes) -> None:
+        size = len(raw)
+        if size > self._max_bytes:
+            return
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._used_bytes -= len(old)
+            self._entries[key] = raw
+            self._used_bytes += size
+            while self._used_bytes > self._max_bytes and self._entries:
+                _k, evicted = self._entries.popitem(last=False)
+                self._used_bytes -= len(evicted)
+
+    def pop_path(self, path: Path) -> None:
+        with self._lock:
+            stale = [key for key in self._entries if key[0] == path]
+            for key in stale:
+                self._used_bytes -= len(self._entries.pop(key))
+
+
+_raw_bundle_memory = _RawBundleBytesLru(_RAW_BUNDLE_MAX_BYTES)
+
+
+def _readable_stat(cache_key: tuple) -> tuple[Path, tuple] | None:
+    """Resolve the readable bundle path and its stat signature so external updates or mutations never serve stale RAM."""
+    path = FG_RESPONSE_FRONTIER_CACHE.readable_path(cache_key)
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return path, (path, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def save_payload(cache_key: tuple, payload: FgResponseFrontierCachePayload) -> None:
     """Write the payload as the key's bundle file (atomically: readers see the old file or the whole new one)."""
     arrays = bundle_arrays(payload, FG_RESPONSE_FRONTIER_CACHE.version())
-    write_atomically(FG_RESPONSE_FRONTIER_CACHE.file_path(cache_key), lambda tmp: write_bundle_npz(tmp, arrays))
+    target = FG_RESPONSE_FRONTIER_CACHE.file_path(cache_key)
+    write_atomically(target, lambda tmp: write_bundle_npz(tmp, arrays))
+    _raw_bundle_memory.pop_path(target)
 
 
-def read_bundle(path: Path) -> dict[str, np.ndarray]:
-    """Every array of a bundle file, its surface tables decoded to (columns, rows) uint32."""
-    with np.load(path, allow_pickle=False) as data:
+def read_bundle_bytes(raw: bytes) -> dict[str, np.ndarray]:
+    """Decode a bundle's raw .npz bytes into arrays with surface tables unpacked to (columns, rows) uint32."""
+    with np.load(io.BytesIO(raw), allow_pickle=False) as data:
         arrays = {name: data[name] for name in data.files}
     for name in _SURFACE_TABLES:
         arrays[name] = byte_plane_columns(arrays[name])
     return arrays
 
 
+def read_bundle(path: Path) -> dict[str, np.ndarray]:
+    """Every array of a bundle file, its surface tables decoded to (columns, rows) uint32."""
+    return read_bundle_bytes(path.read_bytes())
+
+
+def prefetch_compatible_bundle_bytes(cache_key: tuple) -> bytes | None:
+    """Load the key's compressed .npz bytes into the memory LRU (pure file I/O; safe to run on a background thread)."""
+    if frontier_cache_is_ephemeral():
+        return None
+    resolved = _readable_stat(cache_key)
+    if resolved is None:
+        return None
+    path, sig = resolved
+    raw = _raw_bundle_memory.get(sig)
+    if raw is not None:
+        return raw
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    _raw_bundle_memory.put(sig, raw)
+    return raw
+
+
 def read_compatible_bundle(cache_key: tuple) -> dict[str, np.ndarray] | None:
     """The arrays of the key's bundle file (`read_bundle`); None when no file of a compatible version exists."""
-    path = FG_RESPONSE_FRONTIER_CACHE.readable_path(cache_key)
-    if path is None:
+    resolved = _readable_stat(cache_key)
+    if resolved is None:
         return None
-    arrays = read_bundle(path)
+    path, sig = resolved
+    ephemeral = frontier_cache_is_ephemeral()
+    raw = None if ephemeral else _raw_bundle_memory.get(sig)
+    from_cache = raw is not None
+    if raw is None:
+        raw = path.read_bytes()
+    try:
+        arrays = read_bundle_bytes(raw)
+    except _UNREADABLE:
+        if from_cache:
+            _raw_bundle_memory.pop_path(path)
+        raise
     if str(arrays["version"].item()) not in FG_RESPONSE_FRONTIER_CACHE.compatible_versions():
+        if from_cache:
+            _raw_bundle_memory.pop_path(path)
         return None
+    if not ephemeral and not from_cache:
+        _raw_bundle_memory.put(sig, raw)
     return arrays
 
 

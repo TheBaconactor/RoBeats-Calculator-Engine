@@ -36,7 +36,7 @@ from gear_optimizer.trace.reconstruct import UnplayableTrace
 from ..solver.timing_envelope import TimedSong
 from ..stats import GEM_KINDS, apply_gems, total
 from ..store.boards import Row
-from ..store.records import FgResult, Loadout, MetaResult, encode_trace
+from ..store.records import FgResult, Loadout, MetaResult, Traces, encode_trace
 from .results import SolvedFg, SolvedLoadout, SongSolve
 
 logger = logging.getLogger(__name__)
@@ -60,14 +60,62 @@ class Identity:
 MetaScorer = Callable[[Mapping[str, int], TimedSong, StatCurves, int], tuple[int, dict[str, Any] | None]]
 
 
-def canonical_rows(
+class _TraceEncoder:
+    """Deduplicates zlib encoding for repeated meta and FG trace objects within one song."""
+
+    __slots__ = ("_meta", "_fg")
+
+    def __init__(self) -> None:
+        self._meta: dict[int, tuple[Any, bytes]] = {}
+        self._fg: dict[tuple[Any, ...], tuple[Any, bytes]] = {}
+
+    def meta(self, trace: dict[str, Any] | None) -> bytes | None:
+        if trace is None:
+            return None
+        meta_id = id(trace)
+        cached = self._meta.get(meta_id)
+        if cached is not None:
+            return cached[1]
+        blob = encode_trace(trace)
+        self._meta[meta_id] = (trace, blob)
+        return blob
+
+    def fg(self, trace: dict[str, Any] | None) -> bytes | None:
+        if trace is None:
+            return None
+        if trace.keys() == _FG_TRACE_KEYS:
+            frontier_obj = trace["frontier_trace"]
+            fg_key = (trace["raw_fever_fill"], trace["real_fever_time"], id(frontier_obj), trace["non_fever_base"])
+            cached = self._fg.get(fg_key)
+            if cached is not None:
+                return cached[1]
+            blob = encode_trace(trace)
+            self._fg[fg_key] = (frontier_obj, blob)
+            return blob
+        return encode_trace(trace)
+
+
+def encode_rows_traces(rows: Sequence[Row], decoded_traces: Mapping[str, Traces]) -> list[Row]:
+    """Encode decoded trace dicts onto `rows`, deduplicating repeated trace objects within the song."""
+    encoder = _TraceEncoder()
+    encoded: list[Row] = []
+    for row in rows:
+        tr = decoded_traces.get(row.loadout.loadout_hash)
+        meta_blob = row.meta_trace if (tr is None or tr.meta is None) else encoder.meta(tr.meta)
+        fg_blob = row.fg_trace if (tr is None or tr.fg is None) else encoder.fg(tr.fg)
+        encoded.append(Row(row.loadout, meta_blob, fg_blob))
+    return encoded
+
+
+def canonical_rows_and_traces(
     solve: SongSolve,
     gears: Mapping[str, Gear],
     minis: Mapping[str, Mini],
     *,
     meta_scorer: MetaScorer | None = None,
-) -> list[Row]:
-    """The store rows of `solve` (`gears`/`minis`: the catalogs it was solved with)."""
+    encode_traces: bool = True,
+) -> tuple[list[Row], dict[str, Traces]]:
+    """The store rows of `solve` and their decoded traces (`encode_traces=False` defers zlib encoding)."""
     song, curves = solve.timed, solve.curves
     primary, secondary = song.chart.primary, song.chart.secondary
     song_view: dict[str, SongMini] = {m.name: m for m in song_minis(minis.values(), solve.song, primary, secondary)}
@@ -87,9 +135,9 @@ def canonical_rows(
 
         timeline_frontier = build_or_load_timeline_frontier_payload(song, curves)
     base_trace_memo: dict[tuple, dict[str, Any]] = {}
-    encoded_meta_by_id: dict[int, tuple[Any, bytes]] = {}
-    encoded_fg_by_key: dict[tuple[Any, ...], tuple[Any, bytes]] = {}
+    encoder = _TraceEncoder() if encode_traces else None
     out: list[Row] = []
+    decoded_traces: dict[str, Traces] = {}
     seen: set[str] = set()
     for i in row_order(len(solve.loadouts), [i for i, fg in solve.fg if fg.score > fg.paired]):
         loadout = solve.loadouts[i]
@@ -162,36 +210,24 @@ def canonical_rows(
             meta=meta,
             fg=fg,
         )
-        if meta_trace is None:
-            meta_blob = None
+        if encoder is not None:
+            out.append(Row(record, encoder.meta(meta_trace), encoder.fg(fg_trace)))
         else:
-            meta_id = id(meta_trace)
-            cached_meta = encoded_meta_by_id.get(meta_id)
-            if cached_meta is None:
-                meta_blob = encode_trace(meta_trace)
-                encoded_meta_by_id[meta_id] = (meta_trace, meta_blob)
-            else:
-                meta_blob = cached_meta[1]
-        if fg_trace is None:
-            fg_blob = None
-        elif fg_trace.keys() == _FG_TRACE_KEYS:
-            frontier_obj = fg_trace["frontier_trace"]
-            fg_key = (
-                fg_trace["raw_fever_fill"],
-                fg_trace["real_fever_time"],
-                id(frontier_obj),
-                fg_trace["non_fever_base"],
-            )
-            cached_fg = encoded_fg_by_key.get(fg_key)
-            if cached_fg is None:
-                fg_blob = encode_trace(fg_trace)
-                encoded_fg_by_key[fg_key] = (frontier_obj, fg_blob)
-            else:
-                fg_blob = cached_fg[1]
-        else:
-            fg_blob = encode_trace(fg_trace)
-        out.append(Row(record, meta_blob, fg_blob))
-    return out
+            decoded_traces[ident.loadout_hash] = Traces(meta_trace, fg_trace)
+            out.append(Row(record, None, None))
+    return out, decoded_traces
+
+
+def canonical_rows(
+    solve: SongSolve,
+    gears: Mapping[str, Gear],
+    minis: Mapping[str, Mini],
+    *,
+    meta_scorer: MetaScorer | None = None,
+) -> list[Row]:
+    """The store rows of `solve` (`gears`/`minis`: the catalogs it was solved with)."""
+    rows, _traces = canonical_rows_and_traces(solve, gears, minis, meta_scorer=meta_scorer, encode_traces=True)
+    return rows
 
 
 def row_order(count: int, fg_indices: Sequence[int]) -> list[int]:

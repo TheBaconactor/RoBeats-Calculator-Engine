@@ -11,9 +11,10 @@ the process that can prove a solve used an official chart and the untouched cata
   POST /reverse            the sets behind a Top Scores row of an official chart: `targetSongId`, `score` and what else the
                            row shows (`accuracy`, `gearMultiplier`, `casualScore`, `gearPower`, `matchMode`)
 
-Official charts solve on one warm worker process (service_worker), a custom item pool included. An uploaded chart gets a
-worker of its own with throwaway frontier caches. A clean official solve merges into evolution.db, and each Data revision
-solves the official charts evolution.db has no build for, so a published song reaches the catalog on its own.
+All charts solve on one warm worker process (service_worker), including custom pools and uploaded charts (uploaded charts
+keep throwaway frontiers purely in memory). A clean official solve merges into evolution.db on a background thread, and
+each Data revision solves the official charts evolution.db has no build for, so a published song reaches the catalog on
+its own.
 
 Score lookups queue for a worker of their own (gear_optimizer.reverse.worker), with its own GPU context: they never wait for a
 solve slot. It starts with the service (warm_lookups), so the first lookup does not wait for it.
@@ -24,12 +25,14 @@ ThreadingHTTPServer handles requests in parallel; a semaphore and a free-memory 
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import ctypes
 import ctypes.util
 import hashlib
 import hmac
 import ipaddress
+from itertools import count
 import json
 import logging
 import math
@@ -42,11 +45,11 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
+import zlib
 from collections.abc import Callable, Iterable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -173,6 +176,9 @@ def _resume_solves() -> None:
 class _OfficialCharts:
     songs: tuple[dict[str, str], ...]
     paths_by_song_id: dict[str, Path]
+    # Compressed UTF-8 chart bodies populated lazily on first solve (~<12 MB for the entire catalog) so repeated
+    # official solves never seek the chart HDD again; cleared whenever _official_charts_cache resets.
+    compressed_text_by_song_id: dict[str, bytes] = field(default_factory=dict)
 
 
 _official_charts_lock = threading.Lock()
@@ -248,6 +254,21 @@ def find_official_chart(song_id: str) -> Path:
     return chart
 
 
+def read_official_chart_text(song_id: str) -> str:
+    """Read an official chart's text from the in-memory compressed cache (reading disk once per catalog revision)."""
+    catalog = _official_charts()
+    chart = catalog.paths_by_song_id.get(song_id)
+    if chart is None:
+        raise RequestError(f"no official chart matches {song_id!r}")
+    compressed = catalog.compressed_text_by_song_id.get(song_id)
+    if compressed is not None:
+        return zlib.decompress(compressed).decode("utf-8")
+    text = chart.read_text(encoding="utf-8")
+    with _official_charts_lock:
+        catalog.compressed_text_by_song_id[song_id] = zlib.compress(text.encode("utf-8"), 1)
+    return text
+
+
 # --- requests ----------------------------------------------------------------
 
 @dataclass(frozen=True, slots=True)
@@ -260,10 +281,13 @@ class SolveRequest:
     uploaded: bool
     custom_pool: dict[str, list[Any]]
     promotes: bool  # into the catalog database
+    wait_for_promotion: bool = False  # catalog builds count a song only after its catalog write commits
 
     def key(self) -> str:
         """Two requests join only with the same job and the same inputs: job ids can slug alike."""
-        inputs = json.dumps([self.reasoning, self.timing_mode, self.custom_pool, self.chart_text], sort_keys=True)
+        inputs = json.dumps(
+            [self.reasoning, self.timing_mode, self.custom_pool, self.chart_text, self.wait_for_promotion], sort_keys=True
+        )
         return f"{self.job}:{hashlib.sha256(inputs.encode()).hexdigest()[:16]}"
 
     def worker_payload(self) -> dict[str, Any]:
@@ -378,7 +402,7 @@ def parse_request(request: dict[str, Any]) -> SolveRequest:
         chart_text, song_name = uploaded_text + "\n", job
         _check_uploaded_chart(chart_text)
     elif song_id:
-        chart_text, song_name = find_official_chart(song_id).read_text(encoding="utf-8"), song_id
+        chart_text, song_name = read_official_chart_text(song_id), song_id
     else:
         raise RequestError("request must include targetSongId or chartText")
     timing_mode = str(request.get("timingMode") or "non-precise").strip().lower()
@@ -388,8 +412,9 @@ def parse_request(request: dict[str, Any]) -> SolveRequest:
     if reasoning not in REASONING_LEVELS:
         raise RequestError(f"unknown reasoning {request.get('reasoning')!r}")
     pool = _custom_pool(request)
+    promotes = not uploaded_text and not any(pool.values())
     return SolveRequest(job, song_name, _with_solve_headers(chart_text, song_name, timing_mode), timing_mode, reasoning,
-                        uploaded=bool(uploaded_text), custom_pool=pool, promotes=not uploaded_text and not any(pool.values()))
+                        uploaded=bool(uploaded_text), custom_pool=pool, promotes=promotes)
 
 
 # --- solves ------------------------------------------------------------------
@@ -400,8 +425,10 @@ def _run_root() -> Path:
 
 
 class _SolveWorker:
-    """A service_worker process answering one JSON line per request. It starts on its first request and a failure that
-    needs a new process stops it. `frontier_root`: its own frontier caches (default: the shared ones)."""
+    """A warm worker with one solve reply per request and separate catalog commit acknowledgments.
+
+    `frontier_root` overrides the shared frontier caches. A fatal solve stops the worker after its writes drain.
+    """
 
     _module = "gear_optimizer.service_worker"
     _answer = "loadouts"
@@ -411,6 +438,9 @@ class _SolveWorker:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._responses: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._promotion_lock = threading.Lock()
+        self._promotion_ids = count()
+        self._promotions: dict[int, Future] = {}
 
     def _timeout_s(self) -> float:
         return _SOLVE_TIMEOUT_S
@@ -440,15 +470,29 @@ class _SolveWorker:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True,
         )
         self._responses = responses = queue.Queue()
+        self._promotions = promotions = {}
 
         def read_answers() -> None:
             try:
                 for line in proc.stdout:
                     try:
-                        responses.put(json.loads(line))
+                        answer = json.loads(line)
+                        if "promotionId" not in answer:
+                            responses.put(answer)
+                            continue
+                        with self._promotion_lock:
+                            future = promotions.pop(answer["promotionId"])
+                        if answer["error"] is None:
+                            future.set_result(None)
+                        else:
+                            future.set_exception(RuntimeError(answer["error"]))
                     except json.JSONDecodeError:
                         logger.warning("solve worker emitted non-JSON output: %s", line.rstrip())
             finally:
+                with self._promotion_lock:
+                    for future in promotions.values():
+                        future.set_exception(RuntimeError("solve worker exited before catalog promotion acknowledgment"))
+                    promotions.clear()
                 responses.put({"ok": False, "error": "solve worker exited", "restart": True})
 
         def drain_stderr() -> None:
@@ -460,30 +504,41 @@ class _SolveWorker:
         self._proc = proc
         return proc
 
-    def _stop(self) -> None:
+    def _stop(self, *, graceful: bool = False) -> None:
         proc, self._proc = self._proc, None
         if proc is None:
             return
-        with contextlib.suppress(OSError):
-            if hasattr(os, "killpg"):
-                os.killpg(proc.pid, signal.SIGKILL)  # with its GPU children
-            else:
-                proc.kill()  # Windows: no killpg; TerminateProcess leaves any grandchildren
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            logger.warning("solve worker pid %s did not exit within 5 s of SIGKILL", proc.pid)
+        if graceful:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+            proc.wait()
+        elif proc.poll() is None:
+            with contextlib.suppress(OSError):
+                if hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)  # with its GPU children
+                else:
+                    proc.kill()  # Windows: no killpg; TerminateProcess leaves any grandchildren
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                logger.warning("solve worker pid %s did not exit within 5 s of SIGKILL", proc.pid)
         proc.stdout.close()
         proc.stderr.close()
-        with contextlib.suppress(BrokenPipeError):  # flushing a request the killed worker never read
+        with contextlib.suppress(OSError):  # already closed on graceful shutdown, or broken pipe on kill
             proc.stdin.close()
 
-    def request(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    def request(self, payload: dict[str, Any], *, promotion: Future | None = None) -> list[dict[str, Any]]:
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
                 self._stop()
                 proc = self._start()
+            promotion_id = None
+            if promotion is not None:
+                promotion_id = next(self._promotion_ids)
+                with self._promotion_lock:
+                    self._promotions[promotion_id] = promotion
+                payload = {**payload, "promotionId": promotion_id}
             try:
                 proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
                 proc.stdin.flush()
@@ -495,14 +550,17 @@ class _SolveWorker:
                 self._stop()
                 raise RuntimeError("the solve worker disconnected") from exc
             if not response["ok"]:
+                if promotion_id is not None:
+                    with self._promotion_lock:
+                        self._promotions.pop(promotion_id, None)
                 if response.get("restart"):
-                    self._stop()
+                    self._stop(graceful=True)
                 raise RuntimeError(response["error"])
             return response[self._answer]
 
     def stop(self) -> None:
         with self._lock:
-            self._stop()
+            self._stop(graceful=True)
 
 
 class _LookupWorker(_SolveWorker):
@@ -535,23 +593,19 @@ class _LookupQueue:
 
 _warm_worker = _SolveWorker(_run_root() / "persistent_solver")
 _lookups = _LookupQueue(_LookupWorker(_run_root() / "lookups"))
+atexit.register(_warm_worker.stop)
 
 
-def _solve_official(request: SolveRequest) -> list[dict[str, Any]]:
+def _run_solve(request: SolveRequest) -> list[dict[str, Any]]:
+    """Run any solve (official, custom pool, or uploaded with ephemeral in-memory frontiers) on the warm worker."""
+    payload = request.worker_payload()
     with _solve_slot():
-        return _warm_worker.request(request.worker_payload())
-
-
-def _solve_uploaded(request: SolveRequest) -> list[dict[str, Any]]:
-    """An uploaded chart's frontiers stay out of the shared caches: a worker of its own, in a throwaway workspace."""
-    _run_root().mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f"{request.job}-", dir=_run_root()) as workspace:
-        worker = _SolveWorker(Path(workspace), frontier_root=Path(workspace))
-        with _solve_slot():
-            try:
-                return worker.request(request.worker_payload())
-            finally:
-                worker.stop()
+        if not request.wait_for_promotion:
+            return _warm_worker.request(payload)
+        promotion: Future = Future()
+        result = _warm_worker.request(payload, promotion=promotion)
+    promotion.result(timeout=_SOLVE_TIMEOUT_S)
+    return result
 
 
 @dataclass
@@ -565,10 +619,12 @@ _in_flight_lock = threading.Lock()
 _in_flight: dict[str, _InFlightSolve] = {}
 
 
-def solve(raw_request: dict[str, Any]) -> list[dict[str, Any]]:
+def solve(raw_request: dict[str, Any], *, wait_for_promotion: bool = False) -> list[dict[str, Any]]:
     """Solve one chart and return its T5 leaderboard: the top base + FG rows by loadout hash, as the catalog yields them.
     A retry of a running job joins it."""
     request = parse_request(raw_request)
+    if wait_for_promotion and request.promotes:
+        request = replace(request, wait_for_promotion=True)
     key = request.key()
     with _in_flight_lock:
         state = _in_flight.get(key)
@@ -582,7 +638,7 @@ def solve(raw_request: dict[str, Any]) -> list[dict[str, Any]]:
             raise state.error
         return state.result
     try:
-        state.result = _solve_uploaded(request) if request.uploaded else _solve_official(request)
+        state.result = _run_solve(request)
         return state.result
     except BaseException as exc:
         state.error = exc
@@ -682,7 +738,7 @@ def _build_catalog_entry(song_id: str, mode: str) -> bool:
     raises ServiceNotReady. Every pass names a chart's job alike, so two passes over one chart join one solve."""
     digest = hashlib.sha256(f"{song_id}|{mode}".encode()).hexdigest()[:16]
     try:
-        solve({"jobId": f"catalog-{digest}", "targetSongId": song_id, "timingMode": mode})
+        solve({"jobId": f"catalog-{digest}", "targetSongId": song_id, "timingMode": mode}, wait_for_promotion=True)
     except ServiceNotReady:
         raise
     except Exception:  # noqa: BLE001 - one bad chart must not stop the rest of the catalog
@@ -706,7 +762,7 @@ def build_missing_catalog_songs() -> None:
         song = min(_official_charts().paths_by_song_id)
         warmup = parse_request({"jobId": "warmup", "targetSongId": song, "timingMode": PRECISE})
         with contextlib.suppress(ServiceNotReady):
-            _solve_official(replace(warmup, promotes=False))
+            _run_solve(replace(warmup, promotes=False))
             print(f"[robeatsmeta-service] solver warm ({song})", flush=True)
 
 

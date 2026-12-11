@@ -11,6 +11,7 @@ import numpy as np
 from gear_optimizer.core.color_flags import build_color_flags
 from gear_optimizer.domain.jobs import SongTask
 from gear_optimizer.frontier.cache_scope import frontier_cache_is_ephemeral
+from gear_optimizer.frontier.fg_cache import prefetch_response_frontier_bundle
 from gear_optimizer.pipeline.pools import gears_digest_bytes
 from gear_optimizer.pipeline.song import (
     NativeSong,
@@ -99,9 +100,10 @@ def prepare_native_song(task: SongTask) -> NativeSong:
 
     context = task.context
     core = build_prepared_song_core(
-        fp=task.file_path, found_song_name=task.song_name, mode=task.mode, minis=context.minis
+        fp=task.file_path, found_song_name=task.song_name, mode=task.mode, minis=context.minis, chart=task.chart
     )
     timed_song = core.song
+    fg_bundle_key, fg_prefetch = prefetch_response_frontier_bundle(timed_song, context.curves)
     primary, secondary = timed_song.chart.primary, timed_song.chart.secondary
     base_fixed_stats = np.asarray(build_stats_array(core.fixed_stats), dtype=np.int32)
     registry, gpu_data, init_heuristic_topk, (fg_gear_name_rank, fg_mini_sig_id), reach, pool_key = _ga_registry(
@@ -154,4 +156,6 @@ def prepare_native_song(task: SongTask) -> NativeSong:
         ),
         runtime=NativeSongRuntimeState(),
     )
+    song.runtime.fg.fg_bundle_key = fg_bundle_key
+    song.runtime.fg.fg_prefetch_future = fg_prefetch
     return song

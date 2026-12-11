@@ -43,9 +43,14 @@ FG_PLAN_TRIES = 8
 
 def prepare_fg_static(song: NativeSong) -> None:
     """The song's FG scoring bundle, loaded while nothing waits on it."""
+    prefetch = song.runtime.fg.fg_prefetch_future
+    if prefetch is not None:
+        song.runtime.fg.fg_prefetch_future = None
+        prefetch.result()
     gpu_inputs = song.gpu_inputs
-    song.runtime.fg.fg_response_scoring_bundle = load_response_frontier_scoring_bundle(gpu_inputs.timed_song,
-                                                                                       gpu_inputs.curves)
+    song.runtime.fg.fg_response_scoring_bundle = load_response_frontier_scoring_bundle(
+        gpu_inputs.timed_song, gpu_inputs.curves, bundle_key=song.runtime.fg.fg_bundle_key
+    )
 
 
 def fg_turn(song: NativeSong, selection: GaSelection) -> tuple[GaSelection, dict]:

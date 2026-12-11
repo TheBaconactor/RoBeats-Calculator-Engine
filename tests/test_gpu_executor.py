@@ -1,5 +1,9 @@
+import contextvars
+import gc
+import queue
 import threading
 import types
+import weakref
 
 import pytest
 
@@ -58,6 +62,67 @@ def test_on_submitted_runs_on_owner_thread_with_caller_contextvars(gpu, tmp_path
         executor.stop()
     assert result == 42
     assert observed == {"ephemeral": True, "thread": "GpuExecutorThread"}
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_idle_executor_releases_the_completed_request_context(gpu, monkeypatch, fail):
+    request_context = contextvars.ContextVar("request_context")
+    idle = threading.Event()
+
+    class Request:
+        pass
+
+    class CallQueue(queue.SimpleQueue):
+        def get(self):
+            if self.empty():
+                idle.set()
+            return super().get()
+
+    def run():
+        assert request_context.get() is not None
+        if fail:
+            raise ValueError("ordinary call error")
+
+    def submit():
+        request = Request()
+        token = request_context.set(request)
+        ref = weakref.ref(request)
+        try:
+            if fail:
+                with pytest.raises(ValueError, match="ordinary call error"):
+                    executor.call(run)
+            else:
+                executor.call(run)
+        finally:
+            request_context.reset(token)
+        return ref
+
+    monkeypatch.setattr(gpu_executor, "queue", types.SimpleNamespace(SimpleQueue=CallQueue))
+    executor = GpuExecutor()
+    executor.start()
+    try:
+        assert idle.wait(timeout=2)
+        idle.clear()
+        ref = submit()
+        assert idle.wait(timeout=2)
+        gc.collect()
+        assert ref() is None
+    finally:
+        executor.stop()
+
+
+def test_gpu_owner_translates_driver_failure_before_returning_it(gpu):
+    def driver_call():
+        raise RuntimeError("[Vulkan] device lost")
+
+    executor = GpuExecutor()
+    executor.start()
+    try:
+        with pytest.raises(GpuFatalError, match="device lost") as error:
+            executor.call(driver_call)
+        assert isinstance(error.value.__cause__, RuntimeError)
+    finally:
+        executor.stop()
 
 
 def test_a_failed_gpu_init_is_fatal_and_stops_the_executor(gpu, monkeypatch):
