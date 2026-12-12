@@ -765,12 +765,12 @@ def test_piece_compaction_respects_every_vertex_and_distinct_minis():
     prices = np.eye(5)[:2].copy()
     bounds = _piece_bounds(items, starts, prices)
 
-    compact, tables, _ = _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([1.0, 2.0]), 0)
+    compact, tables, _ = _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([1.0, 2.0]), (0, False))
     np.testing.assert_array_equal(compact, [0, 1, 2, 3, 4, 5, 6, 9])
     np.testing.assert_array_equal(tables[1], [0, 2, 3, 4, 5, 6])
     np.testing.assert_array_equal(tables[7], [9, 8, 7])
     np.testing.assert_array_equal(tables[3], [12, 12])
-    assert _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([0.0, 0.0]), 0) is None
+    assert _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([0.0, 0.0]), (0, False)) is None
 
 
 @pytest.mark.parametrize("ft_penalty", [0, -5])
@@ -783,7 +783,7 @@ def test_piece_timing_bounds_match_distinct_mini_and_gear_completions(ft_penalty
     items[5:, 3:5] = [[4, 0], [ft_penalty, 8], [120, 0], [0, 36], [0, 32], [0, 30], [0, -1]]
     ids = np.arange(len(items), dtype=np.int32)
     bounds = _piece_bounds(items, starts, np.zeros((1, 5)))
-    _, _, stats = _prep_piece_tables(items, starts, ids, ids, bounds, 0, np.zeros(1), 125)
+    _, _, stats = _prep_piece_tables(items, starts, ids, ids, bounds, 0, np.zeros(1), (125, False))
     ff = stats[3]
     triples = [items[list(t), 3:5].sum(axis=0) for t in combinations(range(7, 12), 3)]
     for depth, gear in ((5, items[5:7, 3:5]), (6, np.zeros((1, 2), dtype=int))):
@@ -848,3 +848,68 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
     assert calls_early == [("base", 3), ("fg", [111, 111, 141])]
     assert calls_late == [("fg", [120, 120, 120]), ("base", 2)]
     assert early_board == late_board
+
+
+def test_pincer_frontier_preserves_crossings_ties_and_distinct_timing_cells():
+    from gear_optimizer.solver.exact_bnb import _pincer_frontier
+
+    curves = stat_curves().f64
+    combo, fever = curves["Combo Multiplier"], curves["Fever Multiplier"]
+    # Two rows can be popped by the third. The fourth trades score for lower Great loss,
+    # the fifth crosses it inside the box and the final row belongs to a separate cell.
+    eff = np.array([
+        [0, 0, 0, 8], [0, 0, 0, 9], [0, 0, 0, 10], [0, 0, 0, 9],
+        [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 1],
+    ], dtype=np.float32)
+    great = np.zeros_like(eff)
+    great[:, 3] = [2, 3, 2, 1, 1, 1, 5]
+    mm = np.array([[40, 40, 50, 50]] * 6 + [[40, 40, 51, 51]], dtype=np.int32)
+    keep = _pincer_frontier(eff, great, mm, combo, fever, (0, 160, 0, 160))
+    np.testing.assert_array_equal(keep, [2, 3, 4, 6])
+    for i in set(range(len(mm))) - set(keep):
+        def bounds(row):
+            a, b, c, d = row
+            return (a * combo[:, None] + c) * fever + b * combo[:, None] + d
+
+        assert any(
+            np.array_equal(mm[i], mm[k])
+            and np.all(bounds(eff[k]) >= bounds(eff[i]))
+            and np.all(bounds(great[k]) <= bounds(great[i]))
+            for k in keep
+        )
+
+
+@pytest.mark.parametrize("is_fg", [False, True])
+def test_piece_resume_one_row_matches_exhaustive_signed_stats(is_fg):
+    from gear_optimizer.solver.exact_bnb import _NO_TIMING, _SUB_BINS, _walk_pieces
+
+    starts = np.array([0, 2, 3, 4, 5, 6, 8, 13], dtype=np.int64)
+    ids = np.arange(starts[-1], dtype=np.int32)
+    items = np.zeros((len(ids), 6), dtype=np.int64)
+    items[[0, 1, 6, 7], 1:5] = [[-5, 0, 8, 0], [3, 0, 0, 8], [0, 0, 0, 6], [0, 0, 6, 0]]
+    items[8:, 1:5] = [[8, 0, 1, 0], [0, 0, 5, 3], [0, 2, 4, 9], [0, 0, 3, 4], [2, 0, -2, 8]]
+    space = (items, starts, np.zeros((1, 6), dtype=np.int64), np.zeros(6, dtype=np.int64))
+    prices = np.zeros((1, 5))
+    cap = np.array([[160, 5, 160, 160, 160]], dtype=np.int32)
+    pre = np.array([[10, 10] if is_fg else [0, 0]], dtype=np.int32)
+    sub = np.full((_SUB_BINS, 1), -1.e18)
+    sub[0] = 0.0
+    pieces = (
+        np.zeros((1, 1)), cap, pre, sub, np.repeat(cap, _SUB_BINS, axis=0),
+        np.zeros((_SUB_BINS, 4), dtype=np.int32), np.repeat(pre, _SUB_BINS, axis=0), _NO_TIMING,
+    )
+    expected = []
+    for first, last, minis in product(range(2), (6, 7), combinations(range(8, 13), 3)):
+        row = (first, 2, 3, 4, 5, last, *minis)
+        stats = items[list(row)].sum(axis=0)
+        if stats[1] <= cap[0, 1] and np.all(stats[3:5] >= pre[0]):
+            expected.append(row)
+    rows = []
+
+    def collect(batch):
+        rows.extend(map(tuple, batch.tolist()))
+        return 0.0
+
+    _walk_pieces(space, ids, ids, prices, pieces, is_fg, 1, collect)
+    assert len(expected) > 1
+    assert sorted(rows) == sorted(expected)

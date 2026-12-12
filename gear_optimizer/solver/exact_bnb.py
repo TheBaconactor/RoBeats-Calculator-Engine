@@ -214,28 +214,33 @@ def _active_piece_items(starts, bounds, slacks):
 
 
 @jit(nopython=True, cache=True)
-def _suffix_ff(starts, gear, minis, min_ft):
-    """Upper bound FF attainable with a given FT deficit, one gear per slot and three distinct minis."""
+def _suffix_ff(starts, gear, minis, min_ft, mini_first):
+    """Best remaining FF per FT deficit in traversal order, relaxing negative FT and prefix exclusions."""
     width = min(MAX_STAT, max(0, min_ft)) + 1
     ff = np.full((10, width), -(1 << 50), dtype=np.int64)
     ff[9, 0] = 0
-    # Each mini reads the previous cardinality before that row is updated, so it can only be used once.
-    for item in minis:
-        ft = max(0, item[3])
-        for depth in range(6, 9):
-            for need in range(width):
-                ff[depth, need] = max(ff[depth, need], item[4] + ff[depth + 1, max(0, need - ft)])
-    for depth in range(5, 0, -1):
-        for item in gear[starts[depth] : starts[depth + 1]]:
-            ft = max(0, item[3])
-            for need in range(width):
-                ff[depth, need] = max(ff[depth, need], item[4] + ff[depth + 1, max(0, need - ft)])
+    gear_start, mini_start = (3, 0) if mini_first else (0, 6)
+    for depth in range(8, -1, -1):
+        if depth == mini_start:
+            # Read each smaller cardinality before updating it, so each mini contributes at most once.
+            for item in minis:
+                ft = max(0, item[3])
+                for d in range(depth, depth + 3):
+                    for need in range(width):
+                        ff[d, need] = max(ff[d, need], item[4] + ff[d + 1, max(0, need - ft)])
+        slot = depth - gear_start
+        if depth and 0 <= slot < 6:
+            for item in gear[starts[slot] : starts[slot + 1]]:
+                ft = max(0, item[3])
+                for need in range(width):
+                    ff[depth, need] = max(ff[depth, need], item[4] + ff[depth + 1, max(0, need - ft)])
     return ff
 
 
 @jit(nopython=True, cache=True)
-def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, slacks, min_ft):
+def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, slacks, timing):
     """Compact a piece's eligible items and build suffix lookahead over them."""
+    min_ft, mini_first = timing
     active = _active_piece_items(starts, bounds, slacks)
     if active is None:
         return None
@@ -297,16 +302,11 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
             suf1[k, j], suf2[k, j] = b1, b1 + b2
 
     suf_min = np.zeros((7, 5), dtype=np.int32)
-    suffix_ff = _suffix_ff(starts, gear_st, mini_st, min_ft)
+    suffix_ff = _suffix_ff(starts, gear_st, mini_st, min_ft, mini_first)
     msuf1 = np.empty((n_mini + 1, 5), dtype=np.int32)
     msuf2 = np.empty((n_mini + 1, 5), dtype=np.int32)
-    msuf1_hi = np.empty((n_mini + 1, 5), dtype=np.int32)
-    msuf2_hi = np.empty((n_mini + 1, 5), dtype=np.int32)
     for d in range(5):
         a = b = c = 1 << 30
-        ha = hb = -(1 << 30)
-        msuf1[n_mini, d], msuf2[n_mini, d] = a, b
-        msuf1_hi[n_mini, d], msuf2_hi[n_mini, d] = ha, hb
         for k in range(n_mini - 1, -1, -1):
             v = mini_st[k, d]
             if v < a:
@@ -315,21 +315,20 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
                 c, b = b, v
             elif v < c:
                 c = v
-            if v > ha:
-                hb, ha = ha, v
-            elif v > hb:
-                hb = v
             msuf1[k, d], msuf2[k, d] = a, a + b
-            msuf1_hi[k, d], msuf2_hi[k, d] = ha, ha + hb
-        suf_min[6, d] = a + b + c
+        if not mini_first:
+            suf_min[6, d] = a + b + c
         for s in range(5, -1, -1):
             col = gear_st[starts[s] : starts[s + 1], d]
             suf_min[s, d] = suf_min[s + 1, d] + col.min()
+    if mini_first:
+        msuf1[:n_mini] += suf_min[0]
+        msuf2[:n_mini] += suf_min[0]
 
     return (
         starts,
         (gear_short, gear_oid, mini_w, mini_top3, suf1, suf2, mini_sig, mini_oid),
-        (gear_st, mini_st, suf_min, suffix_ff, msuf1, msuf2, msuf1_hi, msuf2_hi),
+        (gear_st, mini_st, suf_min, suffix_ff, msuf1, msuf2),
     )
 
 
@@ -423,171 +422,121 @@ def _subbox_ok(f_st, leaf_sh, tot_prices, sub_lim, sub_cp, sub_mn, sub_pmn, hard
     return False
 
 
-def _init_dfs_state(starts: np.ndarray, fixed5: np.ndarray, n_j: int) -> tuple:
-    depth_a = np.zeros(1, dtype=np.int64)
-    pos = np.empty(6, dtype=np.int64)
-    pos[0] = starts[0]
-    mini_cur = np.array([0, 1, 2], dtype=np.int64)
-    chosen = np.empty(6, dtype=np.int32)
-    used = np.zeros((7, n_j), dtype=np.float64)
-    cur_s = np.zeros((7, 5), dtype=np.int32)
-    cur_s[0] = fixed5
-    return depth_a, pos, mini_cur, chosen, used, cur_s
-
-
-@jit(inline="always")
-def _extend_prefix(prefix, item, remaining_min, cap, hard_ftff, stats, overflow):
-    """Reject inevitable hard-cap excess and price the remaining overflow at every DFS depth."""
-    for d in range(5):
-        stats[d] = prefix[d] + item[d]
-        excess = stats[d] + (0 if remaining_min is None else remaining_min[d]) - cap[d]
-        if excess > 0 and cap[d] < MAX_STAT and (d == 1 or d == 2 or (hard_ftff and d >= 3)):
-            return False
-        overflow[d] = max(0.0, float(excess))
-    return True
+def _init_dfs_state(fixed5: np.ndarray, n_j: int) -> tuple:
+    stats = np.zeros((10, 5), dtype=np.int32)
+    stats[0] = fixed5
+    return (
+        np.zeros(1, dtype=np.int64), np.zeros(9, dtype=np.int64), np.zeros(9, dtype=np.int64),
+        np.zeros((10, n_j), dtype=np.float64), stats,
+    )
 
 
 @jit(nopython=True, cache=True)
 def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out_genomes):
-    """Resumable chunked multi-vertex DFS with hard pre-gem bounds, overflow penalties, and 8x8 sub-box filtering."""
+    """Visit minis once per FG piece, before the six gear slots. Base retains gear-first order."""
     gear_short, gear_oid, mini_w, mini_top3, suf1, suf2, mini_sig, mini_oid = tables
-    gear_st, mini_st, suf_min, suffix_ff, msuf1, msuf2, msuf1_hi, msuf2_hi = stat_tables
-    tot_prices, slacks, v_cap, v_pmn, primary_j, hard_ftff, timing = piece_ctx
+    gear_st, mini_st, suf_min, suffix_ff, msuf1, msuf2 = stat_tables
+    prices, slacks, caps, pre, primary, is_fg, timing = piece_ctx
     sub_sl, sub_cp, sub_mn, sub_pmn = sub_ctx
-    depth_a, pos, mini_cur, chosen, used, cur_s = state
-
-    depth = depth_a[0]
-    if depth < 0:
-        return 0, True
-    n_j, n_mini, cap = slacks.shape[0], mini_w.shape[0], out_genomes.shape[0]
+    cursor, pos, chosen, used, stats = state
+    depth = cursor[0]
+    gear_start, mini_start = (3, 0) if is_fg else (0, 6)
     lim, sub_lim = slacks + 1.0e-7, sub_sl + 1.0e-7
-    p_lim = lim[primary_j]
-    if p_lim < 0.0:
-        depth_a[0] = -1
-        return 0, True
+    p_lim = lim[primary]
+    n_mini = len(mini_oid)
+    ov = np.empty(5, dtype=np.float64)
+    written = 0
+    after_minis = suf_min[0] if is_fg else np.zeros(5, dtype=np.int32)
+    while depth >= 0:
+        at, nd = pos[depth], depth + 1
+        slot, pick = depth - gear_start, depth - mini_start
+        is_mini = 0 <= pick < 3
+        if is_mini:
+            # The next consecutive minis maximize remaining primary worth in this sorted suffix.
+            if at >= n_mini - 2 + pick:
+                depth -= 1
+                continue
+            i0 = chosen[6] if pick else at
+            i1 = chosen[7] if pick == 2 else at + 1 - pick
+            i2 = at + 2 - pick
+            best = mini_w[i0, primary] + mini_w[i1, primary] + mini_w[i2, primary]
+            if mini_top3[primary] - best > p_lim - used[mini_start, primary]:
+                depth -= 1
+                continue
+            pos[depth] = at + 1
+            if at > (chosen[5 + pick] + 1 if pick else 0) and mini_sig[at] == mini_sig[at - 1]:
+                continue
+            chosen[6 + pick] = at
+            item = mini_st[at]
+            remaining = msuf2[at + 1] if pick == 0 else msuf1[at + 1] if pick == 1 else after_minis
+        else:
+            if at >= starts[slot + 1] or used[depth, primary] + gear_short[at, primary] > p_lim:
+                depth -= 1
+                continue
+            pos[depth] = at + 1
+            chosen[slot] = gear_oid[at]
+            item, remaining = gear_st[at], suf_min[slot + 1]
 
-    written, m_top3_p = 0, mini_top3[primary_j]
-    pm3, pm4 = v_pmn[0], v_pmn[1]
-    ov, leaf_sh = np.empty(5, dtype=np.float64), np.empty(n_j, dtype=np.float64)
-    t_st, u_st, f_st = np.empty(5, dtype=np.int32), np.empty(5, dtype=np.int32), np.empty(5, dtype=np.int32)
-    resuming_mini = depth == 6
-
-    while True:
-        if depth == 6:
-            rem_p = p_lim - used[6, primary_j]
-            i0_start = mini_cur[0] if resuming_mini else 0
-            for i0 in range(i0_start, n_mini - 2):
-                if m_top3_p - (mini_w[i0, primary_j] + mini_w[i0 + 1, primary_j] + mini_w[i0 + 2, primary_j]) > rem_p:
-                    break
-                if i0 > 0 and mini_sig[i0] == mini_sig[i0 - 1]:
-                    resuming_mini = False
-                    continue
-                if (
-                    not _extend_prefix(cur_s[6], mini_st[i0], msuf2[i0 + 1], v_cap, hard_ftff, t_st, ov)
-                    or t_st[3] + msuf2_hi[i0 + 1, 3] < pm3 or t_st[4] + msuf2_hi[i0 + 1, 4] < pm4
-                ):
-                    resuming_mini = False
-                    continue
-                ok0 = True
-                for j in range(n_j):
-                    if used[6, j] + _pen5(tot_prices, j, ov) + (mini_top3[j] - mini_w[i0, j] - suf2[i0 + 1, j]) > lim[j]:
-                        ok0 = False
-                        break
-                if not ok0:
-                    resuming_mini = False
-                    continue
-                w0_p = mini_w[i0, primary_j]
-                i1_start = mini_cur[1] if resuming_mini else i0 + 1
-                for i1 in range(i1_start, n_mini - 1):
-                    if m_top3_p - (w0_p + mini_w[i1, primary_j] + mini_w[i1 + 1, primary_j]) > rem_p:
-                        break
-                    if i1 > i0 + 1 and mini_sig[i1] == mini_sig[i1 - 1]:
-                        resuming_mini = False
-                        continue
-                    if (
-                        not _extend_prefix(t_st, mini_st[i1], msuf1[i1 + 1], v_cap, hard_ftff, u_st, ov)
-                        or u_st[3] + msuf1_hi[i1 + 1, 3] < pm3 or u_st[4] + msuf1_hi[i1 + 1, 4] < pm4
-                    ):
-                        resuming_mini = False
-                        continue
-                    ok1 = True
-                    for j in range(n_j):
-                        if used[6, j] + _pen5(tot_prices, j, ov) + (mini_top3[j] - mini_w[i0, j] - mini_w[i1, j] - suf1[i1 + 1, j]) > lim[j]:
-                            ok1 = False
-                            break
-                    if not ok1:
-                        resuming_mini = False
-                        continue
-                    w01_p = w0_p + mini_w[i1, primary_j]
-                    i2_start = mini_cur[2] if resuming_mini else i1 + 1
-                    resuming_mini = False
-                    for i2 in range(i2_start, n_mini):
-                        if m_top3_p - (w01_p + mini_w[i2, primary_j]) > rem_p:
-                            break
-                        if i2 > i1 + 1 and mini_sig[i2] == mini_sig[i2 - 1]:
-                            continue
-                        if (
-                            not _extend_prefix(u_st, mini_st[i2], None, v_cap, hard_ftff, f_st, ov)
-                            or f_st[3] < pm3 or f_st[4] < pm4
-                        ):
-                            continue
-                        ok2 = True
-                        for j in range(n_j):
-                            sh = used[6, j] + (mini_top3[j] - mini_w[i0, j] - mini_w[i1, j] - mini_w[i2, j])
-                            leaf_sh[j] = sh
-                            if sh + _pen5(tot_prices, j, ov) > lim[j]:
-                                ok2 = False
-                                break
-                        if not ok2 or not _subbox_ok(f_st, leaf_sh, tot_prices, sub_lim, sub_cp, sub_mn, sub_pmn, hard_ftff):
-                            continue
-                        if timing[1].size != 0 and not _timing_ok(f_st, timing):
-                            continue
-                        if written >= cap:
-                            depth_a[0] = 6
-                            mini_cur[0], mini_cur[1], mini_cur[2] = i0, i1, i2
-                            return written, False
-                        out_genomes[written, :6] = chosen
-                        a, b, c = mini_oid[i0], mini_oid[i1], mini_oid[i2]
-                        if b < a:
-                            a, b = b, a
-                        if c < b:
-                            b, c = c, b
-                        if b < a:
-                            a, b = b, a
-                        out_genomes[written, 6], out_genomes[written, 7], out_genomes[written, 8] = a, b, c
-                        written += 1
-            resuming_mini = False
-            depth = 5
-            continue
-
-        at = pos[depth]
-        if at >= starts[depth + 1] or used[depth, primary_j] + gear_short[at, primary_j] > p_lim:
-            if depth == 0:
-                depth_a[0] = -1
-                return written, True
-            depth -= 1
-            continue
-        pos[depth] = at + 1
-        nd = depth + 1
-        if not _extend_prefix(cur_s[depth], gear_st[at], suf_min[nd], v_cap, hard_ftff, cur_s[nd], ov):
-            continue
-        # Ignoring negative FT contributions and capping the deficit only relaxes the bound.
-        need = min(suffix_ff.shape[1] - 1, max(0, pm3 - cur_s[nd, 3]))
-        if cur_s[nd, 4] + suffix_ff[nd, need] < pm4:
-            continue
         ok = True
-        for j in range(n_j):
-            nv = used[depth, j] + gear_short[at, j]
-            if nv + _pen5(tot_prices, j, ov) > lim[j]:
+        for d in range(5):
+            stats[nd, d] = stats[depth, d] + item[d]
+            excess = stats[nd, d] + remaining[d] - caps[d]
+            if excess > 0 and caps[d] < MAX_STAT and (d == 1 or d == 2 or (is_fg and d >= 3)):
                 ok = False
                 break
-            used[nd, j] = nv
+            ov[d] = max(0.0, float(excess))
         if not ok:
             continue
-        chosen[depth] = gear_oid[at]
-        depth = nd
-        if depth < 6:
-            pos[depth] = starts[depth]
+        need = max(0, pre[0] - stats[nd, 3])
+        if nd == 9 and need > 0:
+            continue
+        if stats[nd, 4] + suffix_ff[nd, min(suffix_ff.shape[1] - 1, need)] < pre[1]:
+            continue
+        # Mini losses are relative to the best whole triple, never added to a partial triple loss.
+        for j in range(len(lim)):
+            if is_mini:
+                loss = mini_top3[j] - mini_w[i0, j]
+                if pick == 0:
+                    loss -= suf2[at + 1, j]
+                elif pick == 1:
+                    loss = loss - mini_w[i1, j] - suf1[at + 1, j]
+                else:
+                    loss = loss - mini_w[i1, j] - mini_w[i2, j]
+                value = used[mini_start, j] + loss
+            else:
+                value = used[depth, j] + gear_short[at, j]
+            if value + _pen5(prices, j, ov) > lim[j]:
+                ok = False
+                break
+            used[nd, j] = value
+        if not ok:
+            continue
+        if nd < 9:
+            if gear_start <= nd < gear_start + 6:
+                pos[nd] = starts[nd - gear_start]
+            else:
+                pos[nd] = 0 if nd == mini_start else at + 1
+            depth = nd
+            continue
+        if not _subbox_ok(stats[9], used[9], prices, sub_lim, sub_cp, sub_mn, sub_pmn, is_fg):
+            continue
+        if timing[1].size and not _timing_ok(stats[9], timing):
+            continue
+        if written >= len(out_genomes):
+            cursor[0], pos[depth] = depth, at
+            return written, False
+        out_genomes[written, :6] = chosen[:6]
+        a, b, c = mini_oid[chosen[6]], mini_oid[chosen[7]], mini_oid[chosen[8]]
+        if b < a:
+            a, b = b, a
+        if c < b:
+            b, c = c, b
+        if b < a:
+            a, b = b, a
+        out_genomes[written, 6], out_genomes[written, 7], out_genomes[written, 8] = a, b, c
+        written += 1
+    cursor[0] = -1
+    return written, True
 
 
 # --- 2. Shared Helpers: Cutting Planes, Region Splitting, Capless Streaming ----------------------------------
@@ -780,11 +729,11 @@ def _walk_pieces(
         if bounds is None:
             bounds = _piece_bounds(items6, starts, tot_prices)
         m_sl = v_sl[m] - slack_drop
-        prepared = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, m, m_sl, v_pmn[m, 0])
+        prepared = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, m, m_sl, (v_pmn[m, 0], is_fg))
         if prepared is None:
             continue
         compact, tables, stat_tables = prepared
-        state = _init_dfs_state(compact, fixed5, tot_prices.shape[0])
+        state = _init_dfs_state(fixed5, tot_prices.shape[0])
         m_bsl = b_sl[b0 + act_b] - slack_drop
         m_bcp, m_bmn, m_bpm = b_cp[b0 + act_b], b_mn[b0 + act_b], b_pmn[b0 + act_b]
         while True:
@@ -1130,6 +1079,51 @@ def _seed_fg_eligible(
             break
 
 
+@jit(nopython=True, cache=True)
+def _pincer_frontier(eff, great, mm, combo, fever, box):
+    """For nonnegative Great cost, a larger effective shape and smaller Great shape cover the same timing cell.
+    Only proof surfaces are compacted. Exact scoring retains every original pattern and its tie priority.
+    """
+    bounds = combo[box[0]], combo[box[1]], fever[box[2]], fever[box[3]]
+    keep = np.empty(len(mm), dtype=np.int64)
+    n = 0
+    for i in range(len(mm)):
+        covered = False
+        while n:
+            k = keep[n - 1]
+            if mm[k, 0] != mm[i, 0] or mm[k, 2] != mm[i, 2]:
+                break
+            if _covers_shape(eff, k, i, bounds) and _covers_shape(great, i, k, bounds):
+                covered = True
+                break
+            if not (_covers_shape(eff, i, k, bounds) and _covers_shape(great, k, i, bounds)):
+                break
+            n -= 1
+        if covered:
+            continue
+        keep[n] = i
+        n += 1
+    return keep[:n]
+
+
+@jit(inline="always")
+def _covers_shape(shape, u, v, bounds):
+    c0, c1, f0, f1 = bounds
+    a = np.float64(shape[u, 0]) - shape[v, 0]
+    b = np.float64(shape[u, 1]) - shape[v, 1]
+    d = np.float64(shape[u, 2]) - shape[v, 2]
+    e = np.float64(shape[u, 3]) - shape[v, 3]
+    if a == b == d == e == 0:
+        return True
+    # A bilinear difference attains its minimum at a corner. Leave float32 rounding room.
+    margin = 1.e-6 * ((abs(shape[u, 0]) * c1 + abs(shape[u, 2])) * f1 + abs(shape[u, 1]) * c1 + abs(shape[u, 3]))
+    for c in (c0, c1):
+        for f in (f0, f1):
+            if (a * c + d) * f + b * c + e < margin:
+                return False
+    return True
+
+
 def _max_fg_phi(sh_e: np.ndarray, box: tuple[int, int, int, int], curves: StatCurves) -> float:
     if sh_e.shape[0] == 0 or box[0] > box[1]:
         return 1.0
@@ -1154,26 +1148,24 @@ def _pincer_pieces(vor_out: tuple, do_timing: bool) -> tuple:
 
 
 def _fg_dual_seed_chunk(
-    dual: DualState, mini_sig: np.ndarray, tot_p: np.ndarray, vor_out: tuple, eval_fn: Callable[[np.ndarray], float]
+    dual: DualState, tot_p: np.ndarray, vor_out: tuple, eval_fn: Callable[[np.ndarray], float]
 ) -> None:
     """Evaluate the first 2,048 leaves from the highest-slack Pincer piece to lift `tk` if 1-swap missed the FG cluster."""
     v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = _pincer_pieces(vor_out, False)
-    diag = np.diag(v_sl)
-    act_m = np.flatnonzero(diag > -1.0e17)
-    if act_m.size == 0:
+    wm = int(np.argmax(np.diag(v_sl)))
+    if v_sl[wm, wm] <= -1.0e17:
         return
-    wm = int(act_m[np.argmax(diag[act_m])])
     b0, b1 = wm * _SUB_BINS, (wm + 1) * _SUB_BINS
     act_b = np.flatnonzero(b_sl[b0:b1, wm] > -1.0e17)
     if act_b.size == 0:
         return
     items6, starts, _g6, fixed6 = dual.space
     bounds = _piece_bounds(items6, starts, tot_p)
-    prepared = _prep_piece_tables(items6, starts, dual.orig_ids, mini_sig, bounds, wm, v_sl[wm], v_pmn[wm, 0])
+    prepared = _prep_piece_tables(items6, starts, dual.orig_ids, dual.mini_sig, bounds, wm, v_sl[wm], (v_pmn[wm, 0], True))
     if prepared is None:
         return
     compact, tables, stat_tables = prepared
-    st0 = _init_dfs_state(compact, fixed6[:5].astype(np.int32), tot_p.shape[0])
+    st0 = _init_dfs_state(fixed6[:5].astype(np.int32), tot_p.shape[0])
     seed_buf = np.empty((2048, 9), dtype=np.int32)
     w_s, _ = _dfs_piece_chunk(
         compact, tables, stat_tables,
@@ -1416,12 +1408,10 @@ def _search_fg_region(
     points = curves.f64["Perfect Points"]
     root_base_n = min(11, len(base_pincer[0]))
     d_bounds = ((2.0 / 3.0) * float(points[pp_box[0]]) - 150.0, int(dual.min_s[3]), int(dual.min_s[4]))
-    probe_lim = min(_PROBE_CHUNK, stream_chunk)
     lams, mus, ve, vf = base_pincer
     pending_wins: list[tuple[int, ...]] = []
     p_out: tuple
-    is_coarse: bool
-    spans, last_stride = None, 0
+    spans, last_stride, is_coarse = None, 0, False
 
     def scan(do_sub: bool, stride: int, timing: bool = False) -> bool:
         nonlocal sh_e, sh_g, u_mm, cur_box, p_out, spans, last_stride, is_coarse
@@ -1432,8 +1422,7 @@ def _search_fg_region(
             n_cm = (cur_box[1] - cur_box[0]) // stride + 1
             spans = np.full((len(sh_e), n_cm), (cur_box[2] << 8) | cur_box[3], dtype=np.int32)
         last_stride, is_coarse = stride, stride > 1
-        flags = (do_sub, True, stride, timing)
-        p_out = run_pincer((sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, flags, d_bounds, spans)
+        p_out = run_pincer((sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (do_sub, True, stride, timing), d_bounds, spans)
         narrower, alive = p_out[6:8]
         if narrower[0] > narrower[1] or not np.any(alive):
             return False
@@ -1452,8 +1441,11 @@ def _search_fg_region(
             eval_fg_fresh(np.asarray(pending_wins, dtype=np.int32), _max_fg_phi(sh_e, cur_box, curves))
             pending_wins.clear()
 
-    def try_probe() -> bool:
-        cap = probe_lim if is_coarse else min(stream_chunk, _FG_STREAM_CHUNK)
+    def try_probe(exact: bool) -> bool:
+        if p_out[8] is None or (exact and is_coarse):
+            if not scan(True, 1 if exact else _probe_stride(cur_box)):
+                return True
+        cap = min(stream_chunk, _PROBE_CHUNK if is_coarse else _FG_STREAM_CHUNK)
         rows = _walk_pieces(dual.space, dual.orig_ids, dual.mini_sig, lams + mus, _pincer_pieces(p_out, False), True, cap)
         if rows is None:
             return False
@@ -1465,6 +1457,10 @@ def _search_fg_region(
         box_area = (cur_box[1] - cur_box[0] + 1) * (cur_box[3] - cur_box[2] + 1)
         init_sub = sh_e.shape[0] <= 2048 and box_area <= 3500
         st0 = _probe_stride(cur_box) if init_sub else _cut_stride(cur_box, len(sh_e))
+        if restart == 0 and d_bounds[0] >= 0:
+            keep = _pincer_frontier(sh_e, sh_g, u_mm, curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], cur_box)
+            if len(keep) < len(sh_e):
+                sh_e, sh_g, u_mm = sh_e[keep], sh_g[keep], u_mm[keep]
         spans = None
         if not scan(init_sub, st0):
             return
@@ -1489,35 +1485,27 @@ def _search_fg_region(
                 flush_wins()
                 if lams.shape[0] >= _MAX_VERTICES and max_sl > 150.0 and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
                     break
-                exact = act_sl.size == 0 or lams.shape[0] >= _MAX_VERTICES
-                if p_out[8] is None or (exact and is_coarse):
-                    if not scan(True, 1 if exact else _probe_stride(cur_box)):
-                        return
-                if try_probe():
+                if try_probe(act_sl.size == 0 or len(lams) >= _MAX_VERTICES):
                     return
                 probed_nj = lams.shape[0]
                 if lams.shape[0] >= _MAX_VERTICES:
                     break
             if max_sl <= 150.0 and max_sl >= last_slack and is_coarse:
                 flush_wins()
-                if not scan(True, 1) or try_probe():
+                if try_probe(True):
                     return
                 break
             lams, mus, ve, vf, dual_wins, added = _add_pincer_cuts(
                 dual.signed.space, dual.signed.orig_ids, curves, pp_box, u_mm,
                 (lams, mus, ve, vf), p_out[:4], (8, dual.max_pre_pp, cut_keys),
             )
-            if dual_wins:
-                pending_wins.extend(dual_wins)
-                if len(pending_wins) >= 16 or current_tk() <= 0.0:
-                    flush_wins()
+            pending_wins.extend(dual_wins)
+            if dual_wins and (len(pending_wins) >= 16 or current_tk() <= 0.0):
+                flush_wins()
             if added == 0:
                 flush_wins()
-                if max_sl <= 150.0:
-                    if (p_out[8] is None or is_coarse) and not scan(True, 1):
-                        return
-                    if try_probe():
-                        return
+                if max_sl <= 150.0 and try_probe(True):
+                    return
                 break
             if not scan(False, _cut_stride(cur_box, len(sh_e))):
                 return
@@ -1526,16 +1514,15 @@ def _search_fg_region(
         old_tk = current_tk()
         if restart < 2 and p_out[8] is not None and not is_coarse:
             max_phi = _max_fg_phi(sh_e, cur_box, curves)
-            _fg_dual_seed_chunk(dual, dual.mini_sig, lams + mus, p_out, lambda arr: eval_fg_fresh(arr, max_phi))
+            _fg_dual_seed_chunk(dual, lams + mus, p_out, lambda arr: eval_fg_fresh(arr, max_phi))
             if current_tk() > old_tk + 1.0:
                 lams, mus, ve, vf = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out[0])
                 continue
         break
 
     if depth < _MAX_SPLIT_DEPTH:
-        if is_coarse and float(np.diag(p_out[0]).max()) <= -1.0e17:
-            if not scan(False, 1):
-                return
+        if is_coarse and np.diag(p_out[0]).max() <= -1.0e17 and not scan(False, 1):
+            return
         wm = int(np.argmax(np.diag(p_out[0])))
         children = _split_fg_children(sh_e, sh_g, u_mm, cur_box, dual, lams[wm] + mus[wm], tuple(int(v) for v in p_out[1][wm].tolist()))
         if children is not None:
@@ -1550,9 +1537,8 @@ def _search_fg_region(
     if not scan(True, 1, timing=True):
         return
     max_phi = _max_fg_phi(sh_e, cur_box, curves)
-    v_pieces = _pincer_pieces(p_out, True)
     _walk_pieces(
-        dual.space, dual.orig_ids, dual.mini_sig, lams + mus, v_pieces, True, stream_chunk,
+        dual.space, dual.orig_ids, dual.mini_sig, lams + mus, _pincer_pieces(p_out, True), True, stream_chunk,
         lambda chunk: eval_fg_fresh(chunk, max_phi),
     )
 
