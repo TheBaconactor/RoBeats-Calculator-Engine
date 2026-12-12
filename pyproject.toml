@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "robeats-calculator-engine"
 version = "2.0.0"
-description = "GPU-native RoBeats build search with integer-exact score modeling"
+description = "Exact GPU-accelerated RoBeats loadout optimization with Base and Force Greats branch-and-cut"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-keywords = ["robeats", "optimization", "gpu", "taichi", "numba"]
+keywords = ["robeats", "optimization", "branch-and-bound", "integer-optimization", "gpu", "taichi", "numba"]
 dependencies = [
     "numpy==2.3.5",
     "numba==0.62.1",

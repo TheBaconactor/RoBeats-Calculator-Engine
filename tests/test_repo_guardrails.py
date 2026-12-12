@@ -7,7 +7,7 @@ production scoring code importing through the intended public GPU modules.
 Rationale:
 - Removed GPU APIs (old batch gem solver) were expensive (host transfers + VRAM) and
   easy to accidentally re-wire back into production.
-- The CPU layers (frontiers, traces, scoring, the store) work without Taichi: only the GA's GPU path loads it.
+- The CPU layers (frontiers, traces, scoring, the store) work without Taichi: only the GPU execution paths load it.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ _MAINTAINED_DOCS = (
     "docs/MAINTENANCE_PLAYBOOK.md",
     "docs/NAVIGATION.md",
     "docs/math/FEVER_TIMELINE_MATH.md",
+    "docs/math/EXACT_LOADOUT_SEARCH.md",
     "docs/math/FORMULA_REFERENCE.md",
     "docs/math/ON_DEMAND_TEAM_BUFF_TIER_SCORING.md",
     "docs/math/TIMING_ENVELOPE_EXACT_FRONTIER.md",

@@ -23,6 +23,7 @@ or a historical line of investigation and are not runtime API contracts.
 - [Fever timeline math](math/FEVER_TIMELINE_MATH.md)
 - [Formula reference](math/FORMULA_REFERENCE.md)
 - [Exact timing-envelope frontier](math/TIMING_ENVELOPE_EXACT_FRONTIER.md)
+- [Exact loadout search](math/EXACT_LOADOUT_SEARCH.md) (dual bounds, Voronoi, Pincer and completion guarantees)
 - [On-demand Team Buff tier scoring](math/ON_DEMAND_TEAM_BUFF_TIER_SCORING.md)
 
 ## Analytical background
