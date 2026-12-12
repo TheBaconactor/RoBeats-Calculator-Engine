@@ -764,7 +764,7 @@ def _walk_pieces(
 # --- 3. Public Entry Point: Exact Base Search ----------------------------------------------------------------
 
 
-def _max_base_phi(shapes: np.ndarray, box: tuple[int, int, int, int], curves: StatCurves) -> float:
+def _max_phi(shapes: np.ndarray, box: tuple[int, int, int, int], curves: StatCurves) -> float:
     if shapes.shape[0] == 0 or box[0] > box[1]:
         return 1.0
     c_hi = float(curves.f64["Combo Multiplier"][box[1]])
@@ -802,7 +802,7 @@ def _base_pieces(space, curves, boxes, surfaces, dual, scan, threshold):
     n = len(prices)
     zeros = np.zeros((n * _SUB_BINS, 2), dtype=np.int32)
     pieces = (vor[0], vor[2], zeros[:n], *vor[4], zeros, _NO_TIMING)
-    return prices, pieces, _max_base_phi(shapes, vor[3], curves)
+    return prices, pieces, _max_phi(shapes, vor[3], curves)
 
 
 def solve_base_exact(
@@ -1039,10 +1039,8 @@ def _seed_fg_eligible(
 
 
 @jit(nopython=True, cache=True)
-def _pincer_frontier(eff, great, mm, combo, fever, box):
-    """For nonnegative Great cost, a larger effective shape and smaller Great shape cover the same timing cell.
-    Only proof surfaces are compacted. Exact scoring retains every original pattern and its tie priority.
-    """
+def _pincer_frontier(eff, great, mm, combo, fever, box, threshold, cost):
+    """Compact same-cell proof surfaces only. Exact scoring keeps every pattern and its tie order."""
     bounds = combo[box[0]], combo[box[1]], fever[box[2]], fever[box[3]]
     keep = np.empty(len(mm), dtype=np.int64)
     n = 0
@@ -1052,43 +1050,41 @@ def _pincer_frontier(eff, great, mm, combo, fever, box):
             k = keep[n - 1]
             if mm[k, 0] != mm[i, 0] or mm[k, 2] != mm[i, 2]:
                 break
-            if _covers_shape(eff, k, i, bounds) and _covers_shape(great, i, k, bounds):
-                covered = True
-                break
-            if not (_covers_shape(eff, i, k, bounds) and _covers_shape(great, k, i, bounds)):
+            covered = _covers_shape(eff, great, k, i, bounds, threshold, cost)
+            if covered or not _covers_shape(eff, great, i, k, bounds, threshold, cost):
                 break
             n -= 1
-        if covered:
-            continue
-        keep[n] = i
-        n += 1
+        if not covered:
+            keep[n] = i
+            n += 1
     return keep[:n]
 
 
 @jit(inline="always")
-def _covers_shape(shape, u, v, bounds):
+def _shape_gap(shape, u, v, c, f):
+    a, b = shape[u], shape[v]
+    if a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3]:
+        return 0.0
+    x = (a[0] * c + a[2]) * f + a[1] * c + a[3]
+    y = (b[0] * c + b[2]) * f + b[1] * c + b[3]
+    return x - y - 1.e-6 * (abs(x) + abs(y))
+
+
+@jit(inline="always")
+def _covers_shape(eff, great, u, v, bounds, threshold, cost):
+    # Relax the required power using the extractor's padded peak and zero Great cost.
+    # B Δeff - cost Δgreat is bilinear at this floor. A nonnegative slope keeps it
+    # nonnegative at higher B, even as child prices range from zero to cost.
     c0, c1, f0, f1 = bounds
-    a = np.float64(shape[u, 0]) - shape[v, 0]
-    b = np.float64(shape[u, 1]) - shape[v, 1]
-    d = np.float64(shape[u, 2]) - shape[v, 2]
-    e = np.float64(shape[u, 3]) - shape[v, 3]
-    if a == b == d == e == 0:
-        return True
-    # A bilinear difference attains its minimum at a corner. Leave float32 rounding room.
-    margin = 1.e-6 * ((abs(shape[u, 0]) * c1 + abs(shape[u, 2])) * f1 + abs(shape[u, 1]) * c1 + abs(shape[u, 3]))
+    a = eff[v]
+    peak = (a[0] * c1 + a[2]) * f1 + a[1] * c1 + a[3]
+    lo = max(0.0, (threshold - 2.0) / max(1.0, peak * 1.00002) - 0.1)
     for c in (c0, c1):
         for f in (f0, f1):
-            if (a * c + d) * f + b * c + e < margin:
+            gain = _shape_gap(eff, u, v, c, f)
+            if gain < 0.0 or lo * gain + cost * _shape_gap(great, v, u, c, f) < 0.0:
                 return False
     return True
-
-
-def _max_fg_phi(sh_e: np.ndarray, box: tuple[int, int, int, int], curves: StatCurves) -> float:
-    if sh_e.shape[0] == 0 or box[0] > box[1]:
-        return 1.0
-    c_hi = float(curves.f64["Combo Multiplier"][box[1]])
-    f_hi = float(curves.f64["Fever Multiplier"][box[3]])
-    return float(((sh_e[:, 0] * c_hi + sh_e[:, 2]) * f_hi + (sh_e[:, 1] * c_hi + sh_e[:, 3])).max())
 
 
 def _remap_wpt(v_wpt: np.ndarray, alive: np.ndarray) -> None:
@@ -1291,15 +1287,13 @@ def _split_fg_children(
     return (sh_e, sh_g, u_mm, (lo_cm, hi_cm, lo_fm, mid)), (sh_e, sh_g, u_mm, (lo_cm, hi_cm, mid + 1, hi_fm))
 
 
-def _cut_stride(box: tuple[int, int, int, int], n_u: int = 0) -> int:
-    cm_s, fm_s = box[1] - box[0], box[3] - box[2]
-    if n_u > 16384 and cm_s >= 64 and fm_s >= 64:
+def _cut_stride(box: tuple[int, int, int, int], n_u: int) -> int:
+    width = min(box[1] - box[0], box[3] - box[2])
+    if width >= 128 or (width >= 64 and n_u > 16384):
         return 8
-    if cm_s >= 24 and fm_s >= 24:
+    if width >= 24:
         return 4
-    if cm_s >= 8 and fm_s >= 8:
-        return 2
-    return 1
+    return 2 if width >= 8 else 1
 
 
 def _inherit_pincer_cuts(
@@ -1372,18 +1366,17 @@ def _search_fg_region(
     d_bounds = ((2.0 / 3.0) * float(points[pp_box[0]]) - 150.0, int(dual.min_s[3]), int(dual.min_s[4]))
     lams, mus, ve, vf = base_pincer
     pending_wins: list[tuple[int, ...]] = []
-    p_out: tuple
-    bounds, spans, last_stride, is_coarse = None, None, 0, False
+    p_out, bounds, spans, last_stride = None, None, None, 0
 
     def scan(do_sub: bool, stride: int) -> bool:
-        nonlocal sh_e, sh_g, u_mm, cur_box, p_out, bounds, spans, last_stride, is_coarse
+        nonlocal sh_e, sh_g, u_mm, cur_box, p_out, bounds, spans, last_stride
         # Only consecutive cut scans extend the same dual on the same aligned grid.
         if do_sub or stride < 4:
             spans = None
         elif spans is None or stride != last_stride:
             n_cm = (cur_box[1] - cur_box[0]) // stride + 1
             spans = np.full((len(sh_e), n_cm), (cur_box[2] << 8) | cur_box[3], dtype=np.int32)
-        last_stride, is_coarse = stride, stride > 1
+        last_stride = stride
         p_out = run_pincer((sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (do_sub, True, stride, do_sub and stride == 1), d_bounds, spans)
         narrower, alive = p_out[6:8]
         if narrower[0] > narrower[1] or not np.any(alive):
@@ -1405,14 +1398,14 @@ def _search_fg_region(
             pending_wins.clear()
 
     def traverse(exact: bool, stream: bool = False) -> bool:
-        if bounds is None or (exact and is_coarse):
+        if bounds is None or (exact and last_stride > 1):
             if not scan(True, 1 if exact else _probe_stride(cur_box)):
                 return True
         pieces = dual.space, (dual.orig_ids, dual.mini_sig), lams + mus, bounds, True
         if stream:
-            _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_fg_phi(sh_e, cur_box, curves))
+            _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_phi(sh_e, cur_box, curves))
             return True
-        capacity = min(stream_chunk, _PROBE_CHUNK if is_coarse else _FG_STREAM_CHUNK)
+        capacity = min(stream_chunk, _PROBE_CHUNK if last_stride > 1 else _FG_STREAM_CHUNK)
         rows, done = _walk_pieces(*pieces, capacity, raw_limit=capacity)
         if done and len(rows):
             eval_fg_fresh(rows)
@@ -1422,7 +1415,8 @@ def _search_fg_region(
         init_sub = len(sh_e) <= 2048 and (cur_box[1] - cur_box[0] + 1) * (cur_box[3] - cur_box[2] + 1) <= 3500
         st0 = _probe_stride(cur_box) if init_sub else _cut_stride(cur_box, len(sh_e))
         if restart == 0 and d_bounds[0] >= 0:
-            keep = _pincer_frontier(sh_e, sh_g, u_mm, curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], cur_box)
+            max_cost = (2.0 / 3.0) * float(points[pp_box[1]]) - 150.0
+            keep = _pincer_frontier(sh_e, sh_g, u_mm, curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], cur_box, current_tk(), max_cost)
             if len(keep) < len(sh_e):
                 sh_e, sh_g, u_mm = sh_e[keep], sh_g[keep], u_mm[keep]
         spans = None
@@ -1434,11 +1428,11 @@ def _search_fg_region(
         while True:
             max_sl = float(np.diag(p_out[0]).max())
             empty = max_sl <= -1.0e17
-            if empty and not is_coarse:
+            if empty and last_stride == 1:
                 return
             if max_sl > _WIDE_SLACK and max_sl > prev_max_sl * 0.99 and current_tk() > 0.0:
                 flush_wins()
-                if restart < 2 and is_coarse and not scan(True, 1):
+                if restart < 2 and last_stride > 1 and not scan(True, 1):
                     return
                 break
             last_slack, prev_max_sl = prev_max_sl, max_sl
@@ -1455,7 +1449,7 @@ def _search_fg_region(
                 probed_nj = lams.shape[0]
                 if lams.shape[0] >= _MAX_VERTICES:
                     break
-            if max_sl <= _WIDE_SLACK and max_sl >= last_slack and is_coarse:
+            if max_sl <= _WIDE_SLACK and max_sl >= last_slack and last_stride > 1:
                 flush_wins()
                 if traverse(True):
                     return
@@ -1477,7 +1471,7 @@ def _search_fg_region(
 
         flush_wins()
         old_tk = current_tk()
-        if restart < 2 and bounds is not None and not is_coarse:
+        if restart < 2 and bounds is not None and last_stride == 1:
             seeds = _fg_dual_seed_chunk(dual, lams + mus, bounds)
             if len(seeds):
                 eval_fg_fresh(seeds)
@@ -1491,7 +1485,7 @@ def _search_fg_region(
         break
 
     if depth < _MAX_SPLIT_DEPTH:
-        if is_coarse and np.diag(p_out[0]).max() <= -1.0e17 and not scan(False, 1):
+        if last_stride > 1 and np.diag(p_out[0]).max() <= -1.0e17 and not scan(False, 1):
             return
         wm = int(np.argmax(np.diag(p_out[0])))
         children = _split_fg_children(sh_e, sh_g, u_mm, cur_box, dual, lams[wm] + mus[wm], tuple(int(v) for v in p_out[1][wm].tolist()))

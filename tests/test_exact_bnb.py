@@ -876,7 +876,7 @@ def test_pincer_frontier_preserves_crossings_ties_and_distinct_timing_cells():
     great = np.zeros_like(eff)
     great[:, 3] = [2, 3, 2, 1, 1, 1, 5]
     mm = np.array([[40, 40, 50, 50]] * 6 + [[40, 40, 51, 51]], dtype=np.int32)
-    keep = _pincer_frontier(eff, great, mm, combo, fever, (0, 160, 0, 160))
+    keep = _pincer_frontier(eff, great, mm, combo, fever, (0, 160, 0, 160), 0.0, 150.0)
     np.testing.assert_array_equal(keep, [2, 3, 4, 6])
     for i in set(range(len(mm))) - set(keep):
         def bounds(row):
@@ -889,6 +889,27 @@ def test_pincer_frontier_preserves_crossings_ties_and_distinct_timing_cells():
             and np.all(bounds(great[k]) <= bounds(great[i]))
             for k in keep
         )
+
+
+def test_pincer_tradeoff_depends_on_floor_and_largest_child_cost():
+    from gear_optimizer.solver.exact_bnb import _pincer_frontier
+
+    curves = stat_curves().f64
+    combo, fever = curves["Combo Multiplier"], curves["Fever Multiplier"]
+    eff = np.array([[1, 0, 0, 110], [1, 0, 0, 109]], dtype=np.float32)
+    great = np.array([[0, 0, 0, 2], [0, 0, 0, 1]], dtype=np.float32)
+    mm = np.tile(np.array([40, 40, 50, 50], dtype=np.int32), (2, 1))
+    phi = combo[:, None] * fever
+    for floor, max_cost, expected in ((19000, 150, [0]), (16000, 150, [0, 1]), (19000, 173, [0, 1])):
+        keep = _pincer_frontier(eff, great, mm, combo, fever, (0, 160, 0, 160), float(floor), float(max_cost))
+        np.testing.assert_array_equal(keep, expected)
+        # Enumerate every multiplier pair on both sides of the score crossover.
+        for cost in (0, 150, max_cost):
+            for power in (140, 150, 160, 173, 200):
+                scores = power * (phi + eff[:, 3, None, None]) - cost * great[:, 3, None, None]
+                best = scores.max(axis=0)
+                live = best >= floor
+                np.testing.assert_array_equal(scores[keep].max(axis=0)[live], best[live])
 
 
 @pytest.mark.parametrize("is_fg", [False, True])
