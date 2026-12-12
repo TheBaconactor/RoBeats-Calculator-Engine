@@ -531,9 +531,52 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
 
 
+def test_base_stream_size_does_not_restart_the_search():
+    """A full buffer must submit candidates and resume the same proof, even without a score floor."""
+    inputs, rank, sig = _synthetic_inputs("Rush", "Chill", n_minis=3, n_notes=80, gear_counts=(2,) * 6)
+    # Keep low-FT and low-FF alternatives on the same scoring surface.
+    inputs.item_stats[:, 3:5] //= 16
+    payload = build_timeline_payload(inputs.timed_song, inputs.curves)
+    reach = reachable_ftff_keys(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr)
+    inputs.ftff_shortlist = ftff_shortlist(payload, reach=reach, color_flags=inputs.color_flags)
+    evaluate = _cpu_eval_factory(inputs)
+    genomes = _all_legal_genomes(inputs)
+    limit = len(genomes)
+    expected = select_top_effective(genomes, *evaluate(genomes, 0, None), rank, sig, limit)
+    seed = cpu_seed_and_polish(inputs, evaluate, rank, sig, limit)
+    scan = cpu_voronoi_scanner(inputs.curves)
+
+    def run(size):
+        scans, batches = [], []
+
+        def count_scan(surfaces, relief, vertices, box, params):
+            # Every price vector must refer to the same reachable FT/FF pair.
+            _, bounds = surfaces
+            np.testing.assert_array_equal(bounds[:, ::2], bounds[:, 1::2])
+            np.testing.assert_allclose(relief, -bounds[:, ::2] @ vertices[1][:, 3:5].T)
+            scans.append((box, params, len(vertices[0])))
+            return scan(surfaces, relief, vertices, box, params)
+
+        def score(rows, floor, submitted):
+            batches.append(len(rows))
+            return evaluate(rows, floor, submitted)
+
+        result = solve_base_exact(
+            inputs, payload, (rank, sig), score, limit=limit,
+            callbacks=ExactCallbacks(seed_and_polish=seed, voronoi_scan=count_scan), stream_chunk=size,
+        )
+        np.testing.assert_array_equal(result.selection.genomes, expected.genomes)
+        np.testing.assert_array_equal(result.selection.results, expected.results)
+        assert batches and max(batches) <= size
+        return scans, sum(batches)
+
+    wide_scans, count = run(limit * 32)
+    assert count > 3
+    assert run(3) == (wide_scans, count)
+
+
 def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monkeypatch):
-    """Tiny `stream_chunk=16` forces repeated resumable DFS flushes, online bound raising, and hierarchical region
-    splitting across both Base and FG Pincer, and must remain 100% identical to exhaustive brute force."""
+    """Exercise small streaming batches, floor updates and FG region splits against exhaustive search."""
     inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=42, mode="precise", n_minis=6, burst_chart=True)
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
     evaluate = _cpu_eval_factory(inputs)

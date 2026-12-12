@@ -60,22 +60,7 @@ def _build_cells_csr(n_u, counts, tri_u, tri_ft, tri_ff, n_tri):
         p = wpos[u]
         cft[p], cff[p] = tri_ft[k], tri_ff[k]
         wpos[u] = p + 1
-    mm = np.empty((n_u, 4), dtype=np.int32)
-    for u in range(n_u):
-        mn_ft = mn_ff = MAX_STAT
-        mx_ft = mx_ff = 0
-        for k in range(cstart[u], cstart[u + 1]):
-            ft, ff = cft[k], cff[k]
-            if ft < mn_ft:
-                mn_ft = ft
-            if ft > mx_ft:
-                mx_ft = ft
-            if ff < mn_ff:
-                mn_ff = ff
-            if ff > mx_ff:
-                mx_ff = ff
-        mm[u, 0], mm[u, 1], mm[u, 2], mm[u, 3] = mn_ft, mx_ft, mn_ff, mx_ff
-    return cstart, cft, cff, mm
+    return cstart, cft, cff
 
 
 @jit(nopython=True, cache=True)
@@ -185,8 +170,8 @@ def _extract_base_surfaces(grid_offset, grid_count, pool_arrays, ftff_box):
         active_counts[idx] = counts[u]
     for idx in range(n_tri):
         tri_u[idx] = u_remap[tri_u[idx]]
-    cstart, cft, cff, mm = _build_cells_csr(n_active, active_counts, tri_u, tri_ft, tri_ff, n_tri)
-    return active_shapes, cstart, cft, cff, mm
+    cstart, cft, cff = _build_cells_csr(n_active, active_counts, tri_u, tri_ft, tri_ff, n_tri)
+    return active_shapes, cstart, cft, cff
 
 
 # --- 2. Priced Loadout Space, 5-Price Dual, and 10-Price Gem-Capped Pincer Dual -------------------------------
@@ -636,19 +621,12 @@ def _optimize_10p_at(space, points, pp_box, max_pre_pp, target_post, pre_lo, k_c
 
 
 @jit(nopython=True, cache=True)
-def _cell_relief(cell_start, cells_ft, cells_ff, prices):
-    n_u, n_j = cell_start.shape[0] - 1, prices.shape[0]
-    relief = np.empty((n_u, n_j), dtype=np.float64)
-    for u in range(n_u):
-        c0, c1 = cell_start[u], cell_start[u + 1]
-        for j in range(n_j):
-            p3, p4 = prices[j, 3], prices[j, 4]
-            best = -1.0e18
-            for k in range(c0, c1):
-                val = -p3 * cells_ft[k] - p4 * cells_ff[k]
-                if val > best:
-                    best = val
-            relief[u, j] = best
+def _cell_relief(cells_ft, cells_ff, prices):
+    """Keep the same reachable timing pair across all price vectors in a proof row."""
+    relief = np.empty((len(cells_ft), len(prices)), dtype=np.float64)
+    for k in range(len(cells_ft)):
+        for j in range(len(prices)):
+            relief[k, j] = -prices[j, 3] * cells_ft[k] - prices[j, 4] * cells_ff[k]
     return relief
 
 
@@ -661,7 +639,7 @@ def _all_ge_req(v_plus_r, prices, cm, fm, req):
 
 
 @jit(nopython=True, cache=True)
-def _ceiling_peak(shapes, multipliers, cmfm_box, dual):
+def _ceiling_peak(shapes, cell_start, multipliers, cmfm_box, dual):
     """Fast coarse-grid peak finder for placing initial Base dual cutting planes (any target is sound)."""
     combo, fever = multipliers
     min_cm, max_cm, min_fm, max_fm = cmfm_box
@@ -675,8 +653,10 @@ def _ceiling_peak(shapes, multipliers, cmfm_box, dual):
         stride_u = 16 if (pass_i == 0 and n_u >= 64) else step_u
         for u in range(0, n_u, stride_u):
             a, e, f, g = shapes[u, 0], shapes[u, 1], shapes[u, 2], shapes[u, 3]
+            # Seed placement samples shapes and can relax each price over all their cells.
+            lo, hi = cell_start[u], cell_start[u + 1]
             for j in range(n_j):
-                v_plus_r[j] = values[j] + relief[u, j]
+                v_plus_r[j] = values[j] + np.max(relief[lo:hi, j])
             if not _all_ge_req(v_plus_r, prices, min_cm, min_fm, best / ((a * c_max + f) * f_max + (e * c_max + g))):
                 continue
             for cc0 in range(min_cm, max_cm + 1, 32):
@@ -823,15 +803,15 @@ def _clip_cmfm_box(
 
 
 def _initial_dual(space: tuple, orig_ids: np.ndarray, curves: StatCurves, surface_pack: tuple, boxes: tuple):
-    shapes, cell_start, cells_ft, cells_ff, _mm = surface_pack
+    shapes, cell_start, cells_ft, cells_ff = surface_pack
     pp_box, cmfm_box = boxes
     points = curves.f64["Perfect Points"]
     multipliers = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
     values, prices, winners = _seed_dual_vertices(space, orig_ids, points, pp_box)
-    relief = _cell_relief(cell_start, cells_ft, cells_ff, prices)
+    relief = _cell_relief(cells_ft, cells_ff, prices)
     used, win = np.zeros(5, dtype=np.float64), np.empty(9, dtype=np.int64)
     for _ in range(_INIT_SHARPEN):
-        _best, bu, bcm, bfm = _ceiling_peak(shapes, multipliers, cmfm_box, (values, prices, relief))
+        _best, bu, bcm, bfm = _ceiling_peak(shapes, cell_start, multipliers, cmfm_box, (values, prices, relief))
         target = _worst_cell_target(bu, bcm, bfm, (cell_start, cells_ft, cells_ff), values, prices)
         init_j = int(np.argmin(values - prices[:, 1:] @ target[1:]))
         _nv, np_vec = _optimize_vertex_at(space, points, pp_box, target, prices[init_j], _SUBGRAD_STEPS)
@@ -842,5 +822,5 @@ def _initial_dual(space: tuple, orig_ids: np.ndarray, curves: StatCurves, surfac
             winners.append(g_ids)
         values = np.append(values, nv)
         prices = np.vstack((prices, np_vec))
-        relief = np.hstack((relief, _cell_relief(cell_start, cells_ft, cells_ff, np_vec[None, :])))
+        relief = np.hstack((relief, _cell_relief(cells_ft, cells_ff, np_vec[None, :])))
     return values, prices, relief, winners

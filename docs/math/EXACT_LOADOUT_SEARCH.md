@@ -110,9 +110,12 @@ $$
 
 In this expression the PP coordinate of $t$ is zero: the PP curve has
 already been relaxed independently in $V_\lambda$.
-The implementation takes a maximum over reachable FT/FF cells of each
-surface (cell relief) when forming the Base ceiling. Nonnegative prices
-allow lower-bound constraints on the clamped stat axes.
+For seeding, each price may use its most favorable reachable FT/FF cell
+on a surface. The proof keeps one row per Pareto cell so all prices must
+hold at the same FT/FF pair. For cells $c$ and dual bounds $B_j(c)$ this
+tightens the ceiling from $\min_j \max_c B_j(c)$ to $\max_c \min_j B_j(c)$.
+Every feasible choice still has a covering row because prices are nonnegative
+and a dominated cell requires at least as much of both timing stats.
 
 For a fixed scoring surface and target score $T$, a necessary condition is
 $P\ge T/\Phi$. Therefore, with deficit
@@ -152,11 +155,11 @@ $$
 
 A GPU scan partitions the surviving stat grid by the active (tightest) dual
 vertex, a generalized Voronoi construction. Additional cuts tighten weak
-regions. The solver maintains up to 32 vertices in a region, with optional
-8-by-8 CM/FM sub-boxes and hierarchical splitting across the stat axes.
-A CPU depth-first traversal uses the resulting bounds, raises its score
-floor as stronger distinct candidates are found, and streams survivors to
-the GPU for exact evaluation.
+regions. The solver uses up to 32 vertices and 8-by-8 CM/FM sub-boxes.
+Base finishes its cuts before starting a single depth-first traversal.
+When the output buffer fills, the GPU scores that batch and the CPU resumes
+at the first unwritten leaf. A higher score floor tightens every remaining
+piece. FG can also split a region along the stat axes before streaming.
 
 Heuristic seeds and one-swap polishing establish good initial lower bounds.
 They affect work performed, not the completeness of the final traversal.

@@ -1,8 +1,7 @@
 """Capless Exact Voronoi Multi-Vertex Dual-Ceiling Branch-and-Cut solver for Base and Force Greats (FG).
 
 Both Base and FG exhaust the entire dual-feasible gear space without any candidate cap abort:
-- Base uses GPU 5-price Voronoi scanning, hierarchical `(ft, ff, cm, fm)` piece splitting when 32 global vertices
-  saturate, and resumable chunked DFS with online `T_k` bound raising.
+- Base tightens the GPU 5-price Voronoi bounds before one resumable DFS pass with online score-floor updates.
 - FG uses GPU point-wise Pincer Voronoi scanning (coupled `g_ov`/`g_pp+g_ov` Step-Up + Step-Down Base dominance)
   with 10-price `(lambda, mu)` pre-gem dual cuts, hard `S >= pre_min` and `S <= cap < 160` pruning, hierarchical
   splitting, and resumable chunked DFS with online `T_k` raising.
@@ -41,7 +40,6 @@ from .exact_dual import (
     _precompute_pincer_costs,
     _reduce_dual_space,
     _row_worth,
-    _worst_cell_target,
 )
 from .loadout_selection import LoadoutSelection, select_top_effective
 from .search_inputs import SearchInputs
@@ -51,7 +49,6 @@ _SUB_SIDE = 8
 _SUB_BINS = _SUB_SIDE * _SUB_SIDE
 _MAX_VERTICES = 32
 _PROBE_CHUNK = 8_192
-_BASE_STREAM_CHUNK = 32_768
 _FG_STREAM_CHUNK = 16_384
 _MAX_SPLIT_DEPTH = 4
 _NO_TIMING = (np.empty((0, 8), dtype=np.int32), np.empty((0, 0, 5), dtype=np.int16))
@@ -661,9 +658,9 @@ def _expand_neighbors(
 
 
 def _add_base_cuts(
-    space: tuple, curves: StatCurves, pp_box: tuple[int, int], cells_csr: tuple,
+    space: tuple, curves: StatCurves, pp_box: tuple[int, int], cells: tuple,
     dual: tuple[np.ndarray, np.ndarray, np.ndarray],
-    scan_res: tuple[np.ndarray, np.ndarray], max_cuts: int, cut_cells: set[tuple[int, int, int]],
+    scan_res: tuple[np.ndarray, np.ndarray], cut_cells: set[tuple[int, int, int]],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     values, prices, relief = dual
     v_sl, v_wpt = scan_res
@@ -673,20 +670,20 @@ def _add_base_cuts(
         return values, prices, relief, 0
     points = curves.f64["Perfect Points"]
     used, win = np.zeros(5, dtype=np.float64), np.empty(9, dtype=np.int64)
-    cell_start, cells_ft, cells_ff = cells_csr
+    ft, ff = cells
     add_v, add_p, add_r = [], [], []
     for m in act[np.argsort(-diag[act])].tolist():
-        if len(add_v) >= max_cuts or values.shape[0] + len(add_v) >= _MAX_VERTICES:
+        if len(add_v) >= 6 or values.shape[0] + len(add_v) >= _MAX_VERTICES:
             break
         bu, bcm, bfm = v_wpt[m].tolist()
         ck = (bu, bcm, bfm)
         if ck in cut_cells:
             continue
         cut_cells.add(ck)
-        target = _worst_cell_target(bu, bcm, bfm, cells_csr, values, prices)
+        target = np.array([0.0, bcm, bfm, ft[bu], ff[bu]])
         _nv, np_vec = _optimize_vertex_at(space, points, pp_box, target, prices[m], _SUBGRAD_STEPS)
         nv = _eval_vertex(space, points, pp_box, np_vec, used, win)
-        new_rel = _cell_relief(cell_start, cells_ft, cells_ff, np_vec[None, :])
+        new_rel = _cell_relief(ft, ff, np_vec[None, :])
         old_b = float(values[m] + relief[bu, m] - prices[m, 1] * bcm - prices[m, 2] * bfm)
         new_b = float(nv + new_rel[bu, 0] - np_vec[1] * bcm - np_vec[2] * bfm)
         if new_b < old_b - _MIN_CUT_GAIN:
@@ -762,43 +759,9 @@ def _add_pincer_cuts(
     )
 
 
-def _split_base_surfaces(
-    shapes: np.ndarray, cells_csr: tuple[np.ndarray, np.ndarray, np.ndarray], axis: int, mid: int
-) -> tuple[tuple, tuple]:
-    """Partition Base surface cells cleanly into disjoint Left (`coord <= mid`) and Right (`coord > mid`) sub-packs."""
-    cstart, cft, cff = cells_csr
-    coords = cft if axis == 0 else cff
-    out = []
-    for want_left in (True, False):
-        keep_u, c_ft_l, c_ff_l, c_cnt = [], [], [], []
-        for u in range(shapes.shape[0]):
-            c0, c1 = int(cstart[u]), int(cstart[u + 1])
-            mask = (coords[c0:c1] <= mid) if want_left else (coords[c0:c1] > mid)
-            if np.any(mask):
-                keep_u.append(u)
-                c_ft_l.append(cft[c0:c1][mask])
-                c_ff_l.append(cff[c0:c1][mask])
-                c_cnt.append(int(mask.sum()))
-        if not keep_u:
-            out.append(None)
-            continue
-        k_arr = np.asarray(keep_u, dtype=np.int32)
-        cs = np.empty(len(keep_u) + 1, dtype=np.int32)
-        cs[0] = 0
-        np.cumsum(c_cnt, out=cs[1:])
-        ft_a, ff_a = np.concatenate(c_ft_l), np.concatenate(c_ff_l)
-        mm_a = np.empty((len(keep_u), 4), dtype=np.int32)
-        for idx in range(len(keep_u)):
-            s0, s1 = int(cs[idx]), int(cs[idx + 1])
-            mm_a[idx, 0], mm_a[idx, 1] = int(ft_a[s0:s1].min()), int(ft_a[s0:s1].max())
-            mm_a[idx, 2], mm_a[idx, 3] = int(ff_a[s0:s1].min()), int(ff_a[s0:s1].max())
-        out.append((shapes[k_arr], (cs, ft_a, ff_a), mm_a))
-    return out[0], out[1]
-
-
 def _walk_pieces(
     space: tuple, orig_ids: np.ndarray, mini_sig: np.ndarray, tot_prices: np.ndarray,
-    vor_pieces: tuple, hard_ftff: bool, chunk_size: int, on_chunk: Callable[[np.ndarray], float] | None = None,
+    vor_pieces: tuple, is_fg: bool, chunk_size: int, on_chunk: Callable[[np.ndarray], float] | None = None,
 ) -> np.ndarray | None:
     """Probe returns all rows or None on overflow. With a consumer, resume each piece until exhausted."""
     written = 0
@@ -829,12 +792,12 @@ def _walk_pieces(
         while True:
             w, done = _dfs_piece_chunk(
                 compact, tables, stat_tables,
-                (tot_prices, m_sl, v_cp[m], v_pmn[m], m, hard_ftff, timing),
+                (tot_prices, m_sl, v_cp[m], v_pmn[m], m, is_fg, timing),
                 (m_bsl, m_bcp, m_bmn, m_bpm),
                 state, buf[written:],
             )
+            written += w
             if on_chunk is None:
-                written += w
                 if done:
                     break
                 if written == chunk_size:
@@ -842,15 +805,21 @@ def _walk_pieces(
                 # Resume at the first unwritten leaf without replaying earlier pieces.
                 buf.resize((chunk_size, 9))
                 continue
-            if w > 0:
-                delta = on_chunk(buf[:w])
+            # Base fills batches across pieces. FG updates its floor at each piece boundary.
+            if written and (is_fg or written == chunk_size):
+                delta = on_chunk(buf[:written])
+                written = 0
                 if delta > 0.0:
                     slack_drop += delta
                     m_sl = m_sl - delta
                     m_bsl = m_bsl - delta
             if done:
                 break
-    return buf[:written]
+    if on_chunk is None:
+        return buf[:written]
+    if written:
+        on_chunk(buf[:written])
+    return None
 
 
 # --- 3. Public Entry Point: Exact Base Search ----------------------------------------------------------------
@@ -864,6 +833,39 @@ def _max_base_phi(shapes: np.ndarray, box: tuple[int, int, int, int], curves: St
     return float(((shapes[:, 0] * c_hi + shapes[:, 2]) * f_hi + (shapes[:, 1] * c_hi + shapes[:, 3])).max())
 
 
+def _base_pieces(space, curves, boxes, surfaces, dual, scan, threshold):
+    """Tighten the dual before starting DFS. The final scan supplies all piece and sub-box bounds."""
+    shapes, starts, ft, ff = surfaces
+    # Every dual constraint must hold for one common cell, including on multi-cell surfaces.
+    if len(shapes) != len(ft):
+        shapes = np.repeat(shapes, np.diff(starts), axis=0)
+    mm = np.column_stack((ft, ft, ff, ff))
+    pp_box, box = boxes
+    box = _clip_cmfm_box(shapes, dual, box, curves, threshold)
+    if box[0] > box[1]:
+        return None
+    values, prices, relief = dual
+    vor = scan((shapes, mm), relief, (values, prices), box, (threshold, False))
+    cut_cells = set()
+    for step in range(2):
+        if vor[3][0] > vor[3][1]:
+            return None
+        if step and (np.diag(vor[0]).max() <= 70.0 or len(values) >= _MAX_VERTICES):
+            break
+        values, prices, relief, added = _add_base_cuts(
+            space, curves, pp_box, (ft, ff), (values, prices, relief), vor[:2], cut_cells,
+        )
+        if step and not added:
+            break
+        vor = scan((shapes, mm), relief, (values, prices), vor[3], (threshold, True))
+    if vor[3][0] > vor[3][1]:
+        return None
+    n = len(prices)
+    zeros = np.zeros((n * _SUB_BINS, 2), dtype=np.int32)
+    pieces = (vor[0], vor[2], zeros[:n], *vor[4], zeros, _NO_TIMING)
+    return prices, pieces, _max_base_phi(shapes, vor[3], curves)
+
+
 def solve_base_exact(
     inputs: SearchInputs,
     payload: TimelineFrontierGridPayload,
@@ -873,7 +875,7 @@ def solve_base_exact(
     limit: int,
     on_submitted: Callable[[], None] | None = None,
     callbacks: ExactCallbacks,
-    stream_chunk: int = _BASE_STREAM_CHUNK,
+    stream_chunk: int = 8_192,
 ) -> ExactBaseSolve:
     """Find provably optimal `#1..#limit` Base loadouts via capless GPU Voronoi Branch-and-Cut."""
     gear_rank, mini_sig = effective
@@ -889,28 +891,18 @@ def solve_base_exact(
     surface_pack = _extract_base_surfaces(
         payload.grid_frontier_offset[0], payload.grid_frontier_count[0], pool_arrays, (mn[3], mx[3], mn[4], mx[4])
     )
-    shapes0, cstart0, cft0, cff0, mm0 = surface_pack
-    pp_box, cmfm_box = (mn[0], mx[0]), (mn[1], mx[1], mn[2], mx[2])
-    init_vals, init_prcs, init_rel, winners = _initial_dual(nn.space, nn.orig_ids, inputs.curves, surface_pack, (pp_box, cmfm_box))
+    boxes = (mn[0], mx[0]), (mn[1], mx[1], mn[2], mx[2])
+    init_vals, init_prcs, init_rel, winners = _initial_dual(nn.space, nn.orig_ids, inputs.curves, surface_pack, boxes)
 
     all_g, all_r, all_s = callbacks.seed_and_polish(np.asarray(winners, dtype=np.int32), on_submitted)
     n_eval = all_g.shape[0]
     sel = select_top_effective(all_g, all_r, all_s, gear_rank, mini_sig, limit)
     seen_g: set[tuple[int, ...]] = {tuple(row) for row in all_g.tolist()}
-    scanner = callbacks.voronoi_scan
-    zero_pmn_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-
-    def zero_pmn(n_j: int) -> tuple[np.ndarray, np.ndarray]:
-        z = zero_pmn_cache.get(n_j)
-        if z is None:
-            z = (np.zeros((n_j, 2), dtype=np.int32), np.zeros((n_j * _SUB_BINS, 2), dtype=np.int32))
-            zero_pmn_cache[n_j] = z
-        return z
 
     def current_tk() -> float:
         return float(sel.scores[-1]) - 1.0e-3 if sel.scores.shape[0] >= limit else 0.0
 
-    def eval_fresh(genomes: np.ndarray, max_phi: float) -> float:
+    def eval_fresh(genomes: np.ndarray) -> float:
         nonlocal sel, n_eval
         fresh: list[list[int]] = []
         for row in genomes.tolist():
@@ -932,81 +924,12 @@ def solve_base_exact(
         new_tk = current_tk()
         return max(0.0, (new_tk - old_tk) / max_phi) if new_tk > old_tk and max_phi > 0.0 else 0.0
 
-    def solve_region(shapes, cells_csr, mm_arr, box, depth: int) -> None:
-        tk = current_tk()
-        rel = init_rel if depth == 0 else _cell_relief(cells_csr[0], cells_csr[1], cells_csr[2], init_prcs)
-        vals, prcs = init_vals.copy(), init_prcs.copy()
-        cur_box = _clip_cmfm_box(shapes, (vals, prcs, rel), box, inputs.curves, tk)
-        if cur_box[0] > cur_box[1]:
-            return
-        cut_cells: set[tuple[int, int, int]] = set()
-        # Initial cut round + Voronoi sub-box scan
-        v_sl, v_wpt, _v_cp, next_box, _ = scanner((shapes, mm_arr), rel, (vals, prcs), cur_box, (tk, False))
-        if next_box[0] > next_box[1]:
-            return
-        cur_box = next_box
-        vals, prcs, rel, _ = _add_base_cuts(nn.space, inputs.curves, pp_box, cells_csr, (vals, prcs, rel), (v_sl, v_wpt), 6, cut_cells)
-        vor = scanner((shapes, mm_arr), rel, (vals, prcs), cur_box, (tk, True))
-        if vor[3][0] > vor[3][1]:
-            return
-        if float(np.diag(vor[0]).max()) > 70.0 and vals.shape[0] < _MAX_VERTICES:
-            vals, prcs, rel, added = _add_base_cuts(nn.space, inputs.curves, pp_box, cells_csr, (vals, prcs, rel), (vor[0], vor[1]), 6, cut_cells)
-            if added > 0:
-                vor = scanner((shapes, mm_arr), rel, (vals, prcs), vor[3], (tk, True))
-                if vor[3][0] > vor[3][1]:
-                    return
-
-        probe_lim = min(_PROBE_CHUNK, stream_chunk)
-        while True:
-            v_pmn, b_pmn = zero_pmn(prcs.shape[0])
-            v_pieces = (vor[0], vor[2], v_pmn, *vor[4], b_pmn, _NO_TIMING)
-            surv = _walk_pieces(space, orig_ids, mini_sig, prcs, v_pieces, False, probe_lim)
-            if surv is not None:
-                if surv.shape[0] > 0:
-                    eval_fresh(surv, _max_base_phi(shapes, vor[3], inputs.curves))
-                return
-            if vals.shape[0] < _MAX_VERTICES:
-                vals, prcs, rel, added = _add_base_cuts(nn.space, inputs.curves, pp_box, cells_csr, (vals, prcs, rel), (vor[0], vor[1]), 6, cut_cells)
-                if added > 0:
-                    vor = scanner((shapes, mm_arr), rel, (vals, prcs), vor[3], (current_tk(), True))
-                    if vor[3][0] > vor[3][1]:
-                        return
-                    continue
-            break
-
-        # Saturated 32 vertices with > probe_lim leaves: hierarchically split along widest axis, else stream caplessly.
-        sbox = vor[3]
-        if depth < _MAX_SPLIT_DEPTH:
-            cm_span, fm_span = sbox[1] - sbox[0], sbox[3] - sbox[2]
-            ft_lo, ft_hi = int(mm_arr[:, 0].min()), int(mm_arr[:, 1].max())
-            ff_lo, ff_hi = int(mm_arr[:, 2].min()), int(mm_arr[:, 3].max())
-            ft_span, ff_span = ft_hi - ft_lo, ff_hi - ff_lo
-            best_span = max(cm_span, fm_span, ft_span, ff_span)
-            if best_span >= 4:
-                if ft_span == best_span or ff_span == best_span:
-                    axis, mid = (0, (ft_lo + ft_hi) // 2) if ft_span >= ff_span else (1, (ff_lo + ff_hi) // 2)
-                    left, right = _split_base_surfaces(shapes, cells_csr, axis, mid)
-                    if left is not None and right is not None:
-                        solve_region(*left, sbox, depth + 1)
-                        solve_region(*right, sbox, depth + 1)
-                        return
-                if cm_span >= fm_span and cm_span >= 2:
-                    mid = (sbox[0] + sbox[1]) // 2
-                    solve_region(shapes, cells_csr, mm_arr, (sbox[0], mid, sbox[2], sbox[3]), depth + 1)
-                    solve_region(shapes, cells_csr, mm_arr, (mid + 1, sbox[1], sbox[2], sbox[3]), depth + 1)
-                    return
-                if fm_span >= 2:
-                    mid = (sbox[2] + sbox[3]) // 2
-                    solve_region(shapes, cells_csr, mm_arr, (sbox[0], sbox[1], sbox[2], mid), depth + 1)
-                    solve_region(shapes, cells_csr, mm_arr, (sbox[0], sbox[1], mid + 1, sbox[3]), depth + 1)
-                    return
-
-        max_phi = _max_base_phi(shapes, sbox, inputs.curves)
-        v_pmn, b_pmn = zero_pmn(prcs.shape[0])
-        v_pieces = (vor[0], vor[2], v_pmn, *vor[4], b_pmn, _NO_TIMING)
-        _walk_pieces(space, orig_ids, mini_sig, prcs, v_pieces, False, stream_chunk, lambda chunk: eval_fresh(chunk, max_phi))
-
-    solve_region(shapes0, (cstart0, cft0, cff0), mm0, cmfm_box, 0)
+    proof = _base_pieces(
+        nn.space, inputs.curves, boxes, surface_pack, (init_vals, init_prcs, init_rel), callbacks.voronoi_scan, current_tk(),
+    )
+    if proof is not None:
+        prices, pieces, max_phi = proof
+        _walk_pieces(space, orig_ids, mini_sig, prices, pieces, False, stream_chunk, eval_fresh)
     signed = _reduce_dual_space(space, orig_ids, signed=True)
     dual = DualState(space, orig_ids, signed, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs, (all_g, all_r, all_s))
     return ExactBaseSolve(sel, dual, n_eval)
