@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from heapq import nlargest
 from math import comb
+from operator import itemgetter
 from typing import Any
 
 import numpy as np
@@ -591,10 +593,6 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
 # --- 2. Shared Helpers: Cutting Planes, Region Splitting, Capless Streaming ----------------------------------
 
 
-def _eff_key(genome: list[int] | tuple[int, ...], gear_rank: np.ndarray, mini_sig: np.ndarray) -> tuple[int, ...]:
-    return (*sorted(gear_rank[list(genome[:6])].tolist()), *sorted(mini_sig[list(genome[6:9])].tolist()))
-
-
 @jit(nopython=True, cache=True)
 def _one_swap_batch(centers, starts, item_ids):
     """Generate all valid 1-swap neighbors of `centers` with sorted mini triples."""
@@ -938,49 +936,45 @@ def solve_base_exact(
 # --- 4. Public Entry Point: Exact FG Pincer Search -----------------------------------------------------------
 
 
-def _eff_keys_batch(genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray) -> np.ndarray:
-    """Canonical sorted `(gear_rank(6), mini_sig(3))` effective keys matching `_eff_key` and `select_top_effective`."""
-    return np.column_stack((np.sort(gear_rank[genomes[:, :6]], axis=1), np.sort(mini_sig[genomes[:, 6:9]], axis=1)))
+def _eff_keys_batch(genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray) -> list[bytes]:
+    """Keep all nine sorted integer IDs, including trailing zeros, as one opaque key per row."""
+    gear = np.sort(gear_rank[genomes[:, :6]], axis=1)
+    minis = np.sort(mini_sig[genomes[:, 6:9]], axis=1)
+    rows = np.ascontiguousarray(np.column_stack((gear, minis)))
+    return rows.view(np.dtype((np.void, rows.dtype.itemsize * 9))).ravel().tolist()
 
 
 def _fresh_eff_with_keys(
-    genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray, scored_eff: set[tuple[int, ...]]
-) -> tuple[list[int], list[tuple[int, ...]]]:
-    """Return `(indices, eff_keys)` for first-occurrence rows whose effective key is not in `scored_eff`."""
-    if genomes.shape[0] == 0:
-        return [], []
-    eks = _eff_keys_batch(genomes, gear_rank, mini_sig)
-    keep_idx: list[int] = []
-    keep_ek: list[tuple[int, ...]] = []
-    batch_seen: set[tuple[int, ...]] = set()
-    for idx, ek in enumerate(map(tuple, eks.tolist())):
-        if ek not in scored_eff and ek not in batch_seen:
-            batch_seen.add(ek)
+    genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray, scored_eff: set[bytes]
+) -> tuple[list[int], list[bytes]]:
+    """Claim each new key once, preserving first occurrence across batches."""
+    keep_idx, keep_ek = [], []
+    for idx, key in enumerate(_eff_keys_batch(genomes, gear_rank, mini_sig)):
+        if key not in scored_eff:
+            scored_eff.add(key)
             keep_idx.append(idx)
-            keep_ek.append(ek)
+            keep_ek.append(key)
     return keep_idx, keep_ek
 
 
 def _refresh_tk(elig: dict, tk_box: list[float], limit: int) -> None:
     if len(elig) >= limit:
-        tk_box[0] = float(sorted((v[0] for v in elig.values()), reverse=True)[limit - 1]) - 1.0e-3
+        scores = np.fromiter(map(itemgetter(0), elig.values()), dtype=np.int64, count=len(elig))
+        scores.partition(-limit)
+        tk_box[0] = float(scores[-limit]) - 1.0e-3
 
 
 def _score_and_record_precomputed(
     batch: tuple[np.ndarray, np.ndarray, np.ndarray],
     evaluate_fg: FgBatchEvaluator,
-    eff_tables: tuple[np.ndarray, np.ndarray],
+    eks: list[bytes],
     state: tuple[dict, dict, set, dict, list[float]],
     min_fg_floor: int,
     limit: int,
-    pre_eks: list[tuple[int, ...]] | None = None,
 ) -> None:
     """Score eligible-floored FG on genomes with precomputed Base `(b_res, b_st)` and update `elig` + cached `tk`."""
     genomes, b_res, b_st = batch
-    if genomes.shape[0] == 0:
-        return
-    gear_rank, mini_sig = eff_tables
-    elig, all_fg, scored_eff, checked_floor, tk_box = state
+    elig, all_fg, _, checked_floor, tk_box = state
     b_scores = b_res[:, 0].tolist()
     st_keys = [tuple(row) for row in b_st.tolist()]
     fresh_idx: list[int] = []
@@ -1006,7 +1000,6 @@ def _score_and_record_precomputed(
         for key, req in batch_min_floor.items():
             if key not in all_fg and req < checked_floor.get(key, 1 << 60):
                 checked_floor[key] = req
-    eks = _resolve_and_mark_eff_keys(genomes, eff_tables, scored_eff, pre_eks)
     cutoff = _fg_board_cutoff(elig, tk_box, min_fg_floor, limit)
     _record_fg_winners(batch, zip(eks, st_keys, strict=True), state, cutoff, limit)
 
@@ -1016,20 +1009,9 @@ def _fg_board_cutoff(elig: dict, tk_box: list[float], min_fg_floor: int, limit: 
     return max(min_fg_floor, board_floor)
 
 
-def _resolve_and_mark_eff_keys(
-    genomes: np.ndarray,
-    eff_tables: tuple[np.ndarray, np.ndarray],
-    scored_eff: set,
-    pre_eks: list[tuple[int, ...]] | None,
-) -> list[tuple[int, ...]]:
-    eks = pre_eks if pre_eks is not None else list(map(tuple, _eff_keys_batch(genomes, *eff_tables).tolist()))
-    scored_eff.update(eks)
-    return eks
-
-
 def _record_fg_winners(
     batch: tuple[np.ndarray, np.ndarray, np.ndarray],
-    keys: Iterable[tuple[tuple[int, ...], tuple[int, ...]]],
+    keys: Iterable[tuple[bytes, tuple[int, ...]]],
     state: tuple[dict, dict, set, dict, list[float]],
     cutoff: int,
     limit: int,
@@ -1071,18 +1053,22 @@ def _score_and_record_fg(
     min_fg_floor: int,
     limit: int,
     inputs: SearchInputs,
-    pre_eks: list[tuple[int, ...]] | None = None,
+    pre_eks: list[bytes] | None = None,
 ) -> None:
     """Use Base floors for bulk scoring. Once the board is full, small batches can screen FG first."""
     if genomes.shape[0] == 0:
         return
     evaluate_batch, evaluate_fg = evaluators
+    elig, all_fg, scored_eff, checked_floor, tk_box = state
+    eks = pre_eks
+    if eks is None:
+        eks = _eff_keys_batch(genomes, *eff_tables)
+        scored_eff.update(eks)
     if min_fg_floor <= 0 or len(genomes) >= 2_048:
         base_res, base_stats = evaluate_batch(genomes, 0, None)
-        _score_and_record_precomputed((genomes, base_res, base_stats), evaluate_fg, eff_tables, state, min_fg_floor, limit, pre_eks)
+        _score_and_record_precomputed((genomes, base_res, base_stats), evaluate_fg, eks, state, min_fg_floor, limit)
         return
 
-    elig, all_fg, scored_eff, checked_floor, tk_box = state
     base_stats = _genomes_base_stats7(genomes, inputs)
     stat_keys = list(map(tuple, base_stats.tolist()))
     unscored: dict[tuple[int, ...], int] = {}
@@ -1096,7 +1082,6 @@ def _score_and_record_fg(
             if key not in all_fg:
                 checked_floor[key] = min_fg_floor
 
-    eks = _resolve_and_mark_eff_keys(genomes, eff_tables, scored_eff, pre_eks)
     cutoff = _fg_board_cutoff(elig, tk_box, min_fg_floor, limit)
     survivors = [i for i, key in enumerate(stat_keys) if key in all_fg and all_fg[key].inner_row[0] >= cutoff]
     if survivors:
@@ -1122,7 +1107,7 @@ def _seed_fg_eligible(
     elig, _all_fg, scored_eff, _checked, tk_box = state
     gear_rank, mini_sig = eff_tables
     seen_g: set[tuple[int, ...]] = {(*row[:6], *sorted(row[6:9])) for row in selection.genomes.tolist()}
-    centers: list[tuple[int, ...]] = [v[2] for v in sorted(elig.values(), key=lambda x: -x[0])[:n_centers]]
+    centers: list[tuple[int, ...]] = [v[2] for v in nlargest(n_centers, elig.values(), key=itemgetter(0))]
     if len(centers) < n_centers:
         for row in selection.genomes[:n_centers].tolist():
             key = (*row[:6], *sorted(row[6:9]))
@@ -1140,7 +1125,7 @@ def _seed_fg_eligible(
         _score_and_record_fg(nb[keep_idx], evaluators, eff_tables, state, floor_i, limit, inputs, keep_ek)
         if len(elig) >= limit and tk_box[0] <= old_tk + 0.5:
             break
-        centers = [v[2] for v in sorted(elig.values(), key=lambda x: -x[0])[:n_centers]]
+        centers = [v[2] for v in nlargest(n_centers, elig.values(), key=itemgetter(0))]
         if not centers:
             break
 
@@ -1259,7 +1244,7 @@ def _other_slot_minima(space: tuple) -> np.ndarray:
     """Lower bounds on contributions from all picks other than one fixed item in each slot."""
     items, starts, _, fixed = space
     mins = np.minimum.reduceat(items[:, :5], starts[:7], axis=0)
-    minis = np.sort(items[starts[6]:, :5], axis=0)
+    minis = np.partition(items[starts[6]:, :5], 2, axis=0)
     mins[6] = minis[:3].sum(axis=0)
     others = fixed[:5] + mins.sum(axis=0) - mins
     others[6] += minis[:2].sum(axis=0)
@@ -1603,7 +1588,7 @@ def _filter_fg_dual(dual: DualState, u_mm: np.ndarray, box: tuple[int, int, int,
         sp = k_items[k_starts[s] : k_starts[s + 1], :5]
         min_s += sp.min(axis=0)
         max_s += sp.max(axis=0)
-    ms = np.sort(k_items[k_starts[6] : k_starts[7], :5], axis=0)
+    ms = np.partition(k_items[k_starts[6] :, :5], (2, -3), axis=0)
     min_s += ms[0] + ms[1] + ms[2]
     max_s += ms[-1] + ms[-2] + ms[-3]
     gains = np.array([STAT_GEM_GAIN_NORMAL, STAT_GEM_GAIN_NORMAL, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_FEVER], dtype=np.int64)
@@ -1651,18 +1636,16 @@ def _init_pincer_dual(dual: DualState, points: np.ndarray, pp_box: tuple[int, in
 
 def _seed_elig_from_base(
     selection: LoadoutSelection, all_fg: dict[tuple[int, ...], Any], gear_rank: np.ndarray, mini_sig: np.ndarray
-) -> tuple[set[tuple[int, ...]], set[tuple[int, ...]], dict, dict[tuple[int, ...], int]]:
+) -> tuple[set[bytes], set[bytes], dict, dict[tuple[int, ...], int]]:
     """Seed eligible FG incumbents and checked-floor memo from Base's already-scored selection."""
-    base_eff: set[tuple[int, ...]] = set()
-    scored_eff: set[tuple[int, ...]] = set()
-    elig: dict[tuple[int, ...], tuple[int, tuple[int, ...], tuple[int, ...], np.ndarray | None, np.ndarray | None]] = {}
+    base_eff: set[bytes] = set()
+    elig: dict[bytes, tuple[int, tuple[int, ...], tuple[int, ...], np.ndarray | None, np.ndarray | None]] = {}
     checked_floor: dict[tuple[int, ...], int] = {}
-    for g_row, b_sc, st_row in zip(
-        selection.genomes.tolist(), selection.scores.tolist(), selection.base_stats.tolist(), strict=True
+    keys = _eff_keys_batch(selection.genomes, gear_rank, mini_sig)
+    for ek, g_row, b_sc, st_row in zip(
+        keys, selection.genomes.tolist(), selection.scores.tolist(), selection.base_stats.tolist(), strict=True
     ):
-        ek = _eff_key(g_row, gear_rank, mini_sig)
         base_eff.add(ek)
-        scored_eff.add(ek)
         key = tuple(st_row)
         w = all_fg.get(key)
         if w is None:
@@ -1671,11 +1654,11 @@ def _seed_elig_from_base(
             fsc = int(w.inner_row[0])
             if fsc > int(b_sc) and (ek not in elig or fsc > elig[ek][0]):
                 elig[ek] = (fsc, key, tuple(g_row), None, None)
-    return base_eff, scored_eff, elig, checked_floor
+    return base_eff, base_eff.copy(), elig, checked_floor
 
 
 def _pack_outside_fg(
-    elig: dict, base_eff: set[tuple[int, ...]], limit: int
+    elig: dict, base_eff: set[bytes], limit: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     outside = sorted((v for ek, v in elig.items() if ek not in base_eff), key=lambda x: -x[0])
     if not outside:
@@ -1694,40 +1677,32 @@ def _prepare_fg_seed_state(
     dual: DualState,
     evaluate_fg: FgBatchEvaluator,
     limit: int,
-) -> tuple[set[tuple[int, ...]], tuple[dict, dict, set, dict, list[float]]]:
-    """Score initial `selection` + top-640 Base `seed_pool` in one batched FG call and build mutable FG search state."""
+) -> tuple[set[bytes], tuple[dict, dict, set, dict, list[float]]]:
+    """Score the selection and Base seeds once. Their floors already cover every retained seed."""
     gear_rank, mini_sig = dual.gear_rank, dual.mini_sig
-    eff_tables = (gear_rank, mini_sig)
-    top_seed_pool: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
-    if dual.seed_pool is not None and dual.seed_pool[0].shape[0] > 0:
-        sp_g, sp_r, sp_s = dual.seed_pool
-        if sp_g.shape[0] > 1024:
+    stats, scores = selection.base_stats, selection.scores
+    pool = dual.seed_pool
+    if pool is not None:
+        sp_g, sp_r, sp_s = pool
+        if len(sp_g) > 1024:
             pick = np.argpartition(-sp_r[:, 0], 1024)[:1024]
-            top_seed_pool = (sp_g[pick], sp_r[pick], sp_s[pick])
-        else:
-            top_seed_pool = (sp_g, sp_r, sp_s)
-    if top_seed_pool is not None:
-        all_fg = evaluate_fg(
-            np.vstack((selection.base_stats, top_seed_pool[2])),
-            np.concatenate((selection.scores.astype(np.int64) + 1, top_seed_pool[1][:, 0].astype(np.int64) + 1)),
-        )
-    else:
-        all_fg = evaluate_fg(selection.base_stats, selection.scores.astype(np.int64) + 1)
+            sp_g, sp_r, sp_s = sp_g[pick], sp_r[pick], sp_s[pick]
+        stats = np.vstack((stats, sp_s))
+        scores = np.concatenate((scores, sp_r[:, 0]))
+    all_fg = evaluate_fg(stats, scores.astype(np.int64) + 1)
     base_eff, scored_eff, elig, checked_floor = _seed_elig_from_base(selection, all_fg, gear_rank, mini_sig)
     tk_box = [0.0]
     _refresh_tk(elig, tk_box, limit)
     fg_state = (elig, all_fg, scored_eff, checked_floor, tk_box)
-    if top_seed_pool is not None:
-        sp_g, sp_r, sp_s = top_seed_pool
-        keep_idx, keep_ek = _fresh_eff_with_keys(sp_g, gear_rank, mini_sig, scored_eff)
-        if keep_idx:
-            for bsc, key in zip(sp_r[keep_idx, 0].tolist(), map(tuple, sp_s[keep_idx].tolist()), strict=True):
-                if key not in all_fg and bsc + 1 < checked_floor.get(key, 1 << 60):
-                    checked_floor[key] = bsc + 1
-            _score_and_record_precomputed(
-                (sp_g[keep_idx], sp_r[keep_idx], sp_s[keep_idx]), evaluate_fg, eff_tables, fg_state,
-                int(tk_box[0]) if tk_box[0] > 0.0 else 0, limit, keep_ek,
-            )
+    if pool is not None:
+        idx, keys = _fresh_eff_with_keys(sp_g, gear_rank, mini_sig, scored_eff)
+        if idx:
+            batch = sp_g[idx], sp_r[idx], sp_s[idx]
+            stat_keys = list(map(tuple, batch[2].tolist()))
+            for score, key in zip(batch[1][:, 0].tolist(), stat_keys, strict=True):
+                if key not in all_fg and score + 1 < checked_floor.get(key, 1 << 60):
+                    checked_floor[key] = score + 1
+            _record_fg_winners(batch, zip(keys, stat_keys, strict=True), fg_state, int(tk_box[0] + 0.5), limit)
     return base_eff, fg_state
 
 
