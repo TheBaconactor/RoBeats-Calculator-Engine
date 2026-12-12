@@ -175,7 +175,6 @@ _FIELDS = {
     "fg_in_stats": (ti.i32, FG_MAX_BATCH, 7),
     "fg_in_floor": (ti.i32, FG_MAX_BATCH),
     "fg_in_caps": (ti.i32, FG_MAX_BATCH, 2),
-    "fg_cell_count": (ti.i32, FG_MAX_BATCH),
     "fg_best_score": (ti.i32, FG_MAX_BATCH),
     "fg_win_tie": (ti.i32, FG_MAX_BATCH),
     "fg_out_win": (ti.i32, (FG_MAX_BATCH, 8)),

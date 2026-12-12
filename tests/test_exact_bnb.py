@@ -598,7 +598,15 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monk
     assert len(bf_fg_elig) > 0
 
     scanner = cpu_voronoi_scanner(inputs.curves)
-    pincer = cpu_voronoi_pincer_scanner(inputs.curves, payload)
+    scan = cpu_voronoi_pincer_scanner(inputs.curves, payload)
+    exact_scans = []
+
+    def pincer(timeline, surfaces, prices, box, params, spans):
+        sub, _, stride, timing = params[7:]
+        if sub and stride == 1:
+            exact_scans.append((params[0], timing))
+        return scan(timeline, surfaces, prices, box, params, spans)
+
     callbacks = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner)
 
     exact_base = solve_base_exact(
@@ -612,7 +620,7 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monk
         base_components=bc, song=inputs.timed_song, curves=inputs.curves,
         selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=fg_memo,
     )
-    # Force exact probes to resume from the smaller coarse buffer before splitting.
+    # A small buffer must not force another Pincer pass once exact timing cells are available.
     monkeypatch.setattr("gear_optimizer.solver.exact_bnb._PROBE_CHUNK", 3)
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, (bundle, payload),
@@ -620,6 +628,10 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monk
     )
     got_fg_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_fg_elig, bf_fg_elig, limit)
+    # The first seed raises the floor. The second, tighter scan supplies the final DFS proof.
+    assert len(exact_scans) == 2
+    assert exact_scans[0][0] < exact_scans[1][0]
+    assert all(timing for _, timing in exact_scans)
 
 
 @pytest.mark.gpu

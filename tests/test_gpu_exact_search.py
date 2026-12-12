@@ -741,7 +741,7 @@ def test_the_score_of_a_cell_is_its_best_surface():
 )
 def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, secondary, burst_n):
     """GPU `eval_fg_batch` must match CPU `score_fg_base_components` bit-for-bit across 1-color, 2-color, Beat
-    (PP-active), unfloored, exact/above/below floors, adaptive seeding, and forced `FG_MAX_WORK` chunk splitting."""
+    (PP-active), unfloored, exact/above/below floors, mixed floor batches, and forced `FG_MAX_WORK` chunk splitting."""
     from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
     from gear_optimizer.gpu import fg_scoring
     from gear_optimizer.solver.fg_scoring import score_fg_base_components
@@ -784,6 +784,19 @@ def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, se
     )
     gpu_f = fg_scoring.eval_fg_batch(stats, timed, primary, bundle, floors=floors, abort_requested=lambda: False)
     assert gpu_f == cpu_f
+
+    # A duplicate whose later floor is lower must still win. Zero and absent floors
+    # have the same winners even though only the latter use the coarse seed.
+    mixed = np.vstack((stats, stats[1::4]))
+    mixed_floors = np.zeros(len(mixed), dtype=np.int64)
+    mixed_floors[1:n:4] = floors[1::4]
+    mixed_floors[n:] = -1
+    assert fg_scoring.eval_fg_batch(
+        mixed, timed, primary, bundle, floors=mixed_floors, abort_requested=lambda: False
+    ) == cpu_u
+    assert fg_scoring.eval_fg_batch(
+        stats, timed, primary, bundle, floors=np.zeros(n, dtype=np.int64), abort_requested=lambda: False
+    ) == cpu_u
 
     # Force work-queue overflow halving path on the 2-color case.
     if primary == "Rush":

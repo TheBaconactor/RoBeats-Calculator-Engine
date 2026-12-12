@@ -518,9 +518,9 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
                 pos[nd] = 0 if nd == mini_start else at + 1
             depth = nd
             continue
-        if not _subbox_ok(stats[9], used[9], prices, sub_lim, sub_cp, sub_mn, sub_pmn, is_fg):
-            continue
         if timing[1].size and not _timing_ok(stats[9], timing):
+            continue
+        if not _subbox_ok(stats[9], used[9], prices, sub_lim, sub_cp, sub_mn, sub_pmn, is_fg):
             continue
         if written >= len(out_genomes):
             cursor[0], pos[depth] = depth, at
@@ -752,8 +752,8 @@ def _walk_pieces(
                 # Resume at the first unwritten leaf without replaying earlier pieces.
                 buf.resize((chunk_size, 9))
                 continue
-            # Base fills batches across pieces. FG updates its floor at each piece boundary.
-            if written and (is_fg or written == chunk_size):
+            # Once the FG floor rises, fill batches across pieces.
+            if written and (written == chunk_size or (is_fg and slack_drop == 0.0)):
                 delta = on_chunk(buf[:written])
                 written = 0
                 if delta > 0.0:
@@ -1413,7 +1413,7 @@ def _search_fg_region(
     p_out: tuple
     spans, last_stride, is_coarse = None, 0, False
 
-    def scan(do_sub: bool, stride: int, timing: bool = False) -> bool:
+    def scan(do_sub: bool, stride: int) -> bool:
         nonlocal sh_e, sh_g, u_mm, cur_box, p_out, spans, last_stride, is_coarse
         # Only consecutive cut scans extend the same dual on the same aligned grid.
         if do_sub or stride < 4:
@@ -1422,7 +1422,7 @@ def _search_fg_region(
             n_cm = (cur_box[1] - cur_box[0]) // stride + 1
             spans = np.full((len(sh_e), n_cm), (cur_box[2] << 8) | cur_box[3], dtype=np.int32)
         last_stride, is_coarse = stride, stride > 1
-        p_out = run_pincer((sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (do_sub, True, stride, timing), d_bounds, spans)
+        p_out = run_pincer((sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (do_sub, True, stride, do_sub and stride == 1), d_bounds, spans)
         narrower, alive = p_out[6:8]
         if narrower[0] > narrower[1] or not np.any(alive):
             return False
@@ -1441,21 +1441,22 @@ def _search_fg_region(
             eval_fg_fresh(np.asarray(pending_wins, dtype=np.int32), _max_fg_phi(sh_e, cur_box, curves))
             pending_wins.clear()
 
-    def try_probe(exact: bool) -> bool:
+    def traverse(exact: bool, stream: bool = False) -> bool:
         if p_out[8] is None or (exact and is_coarse):
             if not scan(True, 1 if exact else _probe_stride(cur_box)):
                 return True
-        cap = min(stream_chunk, _PROBE_CHUNK if is_coarse else _FG_STREAM_CHUNK)
-        rows = _walk_pieces(dual.space, dual.orig_ids, dual.mini_sig, lams + mus, _pincer_pieces(p_out, False), True, cap)
-        if rows is None:
-            return False
-        if len(rows):
+        pieces = dual.space, dual.orig_ids, dual.mini_sig, lams + mus, _pincer_pieces(p_out, stream), True
+        if stream:
+            max_phi = _max_fg_phi(sh_e, cur_box, curves)
+            _walk_pieces(*pieces, stream_chunk, lambda chunk: eval_fg_fresh(chunk, max_phi))
+            return True
+        rows = _walk_pieces(*pieces, min(stream_chunk, _PROBE_CHUNK if is_coarse else _FG_STREAM_CHUNK))
+        if rows is not None and len(rows):
             eval_fg_fresh(rows, _max_fg_phi(sh_e, cur_box, curves))
-        return True
+        return rows is not None
 
     for restart in range(3):
-        box_area = (cur_box[1] - cur_box[0] + 1) * (cur_box[3] - cur_box[2] + 1)
-        init_sub = sh_e.shape[0] <= 2048 and box_area <= 3500
+        init_sub = len(sh_e) <= 2048 and (cur_box[1] - cur_box[0] + 1) * (cur_box[3] - cur_box[2] + 1) <= 3500
         st0 = _probe_stride(cur_box) if init_sub else _cut_stride(cur_box, len(sh_e))
         if restart == 0 and d_bounds[0] >= 0:
             keep = _pincer_frontier(sh_e, sh_g, u_mm, curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], cur_box)
@@ -1485,14 +1486,14 @@ def _search_fg_region(
                 flush_wins()
                 if lams.shape[0] >= _MAX_VERTICES and max_sl > 150.0 and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
                     break
-                if try_probe(act_sl.size == 0 or len(lams) >= _MAX_VERTICES):
+                if traverse(act_sl.size == 0 or len(lams) >= _MAX_VERTICES):
                     return
                 probed_nj = lams.shape[0]
                 if lams.shape[0] >= _MAX_VERTICES:
                     break
             if max_sl <= 150.0 and max_sl >= last_slack and is_coarse:
                 flush_wins()
-                if try_probe(True):
+                if traverse(True):
                     return
                 break
             lams, mus, ve, vf, dual_wins, added = _add_pincer_cuts(
@@ -1504,7 +1505,7 @@ def _search_fg_region(
                 flush_wins()
             if added == 0:
                 flush_wins()
-                if max_sl <= 150.0 and try_probe(True):
+                if max_sl <= 150.0 and traverse(True):
                     return
                 break
             if not scan(False, _cut_stride(cur_box, len(sh_e))):
@@ -1518,6 +1519,10 @@ def _search_fg_region(
             if current_tk() > old_tk + 1.0:
                 lams, mus, ve, vf = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out[0])
                 continue
+            # A stalled seed leaves the exact timing proof valid. Exhaust small regions without further splits.
+            if len(sh_e) <= _SUB_BINS and np.diag(p_out[0]).max() <= 150.0:
+                traverse(True, stream=True)
+                return
         break
 
     if depth < _MAX_SPLIT_DEPTH:
@@ -1534,13 +1539,7 @@ def _search_fg_region(
                 _solve_fg_region(child, dual, child_pincer, curves, pp_box, ops, stream_chunk, depth + 1)
             return
 
-    if not scan(True, 1, timing=True):
-        return
-    max_phi = _max_fg_phi(sh_e, cur_box, curves)
-    _walk_pieces(
-        dual.space, dual.orig_ids, dual.mini_sig, lams + mus, _pincer_pieces(p_out, True), True, stream_chunk,
-        lambda chunk: eval_fg_fresh(chunk, max_phi),
-    )
+    traverse(True, stream=True)
 
 
 def _filter_fg_dual(dual: DualState, u_mm: np.ndarray, box: tuple[int, int, int, int]) -> DualState | None:

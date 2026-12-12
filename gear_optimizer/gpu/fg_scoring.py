@@ -3,7 +3,7 @@
 Scores arbitrary batches of pre-gem stat 7-vectors `(PP, CM, FM, primary, secondary, FT, FF)` with per-loadout floors
 against a song's resident `FgResponseFrontierScoringBundle` in full GPU parallelism across `(loadout, FT/FF cell)`:
   1. `fg_setup_loadouts_kernel`: computes exact `(ft_cap, ff_cap)` and a 10-float `GemReference` upper bound per loadout.
-  2. `fg_seed_loadouts_kernel` (unfloored or dense floored loadouts): scores the highest-bound coarse cell to raise the incumbent.
+  2. `fg_seed_loadouts_kernel` (unfloored loadouts): scores the highest-bound coarse cell to raise the incumbent.
   3. `fg_collect_cells_kernel` (32 lanes/loadout): 8-cell strip prefix pruning + O(1) constant-frontier dominance + exact
      per-cell `reference_bound` compaction into `fg_work_items`.
   4. `fg_score_work_kernel` (1 GPU thread per surviving cell): O(1) Great-loss surface rejection + 2-level 8x8 -> 4x2 tiled
@@ -961,7 +961,6 @@ def fg_setup_loadouts_kernel(
 
 @ti.kernel
 def fg_seed_loadouts_kernel(
-    mode: ti.i32,  # 0 = unfloored (`floor < 0`), 1 = dense floored (`fg_cell_count > 16`)
     spec: FgSongSpec,
     flags: GpuColorFlags,
     surf_data: _I32_2D,
@@ -976,8 +975,7 @@ def fg_seed_loadouts_kernel(
     ft_dom, ff_dom = ti.i32(1 if ft_gain < w_ov else 0), ti.i32(1 if ff_gain < w_ov else 0)
     s_ae, s_fg = fields.fg_song_totals[0], fields.fg_song_totals[1]
     for c in range(spec.n_batch):
-        need = (fields.fg_in_floor[c] < 0) if mode == 0 else (fields.fg_cell_count[c] > 16)
-        if not need:
+        if fields.fg_in_floor[c] >= 0:
             continue
         st = fields.fg_in_stats[c]
         ft0, ff0 = st[5], st[6]
@@ -1031,8 +1029,6 @@ def fg_collect_cells_kernel(spec: FgSongSpec):
     s_ae, s_fg = fields.fg_song_totals[0], fields.fg_song_totals[1]
     for _ in range(1):
         fields.fg_work_count[0] = 0
-    for c in range(spec.n_batch):
-        fields.fg_cell_count[c] = 0
     for tid in range(spec.n_batch * FG_CELL_LANES):
         c = tid // FG_CELL_LANES
         lane = tid - c * FG_CELL_LANES
@@ -1071,7 +1067,6 @@ def fg_collect_cells_kernel(spec: FgSongSpec):
                             ref, ti.cast(base0 + a * ft_d + b * ff_d, ti.f32), ti.Vector([ca, s_ae - ca, cf, s_fg - cf])
                         )
                         if c_ub >= floor_f:
-                            ti.atomic_add(fields.fg_cell_count[c], 1)
                             idx = ti.atomic_add(fields.fg_work_count[0], 1)
                             if idx < FG_MAX_WORK:
                                 fields.fg_work_items[idx] = ti.Vector([c, a, b, fid])
@@ -1206,17 +1201,11 @@ def _run_fg_chunk(
     st_c = np.ascontiguousarray(stats, dtype=np.int32)
     fl_c = np.ascontiguousarray(floors, dtype=np.int32)
     has_unfloored = bool(np.any(fl_c < 0))
-    seeded = has_unfloored
     fg_setup_loadouts_kernel(spec, gpu_flags, st_c, fl_c)
     if has_unfloored:
-        fg_seed_loadouts_kernel(0, spec, gpu_flags, surf_buf, pw_buf, pm_buf)
+        fg_seed_loadouts_kernel(spec, gpu_flags, surf_buf, pw_buf, pm_buf)
     fg_collect_cells_kernel(spec)
     w_cnt = int(fields.fg_work_count[0])
-    if not has_unfloored and w_cnt > max(2048, 16 * n):
-        fg_seed_loadouts_kernel(1, spec, gpu_flags, surf_buf, pw_buf, pm_buf)
-        seeded = True
-        fg_collect_cells_kernel(spec)
-        w_cnt = int(fields.fg_work_count[0])
     if w_cnt > FG_MAX_WORK:
         if n <= 1:
             raise RuntimeError(f"FG work queue overflow on single loadout: {w_cnt} > {FG_MAX_WORK}")
@@ -1229,7 +1218,7 @@ def _run_fg_chunk(
     if w_cnt > 0:
         fg_score_work_kernel(w_cnt, spec, gpu_flags, surf_buf, pw_buf, pm_buf)
         fg_finish_winners_kernel(w_cnt, n, out)
-    elif seeded:
+    elif has_unfloored:
         fg_finish_winners_kernel(0, n, out)
     return out
 
