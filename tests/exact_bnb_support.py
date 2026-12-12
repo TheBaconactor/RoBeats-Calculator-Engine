@@ -453,7 +453,7 @@ def cpu_voronoi_pincer_scanner(
         float(multipliers[1][MAX_STAT]),
     )
 
-    def scan(_tl_ctx, surfaces, dual_tables, box, params):
+    def scan(_tl_ctx, surfaces, dual_tables, box, params, _spans=None):
         eff, grt, mm = surfaces
         threshold, c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft, do_sub, want_alive, _stride, do_timing = params
         v_sl, v_wpt, v_wpre, v_wk, v_cp, v_pmn, bx, alive, b_sl, b_cp, b_mn, b_pmn, timing, survivors = _cpu_pincer_ref(

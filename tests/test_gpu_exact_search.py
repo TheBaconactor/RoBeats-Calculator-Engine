@@ -206,6 +206,17 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     _s4_sl, _s4_wpt, _s4_wpre, _s4_wk, _s4_cp, _s4_pmn, g4_box, g4_alive, g4_subs = exact_search.voronoi_pincer_scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params_s4, lambda: False
     )
+    # Adjacent cut rounds share a grid. The tighter scan must agree with a cold scan,
+    # including witnesses and the per-surface mask across chunk boundaries.
+    spans = np.full((n_u, (box[1] - box[0]) // 4 + 1), (box[2] << 8) | box[3], dtype=np.int32)
+    args = ((s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box)
+    exact_search.voronoi_pincer_scan(*args, (600_000.0, *params_s4[1:]), lambda: False, spans)
+    assert np.any(spans != ((box[2] << 8) | box[3]))
+    tighter = (610_000.0, *params_s4[1:])
+    cold = exact_search.voronoi_pincer_scan(*args, tighter, lambda: False)
+    reused = exact_search.voronoi_pincer_scan(*args, tighter, lambda: False, spans)
+    for i in (0, 1, 2, 3, 6, 7):
+        np.testing.assert_array_equal(reused[i], cold[i])
     # Changing chunk boundaries must not change the winning point or its paired caps.
     monkeypatch.setattr(exact_search, "MAX_PINCER_SURFACES", n_u)
     for scan_params, previous in (
@@ -273,6 +284,40 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     )
     assert not higher_floor[7].any()
     assert len(higher_floor[8][-1]) == 0
+
+
+def test_pincer_voronoi_ties_choose_first_point_across_chunks(monkeypatch):
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+
+    curves = exact_search.stat_curves()
+    s = song(n_notes=60, name="PincerTieBreak")
+    payload = build_timeline_payload(s, curves)
+    n_u = 32
+    eff = np.tile([0.0, 0.0, 0.0, 1000.0], (n_u, 1))
+    grt = np.zeros((n_u, 4), dtype=np.float64)
+    mm = np.tile([40, 40, 40, 40], (n_u, 1)).astype(np.int32)
+    lams = np.zeros((1, 5), dtype=np.float64)
+    mus = np.zeros((1, 5), dtype=np.float64)
+    v_elem = np.full((1, fields.GEM_BUDGET + 1), 2000.0, dtype=np.float64)
+    v_free = np.full((1, fields.GEM_BUDGET + 1), 2000.0, dtype=np.float64)
+    k_max = fields.VORONOI_PINCER_K
+    cost_e = np.zeros((fields.VORONOI_PINCER_COST_ROWS, k_max + 1), dtype=np.float64)
+    cost_f = np.zeros((fields.VORONOI_PINCER_COST_ROWS, k_max + 1), dtype=np.float64)
+    box = (10, 20, 30, 40)
+    for stride, do_sub, expected_wpt in ((1, False, [[0, 10, 30]]), (4, True, [[0, 13, 33]])):
+        params = (10_000.0, 0.0, 1.0e6, 0, 0, 0.0, 0.0, do_sub, False, stride, False)
+        for chunk_size in (7, n_u):
+            monkeypatch.setattr(exact_search, "MAX_PINCER_SURFACES", chunk_size)
+            slack, witness, _, _, _, _, _, _, _ = exact_search.voronoi_pincer_scan(
+                (s.timeline_key, payload),
+                (eff, grt, mm),
+                (lams, mus, v_elem, v_free, cost_e, cost_f),
+                box,
+                params,
+                lambda: False,
+            )
+            assert slack[0, 0] > 0.0
+            np.testing.assert_array_equal(witness, expected_wpt)
 
 
 def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():

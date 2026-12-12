@@ -531,7 +531,7 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
 
 
-def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path):
+def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monkeypatch):
     """Tiny `stream_chunk=16` forces repeated resumable DFS flushes, online bound raising, and hierarchical region
     splitting across both Base and FG Pincer, and must remain 100% identical to exhaustive brute force."""
     inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=42, mode="precise", n_minis=6, burst_chart=True)
@@ -569,6 +569,8 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path):
         base_components=bc, song=inputs.timed_song, curves=inputs.curves,
         selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=fg_memo,
     )
+    # Force exact probes to resume from the smaller coarse buffer before splitting.
+    monkeypatch.setattr("gear_optimizer.solver.exact_bnb._PROBE_CHUNK", 3)
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, (bundle, payload),
         limit=limit, context=(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg), stream_chunk=16,
@@ -609,7 +611,7 @@ def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path, n_minis):
     gpu_eval = lambda genomes, min_floor, on_sub: eval_genomes(inputs, genomes, never_abort, min_floor=min_floor, on_submitted=on_sub)
     gpu_seed = lambda centers, on_sub: eval_seed_and_polish(inputs, centers, never_abort, on_submitted=on_sub)
     gpu_scan = lambda surfaces, relief, vertices, box, params: voronoi_scan(surfaces, relief, vertices, box, params, never_abort)
-    gpu_pincer = lambda tl_ctx, surfaces, dual_tables, box, params: voronoi_pincer_scan(tl_ctx, surfaces, dual_tables, box, params, never_abort)
+    gpu_pincer = lambda tl_ctx, surfaces, dual_tables, box, params, spans: voronoi_pincer_scan(tl_ctx, surfaces, dual_tables, box, params, never_abort, spans)
 
     exact_base = solve_base_exact(
         inputs, payload, (gear_rank, mini_sig), gpu_eval, limit=limit,
@@ -720,12 +722,39 @@ def test_piece_compaction_respects_every_vertex_and_distinct_minis():
     prices = np.eye(5)[:2].copy()
     bounds = _piece_bounds(items, starts, prices)
 
-    compact, tables, _ = _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([1.0, 2.0]))
+    compact, tables, _ = _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([1.0, 2.0]), 0)
     np.testing.assert_array_equal(compact, [0, 1, 2, 3, 4, 5, 6, 9])
     np.testing.assert_array_equal(tables[1], [0, 2, 3, 4, 5, 6])
     np.testing.assert_array_equal(tables[7], [9, 8, 7])
     np.testing.assert_array_equal(tables[3], [12, 12])
-    assert _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([0.0, 0.0])) is None
+    assert _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([0.0, 0.0]), 0) is None
+
+
+@pytest.mark.parametrize("ft_penalty", [0, -5])
+def test_piece_timing_bounds_match_distinct_mini_and_gear_completions(ft_penalty):
+    from gear_optimizer.solver.exact_bnb import _piece_bounds, _prep_piece_tables
+
+    # The only mini with FT displaces one of the three highest FF minis.
+    starts = np.array([0, 1, 2, 3, 4, 5, 7, 12], dtype=np.int64)
+    items = np.zeros((starts[-1], 6), dtype=np.int64)
+    items[5:, 3:5] = [[4, 0], [ft_penalty, 8], [120, 0], [0, 36], [0, 32], [0, 30], [0, -1]]
+    ids = np.arange(len(items), dtype=np.int32)
+    bounds = _piece_bounds(items, starts, np.zeros((1, 5)))
+    _, _, stats = _prep_piece_tables(items, starts, ids, ids, bounds, 0, np.zeros(1), 125)
+    ff = stats[3]
+    triples = [items[list(t), 3:5].sum(axis=0) for t in combinations(range(7, 12), 3)]
+    for depth, gear in ((5, items[5:7, 3:5]), (6, np.zeros((1, 2), dtype=int))):
+        totals = np.array([a + b for a, b in product(gear, triples)])
+        for need in range(126):
+            possible = totals[totals[:, 0] >= need, 1]
+            if len(possible):
+                assert ff[depth, need] >= possible.max()
+                if ft_penalty == 0:
+                    assert ff[depth, need] == possible.max()
+            elif ft_penalty == 0:
+                assert ff[depth, need] < 0
+    assert ff[6, 0] == 98
+    assert ff[6, 120] == 68
 
 
 def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
