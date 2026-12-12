@@ -1495,7 +1495,7 @@ def _search_fg_region(
             if max_sl > 150.0 and max_sl > prev_max_sl * 0.99 and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
                 flush_wins()
                 break
-            prev_max_sl = max_sl
+            last_slack, prev_max_sl = prev_max_sl, max_sl
             ready_probe = (
                 act_sl.size == 0 or current_tk() <= 0.0 or lams.shape[0] >= _MAX_VERTICES
                 or (max_sl <= 55.0 and (probed_nj == 0 or lams.shape[0] >= probed_nj + 6))
@@ -1513,6 +1513,11 @@ def _search_fg_region(
                 probed_nj = lams.shape[0]
                 if lams.shape[0] >= _MAX_VERTICES:
                     break
+            if max_sl <= 150.0 and max_sl >= last_slack and is_coarse:
+                flush_wins()
+                if not scan(True, 1) or try_probe():
+                    return
+                break
             lams, mus, ve, vf, dual_wins, added = _add_pincer_cuts(
                 dual.signed.space, dual.signed.orig_ids, curves, pp_box, u_mm,
                 (lams, mus, ve, vf), p_out[:4], (8, dual.max_pre_pp, cut_keys),
