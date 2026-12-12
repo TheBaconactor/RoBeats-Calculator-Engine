@@ -45,12 +45,12 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
         eval_calls.append(("fg", base_components, song_arg, selected_color, scoring_bundle, floors, abort_requested))
         return {"fg": "ok"}
 
-    def fg_turn(song, selection, *, dual=None, payload=None, pincer_scan=None, extract_fg=None, evaluate_batch=None, evaluate_fg=None, limit=None):
+    def fg_turn(song, base, *, payload, pincer_scan, extract_fg, evaluate_batch, evaluate_fg, limit):
         assert not on_executor.is_set()
         assert song.runtime.fg.fg_response_scoring_bundle == "bundle"
         assert callable(pincer_scan) and callable(extract_fg) and callable(evaluate_batch) and callable(evaluate_fg)
         assert evaluate_fg("stats", "floors") == {"fg": "ok"}
-        fg_calls.append((song, selection, dual, payload))
+        fg_calls.append((song, base.selection, base.dual, payload))
         return "search result"
 
     monkeypatch.setattr(timeline_cache, "build_or_load_timeline_frontier_payload", lambda _s, _c: SimpleNamespace(payload="payload"))
@@ -99,7 +99,7 @@ def test_fg_bundle_prep_skips_reload_when_already_loaded_or_retried(monkeypatch)
     monkeypatch.setattr(timeline_cache, "build_or_load_timeline_frontier_payload", lambda _s, _c: SimpleNamespace(payload="p"))
     monkeypatch.setattr(exact_bnb, "solve_base_exact", solve_base)
     monkeypatch.setattr(fg_stage, "prepare_fg_static", prepare_fg_static)
-    monkeypatch.setattr(fg_stage, "fg_turn", lambda song, sel, **_kw: (song.runtime.fg.fg_response_scoring_bundle, sel))
+    monkeypatch.setattr(fg_stage, "fg_turn", lambda song, base, **_kw: (song.runtime.fg.fg_response_scoring_bundle, base.selection))
 
     song = _mock_song()
     assert solve_module.run_exact_search(song, SimpleNamespace(call=lambda fn, *a, **kw: fn(*a, **kw)))[0] == ("bundle", "selection")

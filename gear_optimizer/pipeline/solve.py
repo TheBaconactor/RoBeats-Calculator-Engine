@@ -156,7 +156,7 @@ def run_exact_search(song: Any, executor: Any) -> tuple:
 
     def search_fg(limit: int):
         return fg_turn(
-            song, exact.selection, dual=exact.dual, payload=payload, limit=limit,
+            song, exact, payload=payload, limit=limit,
             pincer_scan=scan_pincer, extract_fg=extract_fg_pincer, evaluate_batch=evaluate_batch, evaluate_fg=evaluate_fg,
         )
 
@@ -168,19 +168,21 @@ def finish_song(song: Any, search_result: Any) -> SongSolve:
     from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
     from gear_optimizer.frontier.fg_cache import release_fg_response_song_memory
     from gear_optimizer.pipeline.fg import finish_fg
+    from gear_optimizer.trace.materialize import FgTraceMaterializationCache
 
+    trace_cache = FgTraceMaterializationCache()
     candidates, search_fg = search_result
     limit = LOADOUTS_PER_SONG_LIMIT
     fg = song.runtime.fg
     try:
         while True:
-            solved = finish_fg(song, candidates)
+            solved = finish_fg(song, candidates, trace_cache)
             if not candidates.unsearched_score or (
                 len(solved.fg) == LOADOUTS_PER_SONG_LIMIT and solved.fg[-1][1].score >= candidates.unsearched_score
             ):
                 return solved
             limit *= 2
-            candidates = search_fg(limit)
+            candidates = candidates.refill() if candidates.refill else search_fg(limit)
     finally:
         release_fg_response_song_memory(fg.fg_response_scoring_bundle.cache_key)
         fg.fg_response_scoring_bundle = None

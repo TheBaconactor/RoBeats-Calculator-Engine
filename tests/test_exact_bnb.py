@@ -922,7 +922,7 @@ def test_piece_resume_one_row_matches_exhaustive_signed_stats(is_fg):
         rows.extend(map(tuple, batch.tolist()))
         return 0.0
 
-    args = space, ids, ids, prices, pieces, is_fg
+    args = space, (ids, ids), prices, pieces, is_fg
     prefix, complete = _walk_pieces(*args, 1)
     assert not complete and len(prefix) == 1
     full, complete = _walk_pieces(*args, len(expected))
@@ -956,12 +956,13 @@ def test_wide_fg_seed_leaves_proof_bounds_intact_on_overflow(monkeypatch):
     from gear_optimizer.solver.exact_bnb import _fg_dual_seed_chunk, _pincer_pieces, _walk_pieces
 
     dual, prices, scan = _one_fg_piece(300.0)
+    bounds = _pincer_pieces(scan)
     # The seed band admits losses up to 100. The proof still has to consider all four.
     dual.space[0][:4, 5] = [300, 200, 100, 0]
-    np.testing.assert_array_equal(_fg_dual_seed_chunk(dual, prices, scan)[:, 0], [0, 1])
+    np.testing.assert_array_equal(_fg_dual_seed_chunk(dual, prices, bounds)[:, 0], [0, 1])
     monkeypatch.setattr("gear_optimizer.solver.exact_bnb._FG_SEED_CHUNK", 1)
-    assert len(_fg_dual_seed_chunk(dual, prices, scan)) == 0
-    args = dual.space, dual.orig_ids, dual.mini_sig, prices, _pincer_pieces(scan, True), True
+    assert len(_fg_dual_seed_chunk(dual, prices, bounds)) == 0
+    args = dual.space, (dual.orig_ids, dual.mini_sig), prices, bounds, True
     rows, done = _walk_pieces(*args, 4)
     assert done
     np.testing.assert_array_equal(rows[:, 0], [0, 1, 2, 3])
@@ -979,6 +980,86 @@ def test_fg_stream_only_charges_threshold_growth_above_slab():
         board.append(next(updates))
 
     # Raising the board to 90 costs no slack, then 101 costs one. Only 103 excludes the fourth row.
-    args = dual.space, dual.orig_ids, dual.mini_sig, prices, _pincer_pieces(scan, True), True
+    args = dual.space, (dual.orig_ids, dual.mini_sig), prices, _pincer_pieces(scan), True
     _stream_fg_pieces(args, 1, lambda: max(100.0, board[-1]), score, 1.0)
     assert board == [0.0, 90.0, 101.0, 103.0]
+
+
+def test_fg_refill_requires_proof_through_the_doubled_cutoff_and_keeps_ties():
+    from gear_optimizer.solver.exact_bnb import _rank_fg
+
+    # The first row is already on the Base board. The two remaining ties span rank four.
+    scores = (110, 80, 90, 70, 100, 70, 60)
+    elig = {bytes([i]): (v, (), (i,) * 9, (i,) * 7, (i,) * 7) for i, v in enumerate(scores)}
+    base = {bytes([0])}
+    first = _rank_fg({}, elig, base, limit=2, proof_floor=70)
+    assert first.unsearched_score == 90
+    assert first.outside_loadouts[0][:, 0].tolist() == [4, 2]
+    refill = first.refill()
+    assert refill.unsearched_score == 70
+    assert refill.refill is None
+    for rows in refill.outside_loadouts:
+        assert rows[:, 0].tolist() == [4, 2, 1, 3, 5]
+    assert _rank_fg({}, elig, base, limit=2, proof_floor=71).refill is None
+    empty = _rank_fg({}, elig, set(elig), limit=2, proof_floor=0)
+    assert [a.shape for a in empty.outside_loadouts] == [(0, 9), (0, 7), (0, 7)]
+
+
+def test_reverse_timing_grid_preserves_every_gem_reachable_cell():
+    from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER
+    from gear_optimizer.solver.exact_bnb import _timing_grid, _timing_ok
+
+    # Admit all the raw pairs below, including negative inputs that can saturate at 160.
+    cells = np.array([
+        [0, 4, -10, -10, 0, 0, 10, 10],
+        [4, 4, -10, -10, 0, 0, 8, 8],
+        [160, 160, -10, -10, 0, 0, 160, 160],
+    ], dtype=np.int32)
+    grid = _timing_grid(cells)
+    raw = (-10, -3, -2, -1, 0, 1, 2, 4, 10, 22, 25, 157, 158, 159, 160, 200)
+    costs = {}
+    for stat in raw:
+        for gems in range(GEM_BUDGET + 1):
+            post = min(MAX_STAT, max(0, stat + gems * STAT_GEM_GAIN_FEVER))
+            costs.setdefault((stat, post), gems)
+    for ft, ff in product(raw, repeat=2):
+        for t, f, _, _, _, _, cm, fm in cells:
+            need = costs.get((ft, t), GEM_BUDGET + 1) + costs.get((ff, f), GEM_BUDGET + 1)
+            if need <= GEM_BUDGET:
+                assert _timing_ok(np.array([0, cm, fm, ft, ff]), grid)
+    assert not _timing_ok(np.array([0, 0, 0, 1, 2]), grid)
+    assert not _timing_ok(np.array([0, 0, 0, 22, 25]), grid)
+
+
+def test_timing_grid_requires_both_pre_gem_floors_on_the_same_cell():
+    from gear_optimizer.solver.exact_bnb import _timing_grid, _timing_ok
+
+    cells = np.array([[10, 13, 7, 1, 0, 0, 5, 5], [13, 10, 1, 7, 0, 0, 8, 8]], dtype=np.int32)
+    grid = _timing_grid(cells)
+    assert not _timing_ok(np.array([0, 0, 0, 4, 4]), grid)
+    assert not _timing_ok(np.array([0, 6, 0, 7, 4]), grid)
+    assert _timing_ok(np.array([0, 5, 5, 7, 4]), grid)
+    assert _timing_ok(np.array([0, 8, 8, 4, 7]), grid)
+
+
+def test_fg_probe_charges_timing_rejects_but_stream_still_finds_late_winner():
+    from gear_optimizer.solver.exact_bnb import _pincer_pieces, _walk_pieces
+
+    dual, prices, scan = _one_fg_piece(10.0)
+    dual.space[0][:4, 5] = [4, 3, 2, 1]
+    dual.space[0][3, 3:5] = [1, 1]
+    scan[8][4][0, :2] = [4, 4]
+    args = dual.space, (dual.orig_ids, dual.mini_sig), prices, _pincer_pieces(scan), True
+    # The first two raw rows cannot reach (4, 4) by adding multiples of three.
+    prefix, done = _walk_pieces(*args, 2, raw_limit=2)
+    assert not done and len(prefix) == 0
+    band, complete = _walk_pieces(*args, 2)
+    assert complete and band[:, 0].tolist() == [3]
+    winners = []
+
+    def collect(rows):
+        winners.extend(rows[:, 0].tolist())
+        return 0.0
+
+    _walk_pieces(*args, 1, collect)
+    assert winners == [3]

@@ -8,6 +8,7 @@ on FG, then run the exact GPU Pincer Branch-and-Cut search for provably optimal 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from heapq import heapify, heappop, heappush
 from typing import Any, NamedTuple
 
@@ -22,7 +23,8 @@ from gear_optimizer.pipeline.song import NativeSong
 from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
 from gear_optimizer.solver.exact_bnb import (
     BatchEvaluator,
-    DualState,
+    ExactBaseSolve,
+    ExactFgSolve,
     FgBatchEvaluator,
     FgPincerExtractor,
     PincerScanner,
@@ -59,13 +61,13 @@ class FgCandidates(NamedTuple):
     selection: LoadoutSelection
     rows: dict
     unsearched_score: int
+    refill: Callable[[], FgCandidates] | None = None
 
 
 def fg_turn(
     song: NativeSong,
-    selection: LoadoutSelection,
+    base: ExactBaseSolve,
     *,
-    dual: DualState,
     payload: Any,
     pincer_scan: PincerScanner,
     extract_fg: FgPincerExtractor,
@@ -73,20 +75,19 @@ def fg_turn(
     evaluate_fg: FgBatchEvaluator,
     limit: int,
 ) -> FgCandidates:
-    """Exact Force Greats search reusing Base's priced space: scores Base's selected loadouts on FG (GPU, floored at
-    `Base + 1`), finds provably optimal `FG > Base` contenders via GPU Pincer Branch-and-Cut, and merges outside winners."""
+    """Search FG against the selection and priced space from the same Base solve."""
+    selection = base.selection
     if selection.scores.shape[0] == 0:
         return FgCandidates(selection, {}, 0)
-    inputs = song.gpu_inputs
-    fg_scoring_bundle = song.runtime.fg.fg_response_scoring_bundle
-
     fg_exact = solve_fg_exact(
-        inputs,
-        selection,
-        (fg_scoring_bundle, payload),
+        song.gpu_inputs, selection, (song.runtime.fg.fg_response_scoring_bundle, payload),
         limit=limit,
-        context=(dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg),
+        context=(base.dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg),
     )
+    return _merge_fg(selection, fg_exact)
+
+
+def _merge_fg(selection: LoadoutSelection, fg_exact: ExactFgSolve) -> FgCandidates:
     new_genomes, results, keys = fg_exact.outside_loadouts
     if new_genomes.shape[0] == 0:
         return FgCandidates(selection, fg_exact.fg_rows, fg_exact.unsearched_score)
@@ -99,7 +100,10 @@ def fg_turn(
     )
     if scores[top] > selection.best_score:
         merged = merged._replace(best_score=int(scores[top]), best_genome=new_genomes[top], best_results=results[top])
-    return FgCandidates(merged, fg_exact.fg_rows, fg_exact.unsearched_score)
+    refill = fg_exact.refill
+    return FgCandidates(
+        merged, fg_exact.fg_rows, fg_exact.unsearched_score, (lambda: _merge_fg(selection, refill())) if refill else None,
+    )
 
 
 def _selected_surface(song: NativeSong, selection: LoadoutSelection, fg_rows: dict) -> list[tuple]:
@@ -168,12 +172,12 @@ def best_fg_results(jobs, materialize, next_best, song_name: str) -> list[tuple[
     return sorted(results, key=lambda item: item[1].score, reverse=True)
 
 
-def finish_fg(song: NativeSong, candidates: FgCandidates) -> SongSolve:
+def finish_fg(song: NativeSong, candidates: FgCandidates, trace_cache: FgTraceMaterializationCache) -> SongSolve:
     """The song's SongSolve from its search result: the selected surface, each loadout's FG solve (loadouts with equal
     pre-gem stats share one) and the FG results best_fg_results keeps."""
     gpu_inputs, fg = song.gpu_inputs, song.runtime.fg
     timed, curves, selected = gpu_inputs.timed_song, gpu_inputs.curves, gpu_inputs.meta_primary_color
-    selection, fg_rows, _unsearched_score = candidates
+    selection, fg_rows = candidates.selection, candidates.rows
     loadouts, base_stats, perfect_times = [], [], []
     items = gpu_inputs.registry.id_to_item
     for genome, score, (_s, ft, ff, pp, cm, fm, ov), names, pre_gem in _selected_surface(song, selection, fg_rows):
@@ -186,24 +190,16 @@ def finish_fg(song: NativeSong, candidates: FgCandidates) -> SongSolve:
     solves: dict[tuple, Any] = {}
     jobs = []
     for index, stats in enumerate(base_stats):
+        score_row = fg_rows.get(loadout_totals(stats, song_inputs.primary_color, song_inputs.secondary_color))
+        if score_row is None:
+            continue
         key = tuple(sorted(stats.items()))
         if key not in solves:
-            totals = loadout_totals(stats, song_inputs.primary_color, song_inputs.secondary_color)
-            score_row = fg_rows.get(totals)
-            solves[key] = (
-                None
-                if score_row is None
-                else fg_solve_result(
-                    score_row=score_row, base_stats=stats, selected_color=selected,
-                    scoring_bundle=fg.fg_response_scoring_bundle,
-                )
+            solves[key] = fg_solve_result(
+                score_row=score_row, base_stats=stats, selected_color=selected, scoring_bundle=fg.fg_response_scoring_bundle,
             )
-        solve = solves[key]
-        # Only loadouts whose FG score strictly beats their Base score are eligible for the FG board; excluding
-        # non-winning meta loadouts prevents them from crowding out eligible FG board winners in best_fg_results.
-        if solve is not None and solve.best_score > loadouts[index].score:
-            jobs.append((index, solve))
-    trace_cache = FgTraceMaterializationCache()
+        if solves[key].best_score > loadouts[index].score:
+            jobs.append((index, solves[key]))
 
     def materialize(index: int, result: Any) -> Any:
         payload_fg = materialize_force_payload_from_response_frontier(

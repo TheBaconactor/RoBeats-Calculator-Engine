@@ -116,13 +116,14 @@ def test_finish_fg_skips_non_winning_meta_loadouts(monkeypatch):
         gpu_inputs=gpu_inputs, config=SimpleNamespace(db_key="Song"),
         runtime=SimpleNamespace(fg=SimpleNamespace(fg_response_scoring_bundle=SimpleNamespace(cache_key="k"))),
     )
-    solved = fg_stage.finish_fg(song, fg_stage.FgCandidates(None, fg_rows, 0))
+    solved = fg_stage.finish_fg(song, fg_stage.FgCandidates(None, fg_rows, 0), fg_stage.FgTraceMaterializationCache())
     assert materialized == [150_000]
     assert [(idx, fg.score) for idx, fg in solved.fg] == [(n_meta, 150_000)]
 
 
 
-def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch):
+@pytest.mark.parametrize("certified", [False, True])
+def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch, certified):
     from gear_optimizer.pipeline import fg as fg_stage
     from gear_optimizer.frontier import fg_cache
     from gear_optimizer.pipeline.solve import finish_song
@@ -166,9 +167,10 @@ def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch):
     monkeypatch.setattr(fg_stage, "score_fg_base_components", lambda **_kw: fg_rows)
     releases = []
     monkeypatch.setattr(fg_cache, "release_fg_response_song_memory", releases.append)
-    materialized = []
+    materialized, caches = [], []
 
     def fake_materialize(**kw):
+        caches.append(kw["trace_cache"])
         materialized.append((kw["paired_base_score"], kw["result"].best_score))
         if kw["paired_base_score"] == 100_051:
             raise UnplayableTrace("note_graph: exact input order has no legal bounded hit")
@@ -203,15 +205,21 @@ def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch):
     )
     expansions = []
 
-    def expand(limit):
-        expansions.append(limit)
+    def refill():
+        assert materialized
         assert all(base_score != 100_000 for base_score, _ in materialized)
         assert song.runtime.fg.fg_response_scoring_bundle.cache_key == "k"
         return fg_stage.FgCandidates(selection, fg_rows, 0)
 
-    solved = finish_song(song, (fg_stage.FgCandidates(initial, fg_rows, 150_001), expand))
+    def expand(limit):
+        expansions.append(limit)
+        return refill()
 
-    assert expansions == [2 * LOADOUTS_PER_SONG_LIMIT]
+    candidates = fg_stage.FgCandidates(initial, fg_rows, 150_001, refill if certified else None)
+    solved = finish_song(song, (candidates, expand))
+
+    assert expansions == ([] if certified else [2 * LOADOUTS_PER_SONG_LIMIT])
+    assert caches[0] is caches[-1]
     assert releases == ["k"]
     assert sum(1 for base_score, _score in materialized if base_score == 100_051) == 2 * FG_PLAN_TRIES
     assert materialized[-1] == (100_000, 150_000)
