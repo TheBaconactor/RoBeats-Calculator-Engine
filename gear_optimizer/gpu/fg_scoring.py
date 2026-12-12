@@ -1312,27 +1312,22 @@ def eval_fg_batch(
     abort_requested: Callable[[], bool],
 ) -> dict[tuple[int, ...], GemWinner]:
     """GPU exact FG gem scorer matching `solver.fg_scoring.score_fg_base_components` bit-for-bit."""
-    arr = np.asarray(base_components, dtype=np.int32)
-    n = int(arr.shape[0])
-    if n == 0:
+    arr = np.ascontiguousarray(base_components, dtype=np.int32)
+    n = len(arr)
+    if not n:
         return {}
-    floors_arr = None if floors is None else np.asarray(floors, dtype=np.int64)
-    floor_list = None if floors_arr is None else floors_arr.tolist()
-    pos_of: dict[tuple[int, ...], int] = {}
-    keep_idx: list[int] = []
-    keep_floors: list[int] = []
-    for idx, row in enumerate(arr.tolist()):
-        key = tuple(row)
-        prev = pos_of.get(key)
-        if prev is None:
-            pos_of[key] = len(keep_idx)
-            keep_idx.append(idx)
-            keep_floors.append(-1 if floor_list is None else int(floor_list[idx]))
-        elif floor_list is not None and floor_list[idx] < keep_floors[prev]:
-            keep_floors[prev] = int(floor_list[idx])
-
-    uniq_stats = arr if len(keep_idx) == n else arr[keep_idx]
-    uniq_floors = np.asarray(keep_floors, dtype=np.int32)
+    # Exact fixed-width keys keep trailing zero stats. Only winners need Python tuples.
+    keys = arr.view(np.dtype((np.void, arr.itemsize * 7))).ravel().tolist()
+    first: dict[bytes, int] = {}
+    positions = [first.setdefault(k, i) for i, k in enumerate(keys)]
+    uniq_stats = arr
+    required = np.full(n, -1, dtype=np.int64) if floors is None else np.asarray(floors, dtype=np.int64)
+    if len(first) < n:
+        reduced = required.copy()
+        np.minimum.at(reduced, positions, required)
+        keep = list(first.values())
+        uniq_stats, required = arr[keep], reduced[keep]
+    uniq_floors = np.asarray(required, dtype=np.int32)
     inputs = song.fg_inputs
     total_notes = int(inputs.total_notes)
     head_len, body_total = min(total_notes, 100), max(0, total_notes - 100)
@@ -1363,16 +1358,16 @@ def eval_fg_batch(
     win_idx = np.flatnonzero((rows[:, 0] >= 0) & ((uniq_floors < 0) | (rows[:, 0] >= uniq_floors)))
     if win_idx.size == 0:
         return out
-    keys_list = list(pos_of)
+    win_stats = uniq_stats[win_idx].tolist()
     win_rows = rows[win_idx]
     surf_rows = pool.frontier_offsets[win_rows[:, 7]] + win_rows[:, 1]
     pids = pool.pattern_ids[surf_rows]
     pw_list = pool.pattern_words[pids].tolist()
     cnt_list = pool.counts[surf_rows].tolist()
-    for i, idx in enumerate(win_idx.tolist()):
+    for i, row in enumerate(win_stats):
         sc, ls, g_pp, g_cm, g_fm, a, b, _fid = win_rows[i].tolist()
         r_bud = budget - a - b
-        key = keys_list[idx]
+        key = tuple(row)
         out[key] = GemWinner(
             ft=a,
             ff=b,

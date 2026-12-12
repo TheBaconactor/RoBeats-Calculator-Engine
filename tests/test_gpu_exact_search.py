@@ -798,6 +798,20 @@ def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, se
         stats, timed, primary, bundle, floors=np.zeros(n, dtype=np.int64), abort_requested=lambda: False
     ) == cpu_u
 
+    # Noncontiguous signed rows with zero and nonzero trailing bytes must stay distinct.
+    signed = np.repeat(stats[:2], 3, axis=0)
+    signed[:, 5] = -2
+    signed[:, 6] = [0, 1, 0, 0, 1, 0]
+    required = np.array([0, 0, 2_000_000_000, 2_000_000_000, 0, 0], dtype=np.int64)
+    expected = score_fg_base_components(
+        base_components=signed, song=timed, curves=curves, selected_color=primary,
+        scoring_bundle=bundle, floors=required, memo=GemMemo(),
+    )
+    assert len(expected) == 4
+    assert fg_scoring.eval_fg_batch(
+        signed[::-1], timed, primary, bundle, floors=required[::-1], abort_requested=lambda: False
+    ) == expected
+
     # Force work-queue overflow halving path on the 2-color case.
     if primary == "Rush":
         monkeypatch.setattr(fg_scoring, "FG_MAX_WORK", 512)

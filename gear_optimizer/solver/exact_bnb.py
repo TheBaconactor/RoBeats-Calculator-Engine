@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from heapq import nlargest
 from math import comb
 from operator import itemgetter
+from struct import iter_unpack
 from typing import Any
 
 import numpy as np
@@ -52,6 +53,8 @@ _SUB_BINS = _SUB_SIDE * _SUB_SIDE
 _MAX_VERTICES = 32
 _PROBE_CHUNK = 8_192
 _FG_STREAM_CHUNK = 16_384
+_FG_SEED_CHUNK = 2_048
+_WIDE_SLACK = 150.0
 _MAX_SPLIT_DEPTH = 4
 _NO_TIMING = (np.empty((0, 8), dtype=np.int32), np.empty((0, 0, 5), dtype=np.int16))
 
@@ -709,8 +712,8 @@ def _add_pincer_cuts(
 def _walk_pieces(
     space: tuple, orig_ids: np.ndarray, mini_sig: np.ndarray, tot_prices: np.ndarray,
     vor_pieces: tuple, is_fg: bool, chunk_size: int, on_chunk: Callable[[np.ndarray], float] | None = None,
-) -> np.ndarray | None:
-    """Probe returns all rows or None on overflow. With a consumer, resume each piece until exhausted."""
+) -> tuple[np.ndarray, bool] | None:
+    """Probe returns the prefix and whether it exhausted the search. With a consumer, resume each piece until exhausted."""
     written = 0
     v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = vor_pieces
     items6, starts, _gems6, fixed6 = space
@@ -719,7 +722,11 @@ def _walk_pieces(
     buf = np.empty((capacity, 9), dtype=np.int32)
     slack_drop = 0.0
     bounds = None
-    for m in range(tot_prices.shape[0]):
+    order = list(range(len(v_sl)))
+    if is_fg and on_chunk is not None:
+        # Give unexplored pieces a chance to tighten the floor before revisiting the largest gap.
+        order.append(order.pop(int(np.argmax(np.diag(v_sl)))))
+    for m in order:
         if v_sl[m, m] - slack_drop <= -1.0e17:
             continue
         b0, b1 = m * _SUB_BINS, (m + 1) * _SUB_BINS
@@ -748,12 +755,12 @@ def _walk_pieces(
                 if done:
                     break
                 if written == chunk_size:
-                    return None
+                    return buf, False
                 # Resume at the first unwritten leaf without replaying earlier pieces.
                 buf.resize((chunk_size, 9))
                 continue
-            # Once the FG floor rises, fill batches across pieces.
-            if written and (written == chunk_size or (is_fg and slack_drop == 0.0)):
+            # Batch small remainders after the first improvement, but apply bulk scores before the next piece.
+            if written and (written == chunk_size or (is_fg and (slack_drop == 0.0 or written >= _FG_SEED_CHUNK))):
                 delta = on_chunk(buf[:written])
                 written = 0
                 if delta > 0.0:
@@ -763,7 +770,7 @@ def _walk_pieces(
             if done:
                 break
     if on_chunk is None:
-        return buf[:written]
+        return buf[:written], True
     if written:
         on_chunk(buf[:written])
     return None
@@ -913,49 +920,9 @@ def _refresh_tk(elig: dict, tk_box: list[float], limit: int) -> None:
         tk_box[0] = float(scores[-limit]) - 1.0e-3
 
 
-def _score_and_record_precomputed(
-    batch: tuple[np.ndarray, np.ndarray, np.ndarray],
-    evaluate_fg: FgBatchEvaluator,
-    eks: list[bytes],
-    state: tuple[dict, dict, set, dict, list[float]],
-    min_fg_floor: int,
-    limit: int,
-) -> None:
-    """Score eligible-floored FG on genomes with precomputed Base `(b_res, b_st)` and update `elig` + cached `tk`."""
-    genomes, b_res, b_st = batch
-    elig, all_fg, _, checked_floor, tk_box = state
-    b_scores = b_res[:, 0].tolist()
-    st_keys = [tuple(row) for row in b_st.tolist()]
-    fresh_idx: list[int] = []
-    fresh_floors: list[int] = []
-    batch_min_floor: dict[tuple[int, ...], int] = {}
-    for idx, (bsc, key) in enumerate(zip(b_scores, st_keys, strict=True)):
-        if key in all_fg:
-            continue
-        req = max(min_fg_floor, bsc + 1)
-        if checked_floor.get(key, 1 << 60) <= req:
-            continue
-        prev = batch_min_floor.get(key)
-        if prev is None or req < prev:
-            batch_min_floor[key] = req
-            fresh_idx.append(idx)
-            fresh_floors.append(req)
-    if fresh_idx:
-        extra = evaluate_fg(
-            np.ascontiguousarray(b_st[fresh_idx], dtype=np.int32),
-            np.asarray(fresh_floors, dtype=np.int64),
-        )
-        all_fg.update(extra)
-        for key, req in batch_min_floor.items():
-            if key not in all_fg and req < checked_floor.get(key, 1 << 60):
-                checked_floor[key] = req
-    cutoff = _fg_board_cutoff(elig, tk_box, min_fg_floor, limit)
-    _record_fg_winners(batch, zip(eks, st_keys, strict=True), state, cutoff, limit)
-
-
-def _fg_board_cutoff(elig: dict, tk_box: list[float], min_fg_floor: int, limit: int) -> int:
-    board_floor = int(tk_box[0] + 0.5) if len(elig) >= limit else 0
-    return max(min_fg_floor, board_floor)
+def _stat_keys(stats: np.ndarray) -> list[tuple[int, ...]]:
+    """Unpack seven native int32 totals per loadout without allocating an intermediate list per row."""
+    return list(iter_unpack("=7i", np.ascontiguousarray(stats, dtype=np.int32)))
 
 
 def _record_fg_winners(
@@ -1013,25 +980,34 @@ def _score_and_record_fg(
     if eks is None:
         eks = _eff_keys_batch(genomes, *eff_tables)
         scored_eff.update(eks)
-    if min_fg_floor <= 0 or len(genomes) >= 2_048:
+    bulk = min_fg_floor <= 0 or len(genomes) >= _FG_SEED_CHUNK
+    if bulk:
         base_res, base_stats = evaluate_batch(genomes, 0, None)
-        _score_and_record_precomputed((genomes, base_res, base_stats), evaluate_fg, eks, state, min_fg_floor, limit)
-        return
+        floors = np.maximum(min_fg_floor, base_res[:, 0].astype(np.int64) + 1)
+    else:
+        base_stats = _genomes_base_stats7(genomes, inputs)
+        floors = np.full(len(genomes), min_fg_floor, dtype=np.int64)
 
-    base_stats = _genomes_base_stats7(genomes, inputs)
-    stat_keys = list(map(tuple, base_stats.tolist()))
-    unscored: dict[tuple[int, ...], int] = {}
-    for idx, key in enumerate(stat_keys):
-        if key not in all_fg and checked_floor.get(key, 1 << 60) > min_fg_floor:
-            unscored.setdefault(key, idx)
-    if unscored:
-        rows = base_stats[list(unscored.values())]
-        all_fg.update(evaluate_fg(rows, np.full(len(unscored), min_fg_floor, dtype=np.int64)))
-        for key in unscored:
+    stat_keys = _stat_keys(base_stats)
+    required = floors.tolist()
+    pending: dict[tuple[int, ...], int] = {}
+    for i, key in enumerate(stat_keys):
+        if key in all_fg or checked_floor.get(key, 1 << 60) <= required[i]:
+            continue
+        previous = pending.get(key)
+        if previous is None or required[i] < required[previous]:
+            pending[key] = i
+    if pending:
+        idx = list(pending.values())
+        all_fg.update(evaluate_fg(base_stats[idx], floors[idx]))
+        for key, i in pending.items():
             if key not in all_fg:
-                checked_floor[key] = min_fg_floor
+                checked_floor[key] = required[i]
 
-    cutoff = _fg_board_cutoff(elig, tk_box, min_fg_floor, limit)
+    cutoff = max(min_fg_floor, int(tk_box[0] + 0.5))
+    if bulk:
+        _record_fg_winners((genomes, base_res, base_stats), zip(eks, stat_keys, strict=True), state, cutoff, limit)
+        return
     survivors = [i for i, key in enumerate(stat_keys) if key in all_fg and all_fg[key].inner_row[0] >= cutoff]
     if survivors:
         cand_genomes = genomes[survivors]
@@ -1147,34 +1123,35 @@ def _pincer_pieces(vor_out: tuple, do_timing: bool) -> tuple:
     return vor_out[0], vor_out[4], vor_out[5], b_sl, b_cp, b_mn, b_pmn, timing
 
 
-def _fg_dual_seed_chunk(
-    dual: DualState, tot_p: np.ndarray, vor_out: tuple, eval_fn: Callable[[np.ndarray], float]
+def _stream_fg_pieces(
+    pieces: tuple, chunk_size: int, threshold: Callable[[], float], evaluate: Callable[[np.ndarray], None], max_phi: float
 ) -> None:
-    """Evaluate the first 2,048 leaves from the highest-slack Pincer piece to lift `tk` if 1-swap missed the FG cluster."""
-    v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = _pincer_pieces(vor_out, False)
-    wm = int(np.argmax(np.diag(v_sl)))
-    if v_sl[wm, wm] <= -1.0e17:
-        return
-    b0, b1 = wm * _SUB_BINS, (wm + 1) * _SUB_BINS
-    act_b = np.flatnonzero(b_sl[b0:b1, wm] > -1.0e17)
-    if act_b.size == 0:
-        return
-    items6, starts, _g6, fixed6 = dual.space
-    bounds = _piece_bounds(items6, starts, tot_p)
-    prepared = _prep_piece_tables(items6, starts, dual.orig_ids, dual.mini_sig, bounds, wm, v_sl[wm], (v_pmn[wm, 0], True))
-    if prepared is None:
-        return
-    compact, tables, stat_tables = prepared
-    st0 = _init_dfs_state(fixed6[:5].astype(np.int32), tot_p.shape[0])
-    seed_buf = np.empty((2048, 9), dtype=np.int32)
-    w_s, _ = _dfs_piece_chunk(
-        compact, tables, stat_tables,
-        (tot_p, v_sl[wm], v_cp[wm], v_pmn[wm], wm, True, timing),
-        (b_sl[b0 + act_b], b_cp[b0 + act_b], b_mn[b0 + act_b], b_pmn[b0 + act_b]),
-        st0, seed_buf,
-    )
-    if w_s > 0:
-        eval_fn(seed_buf[:w_s])
+    """Reduce remaining slack only by the rise above the active slab and board floor."""
+    def score_chunk(rows: np.ndarray) -> float:
+        before = threshold()
+        evaluate(rows)
+        return (threshold() - before) / max_phi if max_phi > 0.0 else 0.0
+
+    _walk_pieces(*pieces, chunk_size, score_chunk)
+
+
+def _fg_dual_seed_chunk(dual: DualState, prices: np.ndarray, scan: tuple) -> np.ndarray:
+    """Try promising leaves first. These private bounds never certify a region or change its proof."""
+    diag = np.diag(scan[0])
+    best = int(np.argmax(diag))
+    wide = diag[best] > _WIDE_SLACK
+    v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = _pincer_pieces(scan, wide)
+    if wide:
+        # Search the top third of the remaining slack across all pieces.
+        drop = diag[best] * (2.0 / 3.0)
+        v_sl, b_sl = v_sl - drop, b_sl - drop
+    else:
+        v_sl = v_sl.copy()
+        v_sl[np.arange(len(diag)) != best] = -1.0e18
+    pieces = v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing
+    rows, done = _walk_pieces(dual.space, dual.orig_ids, dual.mini_sig, prices, pieces, True, _FG_SEED_CHUNK)
+    # An overflowing band is biased toward the first pieces. Split it instead of scoring a partial sample.
+    return rows if done or not wide else rows[:0]
 
 
 def _pool_cardinality(slot_count: np.ndarray) -> int:
@@ -1367,7 +1344,7 @@ def _solve_fg_region(
     base_pincer: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     curves: StatCurves,
     pp_box: tuple[int, int],
-    ops: tuple[Callable, Callable[[], float], Callable[[np.ndarray, float], float]],
+    ops: tuple[Callable, Callable[[], float], Callable[[np.ndarray], None]],
     stream_chunk: int,
     depth: int,
 ) -> None:
@@ -1398,7 +1375,7 @@ def _search_fg_region(
     base_pincer: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     curves: StatCurves,
     pp_box: tuple[int, int],
-    ops: tuple[Callable, Callable[[], float], Callable[[np.ndarray, float], float]],
+    ops: tuple[Callable, Callable[[], float], Callable[[np.ndarray], None]],
     stream_chunk: int,
     depth: int,
 ) -> None:
@@ -1438,7 +1415,7 @@ def _search_fg_region(
 
     def flush_wins() -> None:
         if pending_wins:
-            eval_fg_fresh(np.asarray(pending_wins, dtype=np.int32), _max_fg_phi(sh_e, cur_box, curves))
+            eval_fg_fresh(np.asarray(pending_wins, dtype=np.int32))
             pending_wins.clear()
 
     def traverse(exact: bool, stream: bool = False) -> bool:
@@ -1447,13 +1424,12 @@ def _search_fg_region(
                 return True
         pieces = dual.space, dual.orig_ids, dual.mini_sig, lams + mus, _pincer_pieces(p_out, stream), True
         if stream:
-            max_phi = _max_fg_phi(sh_e, cur_box, curves)
-            _walk_pieces(*pieces, stream_chunk, lambda chunk: eval_fg_fresh(chunk, max_phi))
+            _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_fg_phi(sh_e, cur_box, curves))
             return True
-        rows = _walk_pieces(*pieces, min(stream_chunk, _PROBE_CHUNK if is_coarse else _FG_STREAM_CHUNK))
-        if rows is not None and len(rows):
-            eval_fg_fresh(rows, _max_fg_phi(sh_e, cur_box, curves))
-        return rows is not None
+        rows, done = _walk_pieces(*pieces, min(stream_chunk, _PROBE_CHUNK if is_coarse else _FG_STREAM_CHUNK))
+        if done and len(rows):
+            eval_fg_fresh(rows)
+        return done
 
     for restart in range(3):
         init_sub = len(sh_e) <= 2048 and (cur_box[1] - cur_box[0] + 1) * (cur_box[3] - cur_box[2] + 1) <= 3500
@@ -1469,29 +1445,30 @@ def _search_fg_region(
         prev_max_sl, probed_nj = 1.0e18, 0
 
         while True:
-            diag = np.diag(p_out[0])
-            act_sl = diag[diag > -1.0e17]
-            if act_sl.size == 0 and not is_coarse:
+            max_sl = float(np.diag(p_out[0]).max())
+            empty = max_sl <= -1.0e17
+            if empty and not is_coarse:
                 return
-            max_sl = float(act_sl.max()) if act_sl.size > 0 else 0.0
-            if max_sl > 150.0 and max_sl > prev_max_sl * 0.99 and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
+            if max_sl > _WIDE_SLACK and max_sl > prev_max_sl * 0.99 and current_tk() > 0.0:
                 flush_wins()
+                if restart < 2 and is_coarse and not scan(True, 1):
+                    return
                 break
             last_slack, prev_max_sl = prev_max_sl, max_sl
             ready_probe = (
-                act_sl.size == 0 or current_tk() <= 0.0 or lams.shape[0] >= _MAX_VERTICES
+                empty or current_tk() <= 0.0 or lams.shape[0] >= _MAX_VERTICES
                 or (max_sl <= 55.0 and (probed_nj == 0 or lams.shape[0] >= probed_nj + 6))
             )
             if ready_probe:
                 flush_wins()
-                if lams.shape[0] >= _MAX_VERTICES and max_sl > 150.0 and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
+                if lams.shape[0] >= _MAX_VERTICES and max_sl > _WIDE_SLACK and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
                     break
-                if traverse(act_sl.size == 0 or len(lams) >= _MAX_VERTICES):
+                if traverse(empty or len(lams) >= _MAX_VERTICES):
                     return
                 probed_nj = lams.shape[0]
                 if lams.shape[0] >= _MAX_VERTICES:
                     break
-            if max_sl <= 150.0 and max_sl >= last_slack and is_coarse:
+            if max_sl <= _WIDE_SLACK and max_sl >= last_slack and is_coarse:
                 flush_wins()
                 if traverse(True):
                     return
@@ -1505,7 +1482,7 @@ def _search_fg_region(
                 flush_wins()
             if added == 0:
                 flush_wins()
-                if max_sl <= 150.0 and traverse(True):
+                if max_sl <= _WIDE_SLACK and traverse(True):
                     return
                 break
             if not scan(False, _cut_stride(cur_box, len(sh_e))):
@@ -1514,13 +1491,14 @@ def _search_fg_region(
         flush_wins()
         old_tk = current_tk()
         if restart < 2 and p_out[8] is not None and not is_coarse:
-            max_phi = _max_fg_phi(sh_e, cur_box, curves)
-            _fg_dual_seed_chunk(dual, lams + mus, p_out, lambda arr: eval_fg_fresh(arr, max_phi))
+            seeds = _fg_dual_seed_chunk(dual, lams + mus, p_out)
+            if len(seeds):
+                eval_fg_fresh(seeds)
             if current_tk() > old_tk + 1.0:
                 lams, mus, ve, vf = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out[0])
                 continue
             # A stalled seed leaves the exact timing proof valid. Exhaust small regions without further splits.
-            if len(sh_e) <= _SUB_BINS and np.diag(p_out[0]).max() <= 150.0:
+            if len(sh_e) <= _SUB_BINS and np.diag(p_out[0]).max() <= _WIDE_SLACK:
                 traverse(True, stream=True)
                 return
         break
@@ -1627,11 +1605,10 @@ def _seed_elig_from_base(
     elig: dict[bytes, tuple[int, tuple[int, ...], tuple[int, ...], np.ndarray | None, np.ndarray | None]] = {}
     checked_floor: dict[tuple[int, ...], int] = {}
     keys = _eff_keys_batch(selection.genomes, gear_rank, mini_sig)
-    for ek, g_row, b_sc, st_row in zip(
-        keys, selection.genomes.tolist(), selection.scores.tolist(), selection.base_stats.tolist(), strict=True
+    for ek, g_row, b_sc, key in zip(
+        keys, selection.genomes.tolist(), selection.scores.tolist(), _stat_keys(selection.base_stats), strict=True
     ):
         base_eff.add(ek)
-        key = tuple(st_row)
         w = all_fg.get(key)
         if w is None:
             checked_floor[key] = min(checked_floor.get(key, 1 << 60), int(b_sc) + 1)
@@ -1683,7 +1660,7 @@ def _prepare_fg_seed_state(
         idx, keys = _fresh_eff_with_keys(sp_g, gear_rank, mini_sig, scored_eff)
         if idx:
             batch = sp_g[idx], sp_r[idx], sp_s[idx]
-            stat_keys = list(map(tuple, batch[2].tolist()))
+            stat_keys = _stat_keys(batch[2])
             for score, key in zip(batch[1][:, 0].tolist(), stat_keys, strict=True):
                 if key not in all_fg and score + 1 < checked_floor.get(key, 1 << 60):
                     checked_floor[key] = score + 1
@@ -1749,15 +1726,12 @@ def solve_fg_exact(
     (cost_e, cost_f, w_ov_m_ff, w_ov_m_ft), base_pincer = _init_pincer_dual(fg_dual, points, pp_box)
     base_lams, base_mus, base_ve, base_vf = base_pincer
 
-    def eval_fg_fresh(genomes: np.ndarray, max_phi: float) -> float:
+    def eval_fg_fresh(genomes: np.ndarray) -> None:
         keep_idx, keep_ek = _fresh_eff_with_keys(genomes, gear_rank, mini_sig, scored_eff)
         if not keep_idx:
-            return 0.0
-        old_tk = tk_box[0]
-        floor_i = int(old_tk + 0.5) if len(elig) >= limit else 0
+            return
+        floor_i = int(tk_box[0] + 0.5) if len(elig) >= limit else 0
         _score_and_record_fg(genomes[keep_idx], evaluators, eff_tables, fg_state, floor_i, limit, inputs, keep_ek)
-        new_tk = tk_box[0]
-        return max(0.0, (new_tk - old_tk) / max_phi) if new_tk > old_tk and max_phi > 0.0 else 0.0
 
     large_pool = _pool_cardinality(inputs.slot_count) > min(_PROBE_CHUNK, stream_chunk)
     seed_ref = 0.0

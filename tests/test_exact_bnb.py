@@ -922,6 +922,63 @@ def test_piece_resume_one_row_matches_exhaustive_signed_stats(is_fg):
         rows.extend(map(tuple, batch.tolist()))
         return 0.0
 
-    _walk_pieces(space, ids, ids, prices, pieces, is_fg, 1, collect)
+    args = space, ids, ids, prices, pieces, is_fg
+    prefix, complete = _walk_pieces(*args, 1)
+    assert not complete and len(prefix) == 1
+    full, complete = _walk_pieces(*args, len(expected))
+    assert complete
+    np.testing.assert_array_equal(prefix, full[:1])
+    _walk_pieces(*args, 1, collect)
     assert len(expected) > 1
     assert sorted(rows) == sorted(expected)
+    assert sorted(map(tuple, full.tolist())) == sorted(expected)
+
+
+def _one_fg_piece(slack):
+    from types import SimpleNamespace
+
+    from gear_optimizer.solver.exact_bnb import _SUB_BINS
+
+    starts = np.array([0, 4, 5, 6, 7, 8, 9, 12], dtype=np.int64)
+    ids = np.arange(12, dtype=np.int32)
+    space = np.zeros((12, 6), dtype=np.int64), starts, np.zeros((6, 6), dtype=np.int64), np.zeros(6, dtype=np.int64)
+    caps = np.full((_SUB_BINS, 5), 160, dtype=np.int32)
+    pre = np.zeros((_SUB_BINS, 2), dtype=np.int32)
+    sub = np.full((_SUB_BINS, 1), -1.e18)
+    sub[0] = slack
+    cells = np.array([[0, 0, 0, 0, 0, 0, 160, 160]], dtype=np.int32)
+    bins = sub, caps, np.zeros((_SUB_BINS, 4), dtype=np.int32), pre, cells
+    scan = sub[:1].copy(), None, None, None, caps[:1], pre[:1], None, None, bins
+    return SimpleNamespace(space=space, orig_ids=ids, mini_sig=ids), np.zeros((1, 5)), scan
+
+
+def test_wide_fg_seed_leaves_proof_bounds_intact_on_overflow(monkeypatch):
+    from gear_optimizer.solver.exact_bnb import _fg_dual_seed_chunk, _pincer_pieces, _walk_pieces
+
+    dual, prices, scan = _one_fg_piece(300.0)
+    # The seed band admits losses up to 100. The proof still has to consider all four.
+    dual.space[0][:4, 5] = [300, 200, 100, 0]
+    np.testing.assert_array_equal(_fg_dual_seed_chunk(dual, prices, scan)[:, 0], [0, 1])
+    monkeypatch.setattr("gear_optimizer.solver.exact_bnb._FG_SEED_CHUNK", 1)
+    assert len(_fg_dual_seed_chunk(dual, prices, scan)) == 0
+    args = dual.space, dual.orig_ids, dual.mini_sig, prices, _pincer_pieces(scan, True), True
+    rows, done = _walk_pieces(*args, 4)
+    assert done
+    np.testing.assert_array_equal(rows[:, 0], [0, 1, 2, 3])
+
+
+def test_fg_stream_only_charges_threshold_growth_above_slab():
+    from gear_optimizer.solver.exact_bnb import _pincer_pieces, _stream_fg_pieces
+
+    dual, prices, scan = _one_fg_piece(2.0)
+    board = [0.0]
+    updates = iter((90.0, 101.0, 103.0))
+
+    def score(rows):
+        assert len(rows) == 1
+        board.append(next(updates))
+
+    # Raising the board to 90 costs no slack, then 101 costs one. Only 103 excludes the fourth row.
+    args = dual.space, dual.orig_ids, dual.mini_sig, prices, _pincer_pieces(scan, True), True
+    _stream_fg_pieces(args, 1, lambda: max(100.0, board[-1]), score, 1.0)
+    assert board == [0.0, 90.0, 101.0, 103.0]
