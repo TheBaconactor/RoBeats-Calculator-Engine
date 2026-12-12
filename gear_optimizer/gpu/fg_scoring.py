@@ -74,11 +74,12 @@ _fg_pm_buf = None
 _fg_ext_eff_buf = None
 _fg_ext_grt_buf = None
 _fg_ext_mm_buf = None
+_fg_ext_idx_buf = None
 
 
 def _clear_fg_state() -> None:
     global _fg_bundle_ref, _fg_surf_buf, _fg_pw_buf, _fg_pm_buf
-    global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf
+    global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf
     _fg_bundle_ref = None
     _fg_surf_buf = None
     _fg_pw_buf = None
@@ -86,6 +87,7 @@ def _clear_fg_state() -> None:
     _fg_ext_eff_buf = None
     _fg_ext_grt_buf = None
     _fg_ext_mm_buf = None
+    _fg_ext_idx_buf = None
 
 
 register_reset_hook(_clear_fg_state)
@@ -490,7 +492,7 @@ def extract_fg_pincer_kernel(
                 if u < spec.out_cap:
                     eff_out[u, 0], eff_out[u, 1], eff_out[u, 2], eff_out[u, 3] = ae, ee, fe, ge
                     grt_out[u, 0], grt_out[u, 1], grt_out[u, 2], grt_out[u, 3] = ag, eg, fg, gg
-                    mm_out[u, 0], mm_out[u, 1], mm_out[u, 2], mm_out[u, 3] = ft, ft, ff, ff
+                    mm_out[u, 0], mm_out[u, 1], mm_out[u, 2], mm_out[u, 3] = ft, r, ff, ff
             r += 16
         if loc_c1 >= 0:
             if loc_c0 < fields.vor_box[0]:
@@ -519,15 +521,75 @@ def read_fg_ext_surfaces_kernel(
     eff_src: _F32_2D,
     grt_src: _F32_2D,
     mm_src: _I32_2D,
+    idx_buf: _I32_1D,
     eff_dst: _F32_2D,
     grt_dst: _F32_2D,
     mm_dst: _I32_2D,
 ):
+    """Compact extracted FG surfaces into deterministic `(ft, ff, surface_row)` order on GPU."""
+    for ft, ff in ti.ndrange(GRID_SIZE, GRID_SIZE):
+        fields.fg_post_mask[ft, ff] = 0
     for u in range(n_u):
+        ti.atomic_add(fields.fg_post_mask[mm_src[u, 0], mm_src[u, 2]], 1)
+    for ft in range(GRID_SIZE):
+        row_sum = ti.i32(0)
+        for ff in range(GRID_SIZE):
+            row_sum += fields.fg_post_mask[ft, ff]
+        fields.fg_ext_row_off[ft] = row_sum
+    for _ in range(1):
+        acc = ti.i32(0)
+        for ft in range(GRID_SIZE):
+            c = fields.fg_ext_row_off[ft]
+            fields.fg_ext_row_off[ft] = acc
+            acc += c
+    for ft in range(GRID_SIZE):
+        acc = fields.fg_ext_row_off[ft]
+        for ff in range(GRID_SIZE):
+            c = fields.fg_post_mask[ft, ff]
+            fields.fg_post_mask[ft, ff] = acc
+            acc += c
+    for u in range(n_u):
+        pos = ti.atomic_add(fields.fg_post_mask[mm_src[u, 0], mm_src[u, 2]], 1)
+        idx_buf[pos] = u
+    for c in range(GRID_SIZE * GRID_SIZE):
+        ft = c // GRID_SIZE
+        ff = c % GRID_SIZE
+        start = ti.i32(0)
+        if c > 0:
+            start = fields.fg_post_mask[(c - 1) // GRID_SIZE, (c - 1) % GRID_SIZE]
+        end = fields.fg_post_mask[ft, ff]
+        cnt = end - start
+        if cnt > 1:
+            gap = 1
+            while gap < cnt // 3:
+                gap = gap * 3 + 1
+            while gap >= 1:
+                i = start + gap
+                while i < end:
+                    u_cur = idx_buf[i]
+                    k_cur = mm_src[u_cur, 1]
+                    j = i
+                    done = ti.i32(0)
+                    while j >= start + gap and done == 0:
+                        u_prev = idx_buf[j - gap]
+                        if mm_src[u_prev, 1] > k_cur:
+                            idx_buf[j] = u_prev
+                            j -= gap
+                        else:
+                            done = 1
+                    idx_buf[j] = u_cur
+                    i += 1
+                gap //= 3
+    for out_i in range(n_u):
+        u = idx_buf[out_i]
         for d in ti.static(range(4)):
-            eff_dst[u, d] = eff_src[u, d]
-            grt_dst[u, d] = grt_src[u, d]
-            mm_dst[u, d] = mm_src[u, d]
+            eff_dst[out_i, d] = eff_src[u, d]
+            grt_dst[out_i, d] = grt_src[u, d]
+        ft_u = mm_src[u, 0]
+        mm_dst[out_i, 0] = ft_u
+        mm_dst[out_i, 1] = ft_u
+        mm_dst[out_i, 2] = mm_src[u, 2]
+        mm_dst[out_i, 3] = mm_src[u, 3]
 
 
 @ti.func
@@ -1182,7 +1244,7 @@ def extract_fg_pincer_gpu(
     abort_requested: Callable[[], bool],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]:
     """GPU parallel FG Pincer surface extraction from resident FG bundle + Base timeline VRAM tables."""
-    global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf
+    global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf
     bundle, (tl_key, tl_payload) = frontiers
     head_len, body_total = notes
     min_cm, max_cm, min_fm, max_fm, min_ft, max_ft, min_ff, max_ff = boxes
@@ -1206,7 +1268,7 @@ def extract_fg_pincer_gpu(
     margin = float(head_len + body_total) + 4.0
 
     def run():
-        global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf
+        global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf
         device.ensure_ready()
         device.upload_shortlist(shortlist)
         device.ensure_pincer_base_dp(tl_key, tl_payload)
@@ -1215,6 +1277,7 @@ def extract_fg_pincer_gpu(
             _fg_ext_eff_buf = ti.ndarray(dtype=ti.f32, shape=(_FG_MIN_EXT_CAP, 4))
             _fg_ext_grt_buf = ti.ndarray(dtype=ti.f32, shape=(_FG_MIN_EXT_CAP, 4))
             _fg_ext_mm_buf = ti.ndarray(dtype=ti.i32, shape=(_FG_MIN_EXT_CAP, 4))
+            _fg_ext_idx_buf = ti.ndarray(dtype=ti.i32, shape=(_FG_MIN_EXT_CAP,))
         while True:
             cap = int(_fg_ext_eff_buf.shape[0])
             spec = FgExtractSpec(
@@ -1235,13 +1298,14 @@ def extract_fg_pincer_gpu(
             _fg_ext_eff_buf = ti.ndarray(dtype=ti.f32, shape=(new_cap, 4))
             _fg_ext_grt_buf = ti.ndarray(dtype=ti.f32, shape=(new_cap, 4))
             _fg_ext_mm_buf = ti.ndarray(dtype=ti.i32, shape=(new_cap, 4))
+            _fg_ext_idx_buf = ti.ndarray(dtype=ti.i32, shape=(new_cap,))
         if n_ext == 0 or int(meta[1]) > int(meta[2]):
             return empty
         eff_np = np.empty((n_ext, 4), dtype=np.float32)
         grt_np = np.empty((n_ext, 4), dtype=np.float32)
         mm_np = np.empty((n_ext, 4), dtype=np.int32)
         read_fg_ext_surfaces_kernel(
-            n_ext, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, eff_np, grt_np, mm_np
+            n_ext, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf, eff_np, grt_np, mm_np
         )
         return eff_np, grt_np, mm_np, (int(meta[1]), int(meta[2]), int(meta[3]), int(meta[4]))
 

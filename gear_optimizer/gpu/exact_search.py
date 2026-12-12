@@ -250,6 +250,7 @@ def voronoi_pincer_scan(
     box: tuple[int, int, int, int],
     params: tuple[float, float, float, int, int, float, float, bool, bool, int, bool],
     abort_requested: Callable[[], bool],
+    row_spans: np.ndarray | None = None,
 ) -> tuple:
     """Run exact point-wise GPU FG Pincer Voronoi scan (Step-Up + Step-Down Base dominance + 10-price dual)."""
     tl_key, tl_payload = timeline_ctx
@@ -266,6 +267,10 @@ def voronoi_pincer_scan(
     do_sub_i = 1 if do_sub else 0
     need_pre_i = (1 if bool(np.any(mus[:, 3] != 0.0)) else 0) | (2 if bool(np.any(mus[:, 4] != 0.0)) else 0)
     stride_i = max(1, int(stride))
+    if row_spans is not None:
+        expected = (n_u, (max_cm - min_cm) // stride_i + 1)
+        if do_sub or stride_i == 1 or row_spans.shape != expected:
+            raise ValueError("Pincer row spans require a matching coarse cut grid")
     cm_step = max(1, (max_cm - min_cm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
     fm_step = max(1, (max_fm - min_fm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
     lams32 = np.ascontiguousarray(lams, dtype=np.float32)
@@ -290,7 +295,7 @@ def voronoi_pincer_scan(
             mm_c = np.ascontiguousarray(mm_arr[off : off + cnt], dtype=np.int32)
             kernels.upload_voronoi_surfaces_kernel(cnt, 1, eff_c, grt_c, mm_c)
             spec = kernels.VoronoiPincerSpec(
-                n_u=cnt, u_offset=off, n_j=n_j,
+                track_rows=int(row_spans is not None), n_u=cnt, u_offset=off, n_j=n_j,
                 min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
                 min_ft=min_ft, min_ff=min_ff,
                 threshold=float(threshold), c_pp=float(c_pp), margin=float(margin),
@@ -299,7 +304,7 @@ def voronoi_pincer_scan(
                 do_sub=do_sub_i, need_pre=need_pre_i, stride=stride_i,
                 cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
             )
-            kernels.voronoi_pincer_chunk_kernel(spec, do_timing)
+            kernels.voronoi_pincer_chunk_kernel(spec, do_timing, stride_i == 1, _DUMMY_I32_2D if row_spans is None else row_spans)
             last_off, last_cnt = off, cnt
             if alive is not None and off + cnt < n_u:
                 chunk_alive = np.empty(cnt, dtype=np.int32)

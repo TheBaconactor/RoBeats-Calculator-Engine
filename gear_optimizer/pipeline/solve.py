@@ -53,12 +53,13 @@ def _gpu_pincer_scan(
     dual_tables: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     box: tuple[int, int, int, int],
     params: tuple[float, float, float, int, int, float, float, bool, bool, int, bool],
+    spans: np.ndarray | None,
 ):
     """On the GPU owner thread: exact point-wise FG Pincer Voronoi + 8x8 sub-box scan."""
     from gear_optimizer.gpu.executor import get_gpu_executor
     from gear_optimizer.gpu.exact_search import voronoi_pincer_scan
 
-    return voronoi_pincer_scan(timeline_ctx, surfaces, dual_tables, box, params, get_gpu_executor().abort_requested)
+    return voronoi_pincer_scan(timeline_ctx, surfaces, dual_tables, box, params, get_gpu_executor().abort_requested, spans)
 
 
 def _gpu_extract_fg_pincer(
@@ -125,8 +126,8 @@ def run_exact_search(song: Any, executor: Any) -> tuple:
     def scan_voronoi(surfaces, relief, vertices, box, params):
         return executor.call(_gpu_voronoi_scan, surfaces, relief, vertices, box, params)
 
-    def scan_pincer(tl_ctx, surfaces, dual_tables, box, params):
-        return executor.call(_gpu_pincer_scan, tl_ctx, surfaces, dual_tables, box, params)
+    def scan_pincer(tl_ctx, surfaces, dual_tables, box, params, spans):
+        return executor.call(_gpu_pincer_scan, tl_ctx, surfaces, dual_tables, box, params, spans)
 
     def extract_fg_pincer(frontiers, shortlist, notes, boxes, dual_pair, fg_params):
         return executor.call(_gpu_extract_fg_pincer, frontiers, shortlist, notes, boxes, dual_pair, fg_params)

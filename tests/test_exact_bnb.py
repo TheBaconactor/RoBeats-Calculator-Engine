@@ -531,9 +531,52 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
 
 
-def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path):
-    """Tiny `stream_chunk=16` forces repeated resumable DFS flushes, online bound raising, and hierarchical region
-    splitting across both Base and FG Pincer, and must remain 100% identical to exhaustive brute force."""
+def test_base_stream_size_does_not_restart_the_search():
+    """A full buffer must submit candidates and resume the same proof, even without a score floor."""
+    inputs, rank, sig = _synthetic_inputs("Rush", "Chill", n_minis=3, n_notes=80, gear_counts=(2,) * 6)
+    # Keep low-FT and low-FF alternatives on the same scoring surface.
+    inputs.item_stats[:, 3:5] //= 16
+    payload = build_timeline_payload(inputs.timed_song, inputs.curves)
+    reach = reachable_ftff_keys(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr)
+    inputs.ftff_shortlist = ftff_shortlist(payload, reach=reach, color_flags=inputs.color_flags)
+    evaluate = _cpu_eval_factory(inputs)
+    genomes = _all_legal_genomes(inputs)
+    limit = len(genomes)
+    expected = select_top_effective(genomes, *evaluate(genomes, 0, None), rank, sig, limit)
+    seed = cpu_seed_and_polish(inputs, evaluate, rank, sig, limit)
+    scan = cpu_voronoi_scanner(inputs.curves)
+
+    def run(size):
+        scans, batches = [], []
+
+        def count_scan(surfaces, relief, vertices, box, params):
+            # Every price vector must refer to the same reachable FT/FF pair.
+            _, bounds = surfaces
+            np.testing.assert_array_equal(bounds[:, ::2], bounds[:, 1::2])
+            np.testing.assert_allclose(relief, -bounds[:, ::2] @ vertices[1][:, 3:5].T)
+            scans.append((box, params, len(vertices[0])))
+            return scan(surfaces, relief, vertices, box, params)
+
+        def score(rows, floor, submitted):
+            batches.append(len(rows))
+            return evaluate(rows, floor, submitted)
+
+        result = solve_base_exact(
+            inputs, payload, (rank, sig), score, limit=limit,
+            callbacks=ExactCallbacks(seed_and_polish=seed, voronoi_scan=count_scan), stream_chunk=size,
+        )
+        np.testing.assert_array_equal(result.selection.genomes, expected.genomes)
+        np.testing.assert_array_equal(result.selection.results, expected.results)
+        assert batches and max(batches) <= size
+        return scans, sum(batches)
+
+    wide_scans, count = run(limit * 32)
+    assert count > 3
+    assert run(3) == (wide_scans, count)
+
+
+def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monkeypatch):
+    """Exercise small streaming batches, floor updates and FG region splits against exhaustive search."""
     inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=42, mode="precise", n_minis=6, burst_chart=True)
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
     evaluate = _cpu_eval_factory(inputs)
@@ -569,6 +612,8 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path):
         base_components=bc, song=inputs.timed_song, curves=inputs.curves,
         selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=fg_memo,
     )
+    # Force exact probes to resume from the smaller coarse buffer before splitting.
+    monkeypatch.setattr("gear_optimizer.solver.exact_bnb._PROBE_CHUNK", 3)
     exact_fg = solve_fg_exact(
         inputs, exact_base.selection, (bundle, payload),
         limit=limit, context=(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg), stream_chunk=16,
@@ -609,7 +654,7 @@ def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path, n_minis):
     gpu_eval = lambda genomes, min_floor, on_sub: eval_genomes(inputs, genomes, never_abort, min_floor=min_floor, on_submitted=on_sub)
     gpu_seed = lambda centers, on_sub: eval_seed_and_polish(inputs, centers, never_abort, on_submitted=on_sub)
     gpu_scan = lambda surfaces, relief, vertices, box, params: voronoi_scan(surfaces, relief, vertices, box, params, never_abort)
-    gpu_pincer = lambda tl_ctx, surfaces, dual_tables, box, params: voronoi_pincer_scan(tl_ctx, surfaces, dual_tables, box, params, never_abort)
+    gpu_pincer = lambda tl_ctx, surfaces, dual_tables, box, params, spans: voronoi_pincer_scan(tl_ctx, surfaces, dual_tables, box, params, never_abort, spans)
 
     exact_base = solve_base_exact(
         inputs, payload, (gear_rank, mini_sig), gpu_eval, limit=limit,
@@ -720,9 +765,86 @@ def test_piece_compaction_respects_every_vertex_and_distinct_minis():
     prices = np.eye(5)[:2].copy()
     bounds = _piece_bounds(items, starts, prices)
 
-    compact, tables, _ = _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([1.0, 2.0]))
+    compact, tables, _ = _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([1.0, 2.0]), 0)
     np.testing.assert_array_equal(compact, [0, 1, 2, 3, 4, 5, 6, 9])
     np.testing.assert_array_equal(tables[1], [0, 2, 3, 4, 5, 6])
     np.testing.assert_array_equal(tables[7], [9, 8, 7])
     np.testing.assert_array_equal(tables[3], [12, 12])
-    assert _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([0.0, 0.0])) is None
+    assert _prep_piece_tables(items, starts, ids, ids, bounds, 1, np.array([0.0, 0.0]), 0) is None
+
+
+@pytest.mark.parametrize("ft_penalty", [0, -5])
+def test_piece_timing_bounds_match_distinct_mini_and_gear_completions(ft_penalty):
+    from gear_optimizer.solver.exact_bnb import _piece_bounds, _prep_piece_tables
+
+    # The only mini with FT displaces one of the three highest FF minis.
+    starts = np.array([0, 1, 2, 3, 4, 5, 7, 12], dtype=np.int64)
+    items = np.zeros((starts[-1], 6), dtype=np.int64)
+    items[5:, 3:5] = [[4, 0], [ft_penalty, 8], [120, 0], [0, 36], [0, 32], [0, 30], [0, -1]]
+    ids = np.arange(len(items), dtype=np.int32)
+    bounds = _piece_bounds(items, starts, np.zeros((1, 5)))
+    _, _, stats = _prep_piece_tables(items, starts, ids, ids, bounds, 0, np.zeros(1), 125)
+    ff = stats[3]
+    triples = [items[list(t), 3:5].sum(axis=0) for t in combinations(range(7, 12), 3)]
+    for depth, gear in ((5, items[5:7, 3:5]), (6, np.zeros((1, 2), dtype=int))):
+        totals = np.array([a + b for a, b in product(gear, triples)])
+        for need in range(126):
+            possible = totals[totals[:, 0] >= need, 1]
+            if len(possible):
+                assert ff[depth, need] >= possible.max()
+                if ft_penalty == 0:
+                    assert ff[depth, need] == possible.max()
+            elif ft_penalty == 0:
+                assert ff[depth, need] < 0
+    assert ff[6, 0] == 98
+    assert ff[6, 120] == 68
+
+
+def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
+    from types import SimpleNamespace
+
+    from gear_optimizer.solver.exact_bnb import _genomes_base_stats7, _score_and_record_fg
+
+    inputs, gear_rank, mini_sig = _synthetic_inputs(
+        "Rush", "Flow", gear_counts=(3, 1, 1, 1, 1, 1), n_minis=3,
+    )
+    genomes = _all_legal_genomes(inputs)
+    stats = _genomes_base_stats7(genomes, inputs)
+    keys = [tuple(row) for row in stats.tolist()]
+    base = dict(zip(keys, [110, 110, 140], strict=True))
+    fg = dict(zip(keys, [150, 100, 130], strict=True))
+
+    def run(board_floor):
+        calls = []
+
+        def evaluate_batch(rows, floor, on_submitted):
+            assert floor == 0 and on_submitted is None
+            calls.append(("base", len(rows)))
+            base_stats = _genomes_base_stats7(rows, inputs)
+            result = np.zeros((len(rows), 7), dtype=np.int32)
+            result[:, 0] = [base[tuple(row)] for row in base_stats.tolist()]
+            return result, base_stats
+
+        def evaluate_fg(rows, floors):
+            calls.append(("fg", list(floors)))
+            found = {}
+            for row, req in zip(rows.tolist(), floors, strict=True):
+                key = tuple(row)
+                if fg[key] >= req:
+                    found[key] = SimpleNamespace(inner_row=(fg[key],))
+            return found
+
+        state = ({}, {}, set(), {}, [0.0])
+        _score_and_record_fg(genomes, (evaluate_batch, evaluate_fg), (gear_rank, mini_sig), state, board_floor, 1, inputs)
+        assert len(state[2]) == len(genomes)
+        assert len(state[0]) == 1
+        score, key, genome, result, b_st = next(iter(state[0].values()))
+        assert key == keys[0]
+        assert state[3][keys[1]] == (120 if board_floor else 111)
+        return calls, (score, key, genome, result.tobytes(), b_st.tobytes())
+
+    calls_early, early_board = run(0)
+    calls_late, late_board = run(120)
+    assert calls_early == [("base", 3), ("fg", [111, 111, 141])]
+    assert calls_late == [("fg", [120, 120, 120]), ("base", 2)]
+    assert early_board == late_board
