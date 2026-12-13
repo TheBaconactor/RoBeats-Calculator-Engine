@@ -37,6 +37,29 @@ def song():
     return prepare_song(chart, load_catalog(paths().game_export), stat_curves())
 
 
+def test_catalog_suffix_and_team_masks_match_integer_sums(song):
+    """Enumerate the relaxed two-mini suffix directly, then translate every root bit by each team bonus."""
+    tables, space = song.tables, song.space
+    minis = slice(*space.starts[-2:])
+    gains = np.diag(space.gems[:5, :5])
+    stats = space.items[minis, :5]
+    residues = np.ravel_multi_index((stats[:, None] + stats[None, :]).T, gains, mode="wrap").T
+    digits = np.array(np.unravel_index(np.arange(tables.layers.shape[2]), gains))
+    for e, values in enumerate(tables.values):
+        sums = values[minis, None] + values[None, minis]
+        suffix = np.unpackbits(tables.layers[e, -3].view(np.uint8), axis=1, bitorder="little")
+        expected = np.zeros_like(suffix)
+        expected[residues, sums] = 1
+        np.testing.assert_array_equal(suffix, expected)
+        root = np.unpackbits(tables.layers[e, 0].view(np.uint8), axis=1, bitorder="little")
+        for f, fixed in enumerate(song.fixed_rows):
+            translated = np.ravel_multi_index(digits + fixed[:5, None], gains, mode="wrap")
+            shift = tables.shifts[e, f]
+            actual = (tables.teams[e] >> f) & 1
+            np.testing.assert_array_equal(actual[translated, shift : shift + root.shape[1]], root)
+            assert actual.sum() == root.sum()
+
+
 def test_chart_time_timelines_are_among_the_reachable(song):
     """Every cell's timeline at chart time (solver.fever_timeline) is one the walk reaches."""
     chart, surfaces = song.chart, fever_surfaces(song.chart, song.curves, 0)
@@ -275,13 +298,14 @@ def test_the_lookup_worker_answers_each_line_and_outlives_a_bad_request(song):
 _WORKER_PROBE = """
 import json, sys
 import numba
-from gear_optimizer.reverse import gpu_lines, worker
+from gear_optimizer.reverse import gpu_lines, gpu_loadouts, worker
 
 
 def compiled():
     counts = {f"{name}.{key}": len(value.signatures) for name, module in sys.modules.items() if name.startswith("gear_optimizer.reverse.")
               for key, value in vars(module).items() if isinstance(value, numba.core.dispatcher.Dispatcher)}
-    counts.update({key: len(value._primal.compiled_kernels) for key, value in vars(gpu_lines).items() if hasattr(value, "_primal")})
+    for module in (gpu_lines, gpu_loadouts):
+        counts.update({key: len(value._primal.compiled_kernels) for key, value in vars(module).items() if hasattr(value, "_primal")})
     return counts
 
 
@@ -535,6 +559,8 @@ def test_one_song_ranks_equipment_across_stat_lines():
     song = prepare_song(chart, load_catalog(paths().game_export), stat_curves())
     info = PlayInfo(9_732_848, 100.0, 318_497, 30.56, 4606)
     answer = reverse_score(info, song)
+    line = answer.stat_lines[0]
+    assert (line.perfect_points, line.combo_multiplier, line.fever_multiplier, line.fever_time, line.fever_fill_rate) == (96, 65, 91, 37, 69)
     first = answer.sets[0]
     assert set(first.gear) == {f"Legendary Rush Chieftan's {slot}" for slot in ("Aura Band", "Beads", "Garb", "Hat", "Mask", "Pants")}
     assert gear_power(first.stats, chart) == info.gear_power

@@ -5,11 +5,9 @@ choices apart: each slot takes its item worth most at the prices and every gem t
 target at the same prices, bounds the base value of every loadout that reaches the target (a Lagrangian dual). At its
 lowest the bound sits a few points over the true best (stored rows: 2,148 vs 2,144 and 1,935.6 vs 1,935).
 
-Exact loadouts come from a subset sum over the slots (ValueTables), O(levels x I x 108 x V / 64) words per element choice,
-~2 ms and 1.3 MB in all for V ~ 3,000 values, and a walk in order of what an item gives up at the target's prices. The walk
-never enters a sum the tables do not hold and stops a slot where what it gave up passes the bound's slack. Cost: O(I) per
-bound for I = 368 items (~1.6 us), and per target O(I log I) to order the items, O(element rows x fixed rows x 161) for the
-openings, then near a song's top a handful of items per slot.
+The GPU builds packed suffix sums and a root mask of feasible team bonuses for every residue and value.
+Each element and Perfect Points choice needs one lookup plus the matching teams. The CPU walks the surviving
+openings in order of item shortfall and verifies gem spending and distinct minis within the search budget.
 """
 
 from __future__ import annotations
@@ -17,8 +15,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import prod
+from typing import NamedTuple
 
 import numpy as np
+from numba.cpython.unsafe.numbers import trailing_zeros
 
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.core.team_buff import TEAM_BUFF_TIER_EFFECTS
@@ -33,6 +33,8 @@ from gear_optimizer.rules import (
     STAT_GEM_GAIN_NORMAL,
 )
 from gear_optimizer.stats import STAT_GEMS
+
+from .gpu_loadouts import catalog as gpu_catalog
 
 # An item row: stats in PRICED order, then the song's primary and secondary element (a one-color song's in both).
 PRICED = ("Perfect Points", "Combo Multiplier", "Fever Multiplier", "Fever Time", "Fever Fill Rate")
@@ -222,8 +224,7 @@ def lowest_bound(items, starts, gems, points, target, prices, steps):
     return best
 
 
-@dataclass(frozen=True, slots=True, eq=False)
-class ValueTables:
+class ValueTables(NamedTuple):
     """What a loadout's items are worth once its gems are accounted, per choice of element gem.
 
     A gem bought for a stat is an element gem not bought, so at a target's final stats the element value of the whole
@@ -234,18 +235,14 @@ class ValueTables:
 
     element_rows: np.ndarray
     values: np.ndarray  # per element row and item, its value in halves over its slot's lowest
-    floors: np.ndarray  # per element row, the sum of the slots' lowest values
+    floors: np.ndarray  # per element row, minimum item and team value plus the all-element gem budget
     layers: np.ndarray
     prices: np.ndarray  # per element row, in halves per point, PRICED's five
-    removed: np.ndarray  # per item, the residue of its stats' negatives
-    add: np.ndarray  # residue + residue
+    previous: np.ndarray  # residue after removing one item
+    teams: np.ndarray  # root TeamBuff choices by residue and value
     lows: np.ndarray  # per level and stat, the least levels k.. add
     highs: np.ndarray
-
-    @property
-    def arrays(self) -> tuple[np.ndarray, ...]:
-        return (self.element_rows, self.values, self.floors, self.layers, self.prices, self.removed, self.add, self.lows, self.highs)
-
+    shifts: np.ndarray  # fixed team contribution over the minimum for each element row
 
 _GAINS = (STAT_GEM_GAIN_NORMAL, STAT_GEM_GAIN_NORMAL, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_FEVER)
 _RESIDUES = prod(_GAINS)
@@ -260,51 +257,15 @@ def _residue(stats):
     return residue
 
 
-@jit(nopython=True, cache=True)
-def _residues_of(rows):
-    out = np.empty(rows.shape[0], dtype=np.int64)
-    for i in range(rows.shape[0]):
-        out[i] = _residue(rows[i])
-    return out
+_DIGITS = np.array(np.unravel_index(np.arange(_RESIDUES), _GAINS))
 
 
-@jit(nopython=True, cache=True)
-def _residue_sums():
-    digits = np.empty((_RESIDUES, 5), dtype=np.int64)
-    for residue in range(_RESIDUES):
-        rest = residue
-        for d in range(4, -1, -1):
-            digits[residue, d] = rest % _GAINS[d]
-            rest //= _GAINS[d]
-    add = np.empty((_RESIDUES, _RESIDUES), dtype=np.int64)
-    for left in range(_RESIDUES):
-        for right in range(_RESIDUES):
-            add[left, right] = _residue(digits[left] + digits[right])
-    return add
+def _previous(rows: np.ndarray) -> np.ndarray:
+    """Subtract each item's five stat digits independently, wrapping at the corresponding gem gain."""
+    return np.ravel_multi_index(_DIGITS[:, :, None] - rows[:, :5].T[:, None, :], _GAINS, mode="wrap").astype(np.int32)
 
 
-@jit(nopython=True, cache=True)
-def _fill_layers(layers, values, residues, starts, add):
-    """Each layer from the one after it: every item of the level's slot over every sum of the levels after it."""
-    words = layers.shape[2]
-    levels = layers.shape[0] - 1
-    layers[levels, 0, 0] = 1
-    for level in range(levels - 1, -1, -1):
-        slot = min(level, starts.shape[0] - 2)
-        for i in range(starts[slot], starts[slot + 1]):
-            whole, part = values[i] >> 6, values[i] & 63
-            for source in range(_RESIDUES):
-                from_words = layers[level + 1, source]
-                to_words = layers[level, add[source, residues[i]]]
-                for w in range(words - whole):
-                    bits = from_words[w]
-                    if bits != 0:
-                        to_words[w + whole] |= bits << np.uint64(part)
-                        if part and w + whole + 1 < words:
-                            to_words[w + whole + 1] |= bits >> np.uint64(64 - part)
-
-
-def value_tables(space: LoadoutSpace) -> ValueTables:
+def value_tables(space: LoadoutSpace, fixed: np.ndarray) -> ValueTables:
     worth = 2 * space.gems[:, PRIMARY] + space.gems[:, SECONDARY]
     element_rows = np.asarray(list(dict.fromkeys((PRIMARY, SECONDARY if space.primary != space.secondary else PRIMARY, SECONDARY + 1))))
     prices = np.asarray([[2 * (worth[row] - worth[d]) // space.gems[d, d] for d in range(len(PRICED))] for row in element_rows])
@@ -325,12 +286,17 @@ def value_tables(space: LoadoutSpace) -> ValueTables:
         values[:, span] = raw[:, span] - lowest[:, None]
         floors += lowest
         tops += values[:, span].max(axis=1)
-    layers = np.zeros((len(element_rows), len(level_slots) + 1, _RESIDUES, int(tops.max()) // 64 + 1), dtype=np.uint64)
-    add = _residue_sums()
-    residues = _residues_of(items)
-    for e in range(len(element_rows)):
-        _fill_layers(layers[e], values[e], residues, starts, add)
-    return ValueTables(element_rows, values, floors, layers, prices, _residues_of(-items), add, lows, highs)
+    previous = _previous(items)
+    # An opening's fixed stats translate the root in both the sum and the residue.
+    shift = prices @ fixed[:, :5].T + 2 * (2 * fixed[:, PRIMARY] + fixed[:, SECONDARY])
+    minimum = shift.min(axis=1)
+    floors += minimum + 2 * GEM_BUDGET * worth[element_rows]
+    shift -= minimum[:, None]
+    offsets = np.empty((*shift.shape, _RESIDUES + 1), np.int32)
+    offsets[:, :, 0] = shift
+    offsets[:, :, 1:] = _previous(fixed).T
+    layers, teams = gpu_catalog(values, starts, previous, offsets, int(tops.max()) // 64 + 1)
+    return ValueTables(element_rows, values, floors, layers, prices, previous, teams, lows, highs, shift)
 
 
 @jit(nopython=True, cache=True)
@@ -340,32 +306,7 @@ def holds_bit(words, value):
 
 
 @jit(nopython=True, cache=True)
-def _openings(arrays, gems, points, query, out):
-    """The Perfect Points stats a target can open with at one element row: rows (stat, the value left in halves), into
-    out; returns how many. query: (final stats, their place 0 yours to change, base, Gear Power or negative, fixed row, the
-    first and last stat to try)."""
-    floor, first_layer, prices, element_row = arrays
-    target, base, power, fixed, first_stat, last_stat = query
-    fever_stats = 0
-    priced = -2 * GEM_BUDGET * (2 * gems[element_row, 5] + gems[element_row, 6]) - 2 * (2 * fixed[5] + fixed[6])
-    for d in range(1, 5):
-        fever_stats += target[d]
-        priced += prices[d] * (target[d] - fixed[d])
-    found = 0
-    for stat in range(first_stat, last_stat + 1):
-        elements = base - int(points[stat])
-        if power >= 0 and 5 * (stat + fever_stats) + 2 * elements != power:
-            continue
-        target[0] = stat
-        value = 2 * elements + priced + prices[0] * (stat - fixed[0]) - floor
-        if holds_bit(first_layer[_residue(target - fixed[:5])], value):
-            out[found, 0], out[found, 1] = stat, value
-            found += 1
-    return found
-
-
-@jit(nopython=True, cache=True)
-def shortfalls(items, starts, prices):
+def shortfalls(items, starts, prices, fixed, points):
     """What each item gives up at these prices against the bound (its slot's best, for a mini the third best), and the
     items of each slot in that order."""
     short = np.empty(items.shape[0])
@@ -379,7 +320,7 @@ def shortfalls(items, starts, prices):
         reference = ranked[ranked.shape[0] - (3 if slot == starts.shape[0] - 2 else 1)]
         short[first : starts[slot + 1]] = np.maximum(reference - values, 0.0)
         order[first : starts[slot + 1]] = first + np.argsort(-values)
-    return short, order
+    return short, order, _gift(fixed, prices[0]), points_conjugate(points, prices[0])[0]
 
 
 @jit(nopython=True, cache=True)
@@ -389,14 +330,14 @@ def _walk_exact(space, arrays, query, scratch, found, budget):
     it early). query: (final stats, fixed row, value left, shortfalls and their item order, least, most). A walk never enters a
     sum the layers do not hold and keeps every stat within what the slots left and the gems can still add."""
     items, starts, gems = space
-    values, removed, add, layers, lows, highs, element_row = arrays
+    values, previous, layers, lows, highs, element_row = arrays
     target, fixed, value, short, order, least, most = query
     positions, partial, left, mods, given, chosen = scratch
     levels = layers.shape[0] - 1
     mini_level = starts.shape[0] - 2
-    partial[0] = fixed
+    partial[0] = target - fixed[:5]
     left[0] = value
-    mods[0] = _residue(target - fixed[:5])
+    mods[0] = _residue(partial[0])
     given[0] = 0.0
     positions[0] = starts[0]
     tried = written = depth = 0
@@ -409,49 +350,48 @@ def _walk_exact(space, arrays, query, scratch, found, budget):
                 row[:levels] = chosen
                 spent = 0
                 for d in range(5):
-                    row[levels + d] = (target[d] - partial[depth, d]) // gems[d, d]
+                    row[levels + d] = partial[depth, d] // gems[d, d]
                     spent += row[levels + d]
                 row[levels + 5] = GEM_BUDGET - spent
                 row[levels + 6] = element_row
                 written += 1
             depth -= 1
             continue
-        at = positions[depth]
-        i = order[at] if at < starts[min(depth, mini_level) + 1] else -1
-        if i < 0 or given[depth] + short[i] > most:
-            if depth == 0:
+        end = starts[min(depth, mini_level) + 1]
+        remaining, residue, cost = left[depth], mods[depth], given[depth]
+        child = depth + 1
+        for at in range(positions[depth], end):
+            i = order[at]
+            if cost + short[i] > most:
+                break
+            tried += 1
+            if tried > budget:
+                return written, tried, False
+            rest = remaining - values[i]
+            after = previous[residue, i]
+            if rest < 0 or not (layers[child, after, rest >> 6] >> np.uint64(rest & 63)) & np.uint64(1):
+                continue
+            need = 0
+            for d in range(5):
+                room = partial[depth, d] - items[i, d]
+                if room < lows[child, d]:
+                    need = GEM_BUDGET + 1
+                    break
+                partial[child, d] = room
+                extra = room - highs[child, d]
+                if extra > 0:
+                    need += (extra + _GAINS[d] - 1) // _GAINS[d]
+            if need > GEM_BUDGET:
+                continue
+            positions[depth], chosen[depth] = at + 1, i
+            left[child], mods[child], given[child] = rest, after, cost + short[i]
+            positions[child] = starts[child] if child <= mini_level else at + 1
+            depth = child
+            break
+        if depth != child:
+            if not depth:
                 return written, tried, True
             depth -= 1
-            continue
-        positions[depth] = at + 1
-        tried += 1
-        if tried > budget:
-            return written, tried, False
-        rest = left[depth] - values[i]
-        residue_left = add[mods[depth], removed[i]]
-        if rest < 0 or not (layers[depth + 1, residue_left, rest >> 6] >> np.uint64(rest & 63)) & np.uint64(1):
-            continue
-        need = 0
-        for d in range(7):
-            partial[depth + 1, d] = partial[depth, d] + items[i, d]
-        for d in range(5):
-            room = target[d] - partial[depth + 1, d]
-            if room < lows[depth + 1, d]:
-                need = GEM_BUDGET + 1
-                break
-            if room > highs[depth + 1, d]:
-                need += (room - highs[depth + 1, d] + gems[d, d] - 1) // gems[d, d]
-        if need > GEM_BUDGET:
-            continue
-        left[depth + 1] = rest
-        mods[depth + 1] = residue_left
-        given[depth + 1] = given[depth] + short[i]
-        chosen[depth] = i
-        depth += 1
-        if depth <= mini_level:
-            positions[depth] = starts[depth]
-        elif depth < levels:
-            positions[depth] = at + 1
 
 
 @jit(nopython=True, cache=True)
@@ -475,13 +415,13 @@ def lowest_at(space, fixed, points, stats, prices, steps):
 
 
 @jit(nopython=True, cache=True)
-def _search_scratch(levels, stats, capacity):
+def _search_scratch(levels, capacity):
     """What a target's walks work in: its final stats, its openings, and _walk_exact's rows."""
     return (
-        np.zeros(5, dtype=np.int64), np.empty((stats, 2), dtype=np.int64),
+        np.zeros(5, dtype=np.int64),
         np.empty((capacity, 4), dtype=np.int64), np.empty(capacity),
         (
-            np.empty(levels + 1, dtype=np.int64), np.empty((levels + 1, 7), dtype=np.int64), np.empty(levels + 1, dtype=np.int64),
+            np.empty(levels + 1, dtype=np.int64), np.empty((levels + 1, 5), dtype=np.int64), np.empty(levels + 1, dtype=np.int64),
             np.empty(levels + 1, dtype=np.int64), np.empty(levels + 1), np.empty(levels, dtype=np.int64),
         ),
     )
@@ -491,11 +431,10 @@ def _search_scratch(levels, stats, capacity):
 def _target_loadouts(space, tables, fixed, points, vertices, query, scratch, found):
     """Walk the feasible openings in widening bands of item shortfall. An infinite first band
     searches all openings in order. A truncated walk spends the rest of the target budget."""
-    gems = space[2]
-    element_rows, values, floors, layers, table_prices, removed, add, lows, highs = tables
-    vertex_values, vertex_prices, shortfalls_by_vertex, orders = vertices
-    target, power, step, allowed = query
-    final, openings, saved_ints, saved_rooms, walk = scratch
+    element_rows, values, floors, layers, table_prices, previous, teams, lows, highs, shifts = tables
+    vertex_values, vertex_prices, shortfalls_by_vertex, orders, gifts, maxima = vertices
+    target, step, allowed = query
+    final, saved_ints, saved_rooms, walk = scratch
     base = target[5]
     prices = vertex_prices[target[6]]
     bound = vertex_values[target[6]]
@@ -503,29 +442,36 @@ def _target_loadouts(space, tables, fixed, points, vertices, query, scratch, fou
         final[d] = target[d]
         bound -= prices[d] * target[d]
     first_stat, last_stat = (0, points.shape[0] - 1) if target[7] < 0 else (target[7], target[7])
-    gift = _gift(fixed, prices[0])
-    best_points = points_conjugate(points, prices[0])[0]
+    gift, best_points = gifts[target[6]], maxima[target[6]]
     n_open = 0
     reach = -1.0
-    for e in range(element_rows.shape[0]):
-        arrays = (floors[e], layers[e, 0], table_prices[e], element_rows[e])
-        for f in range(fixed.shape[0]):
-            slack = bound - gift + 2.0 * fixed[f, 5] + fixed[f, 6] + prices[0] * fixed[f, 0] - base
-            if slack < 0.0:
-                continue
-            count = _openings(arrays, gems, points, (final, base, power, fixed[f], first_stat, last_stat), openings)
-            for k in range(count):
-                stat, value = openings[k, 0], openings[k, 1]
-                room = slack - best_points + points[stat] - prices[0] * stat
-                if room < 0.0:
-                    continue
-                reach = max(reach, room)
-                row = saved_ints[n_open]
-                row[0], row[1], row[2], row[3] = e, f, stat, value
-                saved_rooms[n_open] = room
-                n_open += 1
+    for e in range(len(element_rows)):
+        start = 2 * base - floors[e]
+        for d in range(1, 5):
+            start += table_prices[e, d] * final[d]
+        for stat in range(first_stat, last_stat + 1):
+            final[0] = stat
+            value = start + table_prices[e, 0] * stat - 2 * int(points[stat])
+            if 0 <= value < teams.shape[2]:
+                mask = teams[e, _residue(final), value]
+                while mask:
+                    f = np.int64(trailing_zeros(mask))
+                    mask &= mask - np.uint32(1)
+                    slack = bound - gift + 2.0 * fixed[f, 5] + fixed[f, 6] + prices[0] * fixed[f, 0] - base
+                    room = slack - best_points + points[stat] - prices[0] * stat
+                    if slack >= 0 and room >= 0:
+                        saved_ints[n_open] = (e, f, stat, value - shifts[e, f])
+                        saved_rooms[n_open] = room
+                        reach = max(reach, room)
+                        n_open += 1
     if not n_open:
         return 0, 0, False
+    if first_stat != last_stat:
+        # Keep enumeration order under the item budget: element, team, then Perfect Points.
+        order_key = (saved_ints[:n_open, 0] * len(fixed) + saved_ints[:n_open, 1]) * len(points) + saved_ints[:n_open, 2]
+        perm = np.argsort(order_key)
+        saved_ints[:n_open] = saved_ints[perm]
+        saved_rooms[:n_open] = saved_rooms[perm]
     short, order = shortfalls_by_vertex[target[6]], orders[target[6]]
     least, most = -1.0, step
     written = tried = 0
@@ -535,7 +481,7 @@ def _target_loadouts(space, tables, fixed, points, vertices, query, scratch, fou
             if room <= least:
                 continue
             e, f, stat, value = saved_ints[idx]
-            arrays = values[e], removed, add, layers[e], lows, highs, element_rows[e]
+            arrays = values[e], previous, layers[e], lows, highs, element_rows[e]
             final[0] = stat
             bounds = final, fixed[f], value, short, order, least, min(room, most)
             rows, used, done = _walk_exact(space, arrays, bounds, walk, found[written:], allowed - tried)
@@ -555,18 +501,18 @@ def search_targets(space, tables, fixed, points, vertices, query, found):
     Each result holds nine items, seven gem values, the target index and the fixed row."""
     targets, power, budget, per_target, setup, per_line, step = query
     capacity = len(tables[0]) * len(fixed) * (len(points) if power < 0 else 1)
-    scratch = _search_scratch(tables[3].shape[1] - 1, len(points), capacity)
+    scratch = _search_scratch(tables[3].shape[1] - 1, capacity)
     minimum_pp = tables[7][0, 0] + fixed[:, 0].min()
     work = written = held = 0
     complete = True
     for t, target in enumerate(targets):
         if held * per_line >= len(found) or work > budget:
             return written, t, False
-        # Even with no point gems, three maxed minis and full gear have a minimum Perfect Points total.
-        if 0 <= target[7] < minimum_pp:
+        # A full build has a minimum Perfect Points total even before gems.
+        if power >= 0 and (target[7] < minimum_pp or 5 * (target[7] + target[1:5].sum()) + 2 * (target[5] - int(points[target[7]])) != power):
             continue
         batch = found[written : written + per_line]
-        rows, tried, opened = _target_loadouts(space, tables, fixed, points, vertices, (target, power, step, per_target), scratch, batch)
+        rows, tried, opened = _target_loadouts(space, tables, fixed, points, vertices, (target, step, per_target), scratch, batch)
         batch[:rows, 16] = t
         written += rows
         complete = complete and tried <= per_target

@@ -162,15 +162,14 @@ class ReverseSong:
     @cached_property
     def vertices(self) -> tuple[np.ndarray, ...]:
         """Each vertex prices the same catalog for every line and every search of this song."""
-        pairs = (loadouts.shortfalls(self.space.items, self.space.starts, price) for price in self.vertex_prices)
-        short, order = zip(*pairs)
-        return self.vertex_values, self.vertex_prices, np.stack(short), np.stack(order)
+        rows = (loadouts.shortfalls(self.space.items, self.space.starts, price, self.fixed_rows, self.gpu.points) for price in self.vertex_prices)
+        return self.vertex_values, self.vertex_prices, *map(np.stack, zip(*rows))
 
     def search(self, targets: np.ndarray, power: int, budget: int, limit: int, per_line: int, step: float) -> tuple[np.ndarray, int, bool]:
         found = np.empty((limit * per_line, 18), dtype=np.int64)
         space = self.space.items, self.space.starts, self.space.gems
         query = targets, power, budget, _ITEMS_PER_TARGET, _ITEMS_PER_SETUP, per_line, step
-        done, reached, complete = loadouts.search_targets(space, self.tables.arrays, self.fixed_rows, self.gpu.points, self.vertices, query, found)
+        done, reached, complete = loadouts.search_targets(space, tuple(self.tables), self.fixed_rows, self.gpu.points, self.vertices, query, found)
         return found[:done], reached, complete
 
     def loadout_gaps(self, found: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -231,7 +230,7 @@ def prepare_song(chart: Chart, catalog: Catalog, curves: StatCurves) -> ReverseS
     return ReverseSong(
         chart, curves, dict(catalog.gears),
         {mini.name: mini for mini in song_minis(catalog.minis.values(), chart.name, chart.primary, chart.secondary)}, dict(catalog.minis),
-        space, tuple(fixed), fixed_rows, loadouts.value_tables(space), partial_space(catalog, space, fixed_rows, chart.name),
+        space, tuple(fixed), fixed_rows, loadouts.value_tables(space, fixed_rows), partial_space(catalog, space, fixed_rows, chart.name),
         values, prices, top, shapes, chart_fever, chart_head, factors(empty_stats(), curves, chart.primary, chart.secondary),
         SongTables(combo, curves.combo_ramp, fever, points, values, prices[:, 1:3], *notes, chart.primary == chart.secondary),
         {(0, 0): surfaces},
@@ -664,6 +663,10 @@ def _sets_of(play: PlayInfo, song: ReverseSong, greats: int, limit: int) -> tupl
             best[:, 16] = t
             ranked = _ranked_sets(song, lines, t, cost, best, song.loadout_gaps(best)[0], _SHORTFALL_COST)
             named[t] = list(islice(ranked, _SETS_PER_LINE)) or [first, *matches]
+            if not greats and power > 0:
+                # A low-cost full build supports its stat line. Count the strongest witness once,
+                # independent of how many interchangeable sets the bounded search happened to list.
+                cost -= lines.max_level_weight * max(0.0, 25.0 - min(row.cost for row in named[t])) / 4.0
         listed[t] = cost
         if len(listed) >= limit:
             break
