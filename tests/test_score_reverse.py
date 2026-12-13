@@ -363,13 +363,18 @@ def test_a_partly_upgraded_players_row_names_a_partly_upgraded_set(song):
     played = play(song.chart, player.stats, player.perfect_time, Plan(np.zeros(song.chart.total_notes)), clock)
     reply = reverse_score(play_info(played, gear_power(player.stats, song.chart), "Compete"), song)
     guessed = next(row for row in reply.sets if row.mini_states)
-    assert sum(guessed.gems.values()) <= 90
+    _check_partial_replay(song.chart, catalog, guessed, played.score, clock)
+
+
+def _check_partial_replay(chart, catalog, guessed, score, clock):
+    assert len(guessed.mini_states) == len(set(guessed.minis)) == len(guessed.minis)
+    assert sum(guessed.gems.values()) <= 15 * len(guessed.gear)
     assert all(1 <= rank <= 4 and 1 <= level <= 20 + 10 * (rank - 1) and 0 <= ascension <= 10 for rank, level, ascension in guessed.mini_states)
-    hits = np.zeros(song.chart.total_notes)
+    hits = np.zeros(chart.total_notes)
     for note, delta in guessed.hits.items():
         hits[note] = delta
-    replayed = play(song.chart, guessed.stats, perfect_time_of(guessed.gear, catalog.gears), Plan(hits), clock)
-    assert replayed.score == played.score
+    replayed = play(chart, guessed.stats, perfect_time_of(guessed.gear, catalog.gears), Plan(hits), clock)
+    assert replayed.score == score
 
 
 def test_a_lines_sets_come_likeliest_first(song):
@@ -544,3 +549,36 @@ def test_score_only_keeps_the_search_order_for_lines_with_no_banded_results():
     reply = reverse_score(PlayInfo(6_923_256), song)
     assert reply.sets
     assert [(row.cost, row.gem_gap) for row in reply.sets] == sorted((row.cost, row.gem_gap) for row in reply.sets)
+
+
+def test_partial_loadouts_have_room_for_their_gems():
+    """Dev simulator, seed 20261106. A partial set must fit its gems on the gear it actually wears."""
+    chart = load_chart(paths().chart_dir("Hard") / "Chartreuse Green (Hard) by t+pazolite.txt")
+    prepared = prepare_song(chart, load_catalog(paths().game_export), stat_curves())
+    info = PlayInfo(28_693_397, 99.88, 1_218_597, 23.55, 3570)
+    reply = reverse_score(info, prepared)
+    assert reply.sets
+    for row in reply.sets:
+        assert sum(row.gems.values()) <= 15 * len(row.gear)
+        assert gear_power(row.stats, chart) == info.gear_power
+
+
+@pytest.mark.parametrize(
+    ("difficulty", "filename", "info", "mini_count"),
+    [
+        ("Hard", "Part of History (Hard) by Tobu.txt", PlayInfo(1_508_363, 100.0, 486_897, 3.10, 542), 0),
+        ("Normal", "Report 4 New World by coda.txt", PlayInfo(904_610, 100.0, 439_297, 2.06, 322), 1),
+        ("Hard", "Chartreuse Green (Hard) by t+pazolite.txt", PlayInfo(2_932_862, 100.0, 1_219_297, 2.41, 496), 2),
+    ],
+)
+def test_partial_loadouts_replay_with_empty_mini_slots(difficulty, filename, info, mini_count):
+    """Dev rows covering all three partial mini counts. Each suggested build has to play its own score."""
+    chart = load_chart(paths().chart_dir(difficulty) / filename)
+    catalog = load_catalog(paths().game_export)
+    reply = reverse_score(info, prepare_song(chart, catalog, stat_curves()))
+    matches = [found for found in reply.sets if len(found.minis) == mini_count]
+    assert matches
+    clock = np.arange(-1000.0, float(chart.timestamps[-1]) * 1000.0 + 2000.0, 1.0)
+    for row in matches:
+        assert gear_power(row.stats, chart) == info.gear_power
+        _check_partial_replay(chart, catalog, row, info.score, clock)

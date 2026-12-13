@@ -1,33 +1,29 @@
-"""A partly upgraded set for a stat line no max-level set reaches: the best guess at what a player wears.
+"""Index the two halves of a partial build by the stat remainders ++ gems cannot change.
 
-One row leaves many partly upgraded sets on a line and nothing public tells them apart. The search tries minis and gear in the
-order a player gets along (the song's best minis by color at the highest ranks, then its best gear by color; a last pass from the
-weakest up, a starting player's), and every choice of them settles the rest: Combo and Fever stats from ++ gems (a deficit the
-gem's gain divides), Perfect Points from ascension and then ++ gems, elements from mini levels and element gems on one of the
-song's colors, all within the 90 gems. Of the first _FITS exact fits it keeps the one furthest along: mini ranks and levels over
-their caps, gems over the budget. Gems are the ++ kinds the Gear Calculator places; a mini's rank, level and ascension follow
-PetUtils (gamedata.worn_mini_stats).
-
-Cost: O(T (B + G R g)) for T mini triples at their ranks, B the bit set of their level sums (3 x 50 shifts of ~50 words), G gear
-combinations of the shortlist, R TeamBuff rows and g element gem counts; _FITS fits or the work budget end a pass.
+For each choice of zero to three ranked minis, join only complementary triples. Empty slots
+supply neither stats nor gem capacity. Suffix bitsets recover actual mini levels for a fit.
+With N choices per slot the join takes O(N^3 + K) per rank choice for K bucket matches
+(up to N^6), with O(N^3) index space. The search stops at its work or exact-fit limit.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations, product
 
 import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.data.game_export import Catalog
-from gear_optimizer.gamedata import MINI_FIRST_CAP, MINI_LEVEL_STEP, MINI_RANKS, ascension_element_bonus, mini_level_cap
+from gear_optimizer.gamedata import ASCENSION_LEVEL, ASCENSION_PERFECT_POINTS, MINI_FIRST_CAP, MINI_LEVEL_STEP, MINI_RANKS, ascension_element_bonus, mini_level_cap
 from gear_optimizer.rules import GEM_BUDGET
 
-from .loadouts import GEAR_SLOTS, PRIMARY, SECONDARY, LoadoutSpace
+from .loadouts import GEAR_SLOTS, PRIMARY, SECONDARY, LoadoutSpace, holds_bit
 
 _LEVELS = mini_level_cap(MINI_RANKS)
-_ASCENSIONS = 11
-_ASCENSION_POINTS = 2
+_ASCENSIONS = ASCENSION_LEVEL + 1
+_ASCENSION_POINTS = ASCENSION_PERFECT_POINTS // ASCENSION_LEVEL
+_SOCKETS = GEM_BUDGET // len(GEAR_SLOTS)
 _SUM_WORDS = 48  # level sums of three minis' elements fit 3,072 points
 # Shortlists (minis, gear items per slot, from the weakest up), widest last, and the exact fits a pass weighs.
 _WIDTHS = ((8, 3, 0), (16, 6, 0), (16, 6, 1))
@@ -43,12 +39,9 @@ GEMS, ELEMENT_GEMS, ELEMENT_ROW, FIXED = slice(_GEMS, _ELEMENT_GEMS), _ELEMENT_G
 
 @dataclass(frozen=True, slots=True, eq=False)
 class PartialSpace:
-    """A song's items as the guess reads them. gear: rows (Perfect Points, CM, FM, FT, FF, primary, secondary), per slot
-    gear_starts, best color first; per mini (best color first): its max Combo and Fever stats, its 2 x primary + secondary at
-    each level 1..50 (column 0 unused), and at each ascension its elemental bonus as a song target; TeamBuff rows; the gems."""
+    """Per-song gear joins, mini stats by rank, element contributions by level and ascension, buffs and gems."""
 
-    gear: np.ndarray
-    gear_starts: np.ndarray
+    joins: tuple[tuple[np.ndarray, ...], ...]
     names: tuple[str, ...]
     mini_names: tuple[str, ...]
     mini_perf: np.ndarray
@@ -58,13 +51,35 @@ class PartialSpace:
     gems: np.ndarray
 
 
+def _join(space: LoadoutSpace, width: tuple[int, int, int]) -> tuple:
+    count, size, weakest = width
+    # Triple columns: five stats, weighted color, socket count, then the three catalog indices.
+    slots = []
+    for start, end in zip(space.starts[:6], space.starts[1:7]):
+        choices = range(start, end)
+        slots.append([*(choices[::-1] if weakest else choices)[:size], -1])
+
+    def triples(group):
+        ids = np.asarray(list(product(*group)), dtype=np.int64)
+        stats = np.where((ids >= 0)[:, :, None], space.items[ids], 0).sum(axis=1)
+        stats[:, PRIMARY] = 2 * stats[:, PRIMARY] + stats[:, SECONDARY]
+        stats[:, SECONDARY] = (ids >= 0).sum(axis=1) * _SOCKETS
+        return np.column_stack((stats, ids))
+
+    left, right = triples(slots[:3]), triples(slots[3:])
+    gains = space.gems.diagonal()[1:5]
+    keys = np.ravel_multi_index(tuple((right[:, 1:5] % gains).T), tuple(gains))
+    starts = np.r_[0, np.bincount(keys, minlength=int(gains.prod())).cumsum()]
+    pool = range(len(space.names) - space.starts[6])
+    pool = (pool[::-1] if weakest else pool)[:count]
+    minis = [(*ids, *([-1] * (3 - n)), n) for n in range(3, -1, -1) for ids in combinations(pool, n)]
+    return left, right[keys.argsort(kind="stable")], starts, np.asarray(minis, dtype=np.int64)
+
+
 def partial_space(catalog: Catalog, space: LoadoutSpace, fixed_rows: np.ndarray, song_name: str) -> PartialSpace:
     gear_end = int(space.starts[len(GEAR_SLOTS)])
     mini_names = space.names[gear_end:]
     primary, secondary = space.primary, space.secondary
-
-    def scored(p: int, s: int) -> int:  # what the base value counts: 2 x primary + secondary, 3 x a one-color song's
-        return 3 * p if primary == secondary else 2 * p + s
 
     perf = np.zeros((len(mini_names), 4), dtype=np.int64)
     elements = np.zeros((len(mini_names), _LEVELS + 1), dtype=np.int64)
@@ -75,221 +90,173 @@ def partial_space(catalog: Catalog, space: LoadoutSpace, fixed_rows: np.ndarray,
         first, second = mini.level1_elements.get(primary, 0), mini.level1_elements.get(secondary, 0)
         for level in range(1, _LEVELS + 1):
             line = 1.0 + (level - 1) * 4.0 / 49.0
-            elements[m, level] = scored(int(np.floor(first * line)), int(np.floor(second * line)))
+            elements[m, level] = 2 * int(first * line) + int(second * line)
         if song_name in mini.song_targets:
             for a in range(_ASCENSIONS):
                 bonus = ascension_element_bonus(mini, primary, secondary, a)
-                ascension[m, a] = scored(bonus.get(primary, 0), bonus.get(secondary, 0))
-    return PartialSpace(space.items[:gear_end], space.starts[: len(GEAR_SLOTS) + 1], space.names, mini_names, perf, elements, ascension, fixed_rows, space.gems)
+                ascension[m, a] = 2 * bonus.get(primary, 0) + bonus.get(secondary, 0)
+    return PartialSpace(tuple(_join(space, width) for width in _WIDTHS), space.names, mini_names, perf, elements, ascension, fixed_rows, space.gems)
 
 
 @jit(nopython=True, cache=True)
-def _level_sums(elements, minis, caps, scratch, out):
-    """Into out, as a bit set, every sum of the three minis' element values at levels 1..their caps. scratch: two rows of out's
-    size."""
-    shifted, merged = scratch
-    out[:] = 0
-    out[0] = 1
-    for k in range(3):
-        merged[:] = 0
-        for level in range(1, caps[k] + 1):
-            value = elements[minis[k], level]
+def _level_sums(elements, minis, caps, bits):
+    """Row m holds all element totals attainable with minis m onward, including the empty suffix."""
+    n = len(minis)
+    bits[:] = 0
+    bits[n, 0] = 1
+    for m in range(n - 1, -1, -1):
+        for level in range(1, caps[m] + 1):
+            value = elements[minis[m], level]
             whole, part = value >> 6, value & 63
-            shifted[:] = 0
-            for w in range(out.shape[0] - whole):
-                bits = out[w]
-                if bits != 0:
-                    shifted[w + whole] |= bits << np.uint64(part)
-                    if part and w + whole + 1 < out.shape[0]:
-                        shifted[w + whole + 1] |= bits >> np.uint64(64 - part)
-            merged |= shifted
-        out[:] = merged
+            for w in range(_SUM_WORDS - whole):
+                word = bits[m + 1, w]
+                if word:
+                    bits[m, w + whole] |= word << np.uint64(part)
+                    if part and w + whole + 1 < _SUM_WORDS:
+                        bits[m, w + whole + 1] |= word >> np.uint64(64 - part)
 
 
 @jit(nopython=True, cache=True)
-def _holds_bit(words, value):
-    return (
-        value >= 0
-        and (value >> 6) < words.shape[0]
-        and bool((words[value >> 6] >> np.uint64(value & 63)) & np.uint64(1))
-    )
-
-
-@jit(nopython=True, cache=True)
-def _levels_for(elements, minis, caps, need, out):
-    """Levels, highest first, whose element values sum to need, into out; whether there are."""
-    m0, m1, m2 = minis[0], minis[1], minis[2]
-    min1, min2 = elements[m1, 1], elements[m2, 1]
-    max1, max2 = elements[m1, caps[1]], elements[m2, caps[2]]
-    if need < elements[m0, 1] + min1 + min2 or need > elements[m0, caps[0]] + max1 + max2:
-        return False
-    for first in range(caps[0], 0, -1):
-        rem1 = need - elements[m0, first]
-        if rem1 > max1 + max2:
-            break
-        if rem1 < min1 + min2:
-            continue
-        for second in range(caps[1], 0, -1):
-            rest = rem1 - elements[m1, second]
-            if rest > max2:
-                break
-            if rest < min2:
-                continue
-            for third in range(caps[2], 0, -1):
-                value = elements[m2, third]
-                if value == rest:
-                    out[0], out[1], out[2] = first, second, third
-                    return True
-                if value < rest:
-                    break
-    return False
-
-
-@jit(nopython=True, cache=True)
-def _guess(space, target, widths, budget, out):
-    """Of the first _FITS exact fits (module docstring) of target (Perfect Points, CM, FM, FT, FF, 2 x primary + secondary), the
-    one furthest along into out (the guess row); widths: (minis, gear items per slot, 1 from the weakest up). Returns (whether
-    one fits, gear combinations visited); budget bounds the second."""
-    gear, gear_starts, mini_perf, mini_elements, mini_ascension, fixed, gems = space
-    mini_count, per_slot, weakest = widths
-    mini_count = min(mini_count, mini_perf.shape[0])
-    gains = np.array([gems[d, d] for d in range(5)])
-    gem_value = 2 * gems[:, PRIMARY] + gems[:, SECONDARY]
-    bits = np.empty(_SUM_WORDS, dtype=np.uint64)
-    shifts = (np.empty(_SUM_WORDS, dtype=np.uint64), np.empty(_SUM_WORDS, dtype=np.uint64))
-    minis, ranks, caps, levels = np.empty(3, dtype=np.int64), np.empty(3, dtype=np.int64), np.empty(3, dtype=np.int64), np.empty(3, dtype=np.int64)
-    room = np.empty(4, dtype=np.int64)
-    chosen = np.empty(6, dtype=np.int64)
-    position = np.empty(6, dtype=np.int64)
-    sums = np.zeros((7, 6), dtype=np.int64)  # per depth: Perfect Points, CM, FM, FT, FF, elements of the gear so far
-    trial = np.zeros_like(out)
-    # Built once: a tuple of arrays made per gear combination costs more than testing the combination.
-    gems_of, minis_of = (gains, gem_value), (minis, ranks, caps, levels, bits, mini_elements)
+def _settled(target, sums, remaining, gems, fixed, bonuses, group, out):
+    """Settle the matched gear's remaining points and color with ascension, gem slots and levels."""
+    gains, colors = gems
+    minis, ranks, caps, bits, elements, levels, ascensions = group
     best = -1.0
-    work = fits = 0
-    for i in range(mini_count):
-        for j in range(i + 1, mini_count):
-            for k in range(j + 1, mini_count):
-                last_mini = mini_perf.shape[0] - 1
-                minis[0], minis[1], minis[2] = (last_mini - i, last_mini - j, last_mini - k) if weakest else (i, j, k)
-                for code in range(MINI_RANKS**3):
-                    ranks[0], ranks[1], ranks[2] = MINI_RANKS - code // 16, MINI_RANKS - (code // 4) % 4, MINI_RANKS - code % 4
-                    under = True
-                    for d in range(4):
-                        room[d] = target[1 + d]
-                        for m in range(3):
-                            room[d] -= mini_perf[minis[m], d] // MINI_RANKS * ranks[m]
-                        under = under and room[d] >= 0
-                    if not under:
-                        continue
-                    for m in range(3):
-                        caps[m] = MINI_FIRST_CAP + MINI_LEVEL_STEP * (ranks[m] - 1)  # gamedata.mini_level_cap
-                    _level_sums(mini_elements, minis, caps, shifts, bits)
-                    # The gear, slot by slot, best color first, within what the minis leave; a slot's last choice is empty.
-                    depth = 0
-                    position[0] = 0
-                    while depth >= 0:
-                        if depth == 6:
-                            work += 1
-                            if work > budget:
-                                return best >= 0.0, work
-                            progress = _settled(target, sums, room, gems_of, fixed, mini_ascension, minis_of, trial)
-                            if progress >= 0.0:
-                                fits += 1
-                                if progress > best:
-                                    best = progress
-                                    out[:] = trial
-                                    out[:_MINIS] = chosen
-                                    out[_MINIS:_RANKS] = minis
-                                    out[_RANKS:_LEVEL] = ranks
-                                if fits >= _FITS:
-                                    return True, work
-                            depth -= 1
-                            continue
-                        step = position[depth]
-                        last = min(per_slot, gear_starts[depth + 1] - gear_starts[depth])
-                        if step > last:
-                            depth -= 1
-                            continue
-                        position[depth] = step + 1
-                        at = -1 if step == last else (gear_starts[depth + 1] - 1 - step if weakest else gear_starts[depth] + step)
-                        over = False
-                        sums[depth + 1] = sums[depth]
-                        if at >= 0:
-                            for d in range(5):
-                                sums[depth + 1, d] += gear[at, d]
-                                over = over or (d > 0 and sums[depth + 1, d] > room[d - 1])
-                            sums[depth + 1, 5] += 2 * gear[at, PRIMARY] + gear[at, SECONDARY]
-                        if over:
-                            continue
-                        chosen[depth] = at
-                        depth += 1
-                        if depth < 6:
-                            position[depth] = 0
-    return best >= 0.0, work
-
-
-@jit(nopython=True, cache=True)
-def _settled(target, sums, room, gems_of, fixed, mini_ascension, minis_of, out):
-    """Gems, ascension, levels and TeamBuff for a choice of gear and minis: of those that fit, the one furthest along into out's
-    _LEVEL.. columns, and its progress, -1 when none fits. sums[6]: the gear's sums (Perfect Points, CM, FM, FT, FF, elements);
-    room: what the gear and gems may add to CM, FM, FT, FF past the minis; gems_of: (each stat gem's gain, each gem row's
-    2 x primary + secondary)."""
-    gains, gem_value = gems_of
-    minis, ranks, caps, levels, bits, mini_elements = minis_of
-    best = -1.0
-    stat_gems = 0
-    elements = sums[6, 5]
-    for d in range(4):
-        deficit = room[d] - sums[6, 1 + d]
-        if deficit % gains[1 + d]:
+    slots = sums[6]
+    color = sums[5]
+    for d in range(1, 5):
+        deficit = remaining[d - 1] - sums[d]
+        if deficit < 0:
             return best
-        out[_GEMS + 1 + d] = deficit // gains[1 + d]
-        stat_gems += out[_GEMS + 1 + d]
-        elements += out[_GEMS + 1 + d] * gem_value[1 + d]
-    if stat_gems > GEM_BUDGET:
+        count = deficit // gains[d]
+        out[_GEMS + d] = count
+        slots -= count
+        color += count * colors[d]
+    if slots < 0:
         return best
-    for f in range(fixed.shape[0]):
-        points = target[0] - fixed[f, 0] - sums[6, 0]
+    highest = slots * colors[PRIMARY]
+    for m in range(len(minis)):
+        highest += elements[minis[m], caps[m]]
+    for f in range(len(fixed)):
+        points = target[0] - fixed[f, 0] - sums[0]
         if points < 0 or points % _ASCENSION_POINTS:
             continue
-        ascended = min(points // _ASCENSION_POINTS, 3 * (_ASCENSIONS - 1))
-        rest = points - ascended * _ASCENSION_POINTS
-        point_gems = rest // gains[0]
-        if point_gems * gains[0] != rest or stat_gems + point_gems > GEM_BUDGET:
+        ascended = min(points // _ASCENSION_POINTS, len(minis) * ASCENSION_LEVEL)
+        point_gems = (points - ascended * _ASCENSION_POINTS) // gains[0]
+        if point_gems > slots:
             continue
-        top = _ASCENSIONS - 1
-        ascensions = (min(top, ascended), min(top, max(0, ascended - top)), max(0, ascended - 2 * top))
-        given = elements + 2 * fixed[f, PRIMARY] + fixed[f, SECONDARY] + point_gems * gem_value[0]
-        for m in range(3):
-            given += mini_ascension[minis[m], ascensions[m]]
-        # Element gems on a color the song does not score would add nothing: slots left empty do the same.
-        for count in range(GEM_BUDGET - stat_gems - point_gems, -1, -1):
-            for row in range(5, gem_value.shape[0]):
-                if gem_value[row] == 0 or (count == 0 and row > 5):
+        need = target[5] - color - 2 * fixed[f, PRIMARY] - fixed[f, SECONDARY] - point_gems * colors[0]
+        for m in range(len(minis)):
+            ascensions[m] = min(ASCENSION_LEVEL, max(0, ascended - m * ASCENSION_LEVEL))
+            need -= bonuses[minis[m], ascensions[m]]
+        if need + point_gems * colors[PRIMARY] > highest:
+            continue
+        for row in (PRIMARY, SECONDARY):
+            if row == SECONDARY and colors[row] == colors[PRIMARY]:
+                continue
+            for count in range(min(slots - point_gems, need // colors[row]), -1, -1):
+                rest = need - count * colors[row]
+                if not holds_bit(bits[0], rest):
                     continue
-                need = target[5] - given - count * gem_value[row]
-                if _holds_bit(bits, need) and _levels_for(mini_elements, minis, caps, need, levels):
-                    progress = (stat_gems + point_gems + count) / GEM_BUDGET
-                    for m in range(3):
-                        progress += levels[m] / caps[m] + ranks[m] / MINI_RANKS
-                    if progress > best:
-                        best = progress
-                        out[_LEVEL:_ASCENSION] = levels
-                        out[_ASCENSION], out[_ASCENSION + 1], out[_ASCENSION + 2] = ascensions
-                        out[_GEMS], out[_ELEMENT_GEMS], out[_ELEMENT_ROW], out[_FIXED] = point_gems, count, row, f
+                progress = (sums[6] - slots + point_gems + count) / GEM_BUDGET
+                for m in range(len(minis)):
+                    for level in range(caps[m], 0, -1):
+                        value = elements[minis[m], level]
+                        if holds_bit(bits[m + 1], rest - value):
+                            levels[m] = level
+                            rest -= value
+                            progress += level / caps[m] + ranks[m] / MINI_RANKS
+                            break
+                if progress > best:
+                    best = progress
+                    out[_GEMS], out[_ELEMENT_GEMS], out[_ELEMENT_ROW], out[_FIXED] = point_gems, count, row, f
+                    out[_LEVEL:_LEVEL + len(minis)] = levels[:len(minis)]
+                    out[_ASCENSION:_ASCENSION + len(minis)] = ascensions[:len(minis)]
     return best
 
 
+@jit(nopython=True, cache=True)
+def _guess(space, target, join, budget, out):
+    perf, elements, bonuses, fixed, gems = space
+    left, right, starts, choices = join
+    gains = np.array([gems[d, d] for d in range(5)])
+    gem_data = gains, 2 * gems[:, PRIMARY] + gems[:, SECONDARY]
+    bits = np.empty((4, _SUM_WORDS), dtype=np.uint64)
+    ranks, caps = np.empty(3, dtype=np.int64), np.empty(3, dtype=np.int64)
+    levels, ascensions = np.empty_like(ranks), np.empty_like(ranks)
+    remaining, sums = np.empty(4, dtype=np.int64), np.empty(7, dtype=np.int64)
+    trial = np.zeros_like(out)
+    buff = (2 * fixed[:, PRIMARY] + fixed[:, SECONDARY]).max()
+    best = -1.0
+    work = fits = 0
+    for choice in choices:
+        n = choice[3]
+        minis = choice[:n]
+        group = minis, ranks, caps, bits, elements, levels, ascensions
+        for code in range(MINI_RANKS**n):
+            remaining[:] = target[1:5]
+            digit = code
+            for m in range(n - 1, -1, -1):
+                ranks[m] = MINI_RANKS - digit % MINI_RANKS
+                digit //= MINI_RANKS
+                caps[m] = MINI_FIRST_CAP + MINI_LEVEL_STEP * (ranks[m] - 1)
+                for d in range(4):
+                    remaining[d] -= perf[minis[m], d] // MINI_RANKS * ranks[m]
+            if remaining.min() < 0:
+                continue
+            # Even the highest levels, buff and ascensions must leave enough gem slots for the missing color.
+            color_needed = target[5] - buff
+            for m in range(n):
+                color_needed -= elements[minis[m], caps[m]] + bonuses[minis[m]].max()
+            ready = False
+            for a in left:
+                work += 1
+                if work > budget:
+                    return best >= 0, budget
+                key = 0
+                for d in range(1, 5):
+                    delta = remaining[d - 1] - a[d]
+                    if delta < 0:
+                        break
+                    key = key * gains[d] + delta % gains[d]
+                else:
+                    for j in range(starts[key], starts[key + 1]):
+                        if work >= budget:
+                            return best >= 0, budget
+                        work += 1
+                        b = right[j]
+                        if a[5] + b[5] + (a[6] + b[6]) * gem_data[1][PRIMARY] < color_needed:
+                            continue
+                        for d in range(7):
+                            sums[d] = a[d] + b[d]
+                        if not ready:
+                            _level_sums(elements, minis, caps, bits)
+                            ready = True
+                        progress = _settled(target, sums, remaining, gem_data, fixed, bonuses, group, trial)
+                        if progress < 0:
+                            continue
+                        fits += 1
+                        if progress > best:
+                            best = progress
+                            out[:] = trial
+                            out[:3], out[3:6] = a[7:], b[7:]
+                            out[_MINIS:_RANKS] = choice[:3]
+                            out[_RANKS:_RANKS + n] = ranks[:n]
+                        if fits >= _FITS:
+                            return True, work
+    return best >= 0, work
+
+
 def guess_set(space: PartialSpace, target: np.ndarray, budget: int) -> tuple[np.ndarray | None, int]:
-    """The guess for target (Perfect Points, CM, FM, FT, FF, 2 x primary + secondary) as a row (GEAR, MINIS, ... FIXED), the
-    shortlists widening while none fits, None when none does; and the gear combinations visited, within `budget` (~1 us each)."""
-    arrays = (space.gear, space.gear_starts, space.mini_perf, space.mini_elements, space.mini_ascension, space.fixed, space.gems)
+    """Return a witness for (PP, CM, FM, FT, FF, weighted color) and the number of probes and pairs examined."""
+    arrays = space.mini_perf, space.mini_elements, space.mini_ascension, space.fixed, space.gems
     out = np.zeros(_WIDTH, dtype=np.int64)
     used = 0
-    for widths in _WIDTHS:
-        found, work = _guess(arrays, target.astype(np.int64), np.asarray(widths, dtype=np.int64), budget - used, out)
+    for join in space.joins:
+        found, work = _guess(arrays, target, join, budget - used, out)
         used += work
         if found:
             return out, used
+        if used >= budget:
+            break
     return None, used

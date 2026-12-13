@@ -556,11 +556,15 @@ def search_targets(space, tables, fixed, points, vertices, query, found):
     targets, power, budget, per_target, setup, per_line, step = query
     capacity = len(tables[0]) * len(fixed) * (len(points) if power < 0 else 1)
     scratch = _search_scratch(tables[3].shape[1] - 1, len(points), capacity)
+    minimum_pp = tables[7][0, 0] + fixed[:, 0].min()
     work = written = held = 0
     complete = True
     for t, target in enumerate(targets):
         if held * per_line >= len(found) or work > budget:
             return written, t, False
+        # Even with no point gems, three maxed minis and full gear have a minimum Perfect Points total.
+        if 0 <= target[7] < minimum_pp:
+            continue
         batch = found[written : written + per_line]
         rows, tried, opened = _target_loadouts(space, tables, fixed, points, vertices, (target, power, step, per_target), scratch, batch)
         batch[:rows, 16] = t

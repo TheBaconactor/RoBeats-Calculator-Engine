@@ -66,9 +66,9 @@ _PREFERRED_TIER = "T5"
 # Beyond the walk limit, search a band around the last walked timelines.
 _GREATS_SEARCHED = 16
 _GREATS_WALKED = 8
-# Partial gear combinations per search and per line.
-_GUESS_WORK = 1_200_000
-_GUESS_LINE_WORK = 150_000
+# Gear triple probes and bucket matches per search and per line.
+_GUESS_LINE_WORK = 24_000
+_GUESS_WORK = 8 * _GUESS_LINE_WORK
 _BAND_NOTES = 8
 # The most quarters only Greats can cost: an Okay costs three.
 _ONLY_GREATS = 2
@@ -574,7 +574,7 @@ def _named_set(song: ReverseSong, found: np.ndarray, lines: FoundLines, gem_gap:
 
 
 def _guessed_set(song: ReverseSong, lines: FoundLines, t: int, budget: int) -> tuple[FoundSet | None, int]:
-    """partial_sets' guess at line t, one no max-level set reaches, within `budget` gear combinations, and how many it visited;
+    """partial_sets' guess at line t, one no max-level set reaches, within `budget` gear probes and matches, and how many it visited;
     None without the line's Perfect Points stat (a row with no Gear Power) or a guess that fits."""
     chart, space, line = song.chart, song.partial, lines.targets[t]
     stat = int(line[7])
@@ -585,8 +585,8 @@ def _guessed_set(song: ReverseSong, lines: FoundLines, t: int, budget: int) -> t
     if row is None:
         return None, used
     gear = tuple(space.names[i] for i in row[partial_sets.GEAR].tolist() if i >= 0)
-    minis = tuple(space.mini_names[i] for i in row[partial_sets.MINIS].tolist())
-    worn = tuple(zip(row[partial_sets.RANKS].tolist(), row[partial_sets.LEVELS].tolist(), row[partial_sets.ASCENSIONS].tolist()))
+    minis = tuple(space.mini_names[i] for i in row[partial_sets.MINIS].tolist() if i >= 0)
+    worn = tuple(zip(row[partial_sets.RANKS].tolist(), row[partial_sets.LEVELS].tolist(), row[partial_sets.ASCENSIONS].tolist()))[:len(minis)]
     gems = dict(zip(GEM_KINDS, (*row[partial_sets.GEMS].tolist(), int(row[partial_sets.ELEMENT_GEMS]))))
     element = chart.primary if row[partial_sets.ELEMENT_ROW] == loadouts.PRIMARY else song.space.secondary
     fixed = song.fixed[int(row[partial_sets.FIXED])]
@@ -667,10 +667,12 @@ def _sets_of(play: PlayInfo, song: ReverseSong, greats: int, limit: int) -> tupl
         listed[t] = cost
         if len(listed) >= limit:
             break
-    # Only try partial sets below the ceiling when no max-level set fits.
-    budget = 0 if at_top or named else _GUESS_WORK
+    # Far below the ceiling, a max-level match on another line need not explain the likeliest stats.
+    budget = _GUESS_LINE_WORK if named and lines.max_level_weight < 1 else 0
+    if not at_top and not named:
+        budget = _GUESS_WORK
     for t in listed:
-        if budget <= 0:
+        if budget <= 0 or t in named:
             break
         guess, used = _guessed_set(song, lines, t, min(budget, _GUESS_LINE_WORK))
         budget -= used
