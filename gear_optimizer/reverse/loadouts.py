@@ -323,14 +323,62 @@ def shortfalls(items, starts, prices, fixed, points):
     return short, order, _gift(fixed, prices[0]), points_conjugate(points, prices[0])[0]
 
 
+_SHORT_EPS = 1.0e-4  # Rounding slack for float32 shortfall lower bounds.
+
+
+@jit(nopython=True, cache=True)
+def _build_shortfall_bounds(values, starts, previous, short, min_val, min_res):
+    """Per-level admissible lower bounds on remaining item shortfall by sum value (min_val) and by gem residue (min_res)."""
+    levels, max_val, mini_slot = min_res.shape[0] - 1, min_val.shape[2], starts.shape[0] - 2
+    inf = np.float32(1.0e30)
+    min_res[:], min_val[:] = inf, inf
+    min_res[levels, 0] = np.float32(0.0)
+    best_r, rep_item = np.empty(_RESIDUES, dtype=np.float32), np.empty(_RESIDUES, dtype=np.int64)
+    for lv in range(levels - 1, -1, -1):
+        sl = min(lv, mini_slot)
+        best_r[:], rep_item[:] = inf, -1
+        for i in range(starts[sl], starts[sl + 1]):
+            r0, si = previous[0, i], np.float32(short[i])
+            if si < best_r[r0]:
+                best_r[r0], rep_item[r0] = si, i
+        for r0 in range(_RESIDUES):
+            i = rep_item[r0]
+            if i >= 0:
+                si = best_r[r0]
+                for r in range(_RESIDUES):
+                    min_res[lv, r] = min(min_res[lv, r], min_res[lv + 1, previous[r, i]] + si)
+    best_v, seen_v = np.empty(max_val, dtype=np.float32), np.empty(max_val, dtype=np.int64)
+    for e in range(values.shape[0]):
+        ve = values[e]
+        min_val[e, levels, 0] = np.float32(0.0)
+        v_hi = 0
+        for lv in range(levels - 1, -1, -1):
+            sl = min(lv, mini_slot)
+            best_v[:], n_uniq = inf, 0
+            for i in range(starts[sl], starts[sl + 1]):
+                vi, si = ve[i], np.float32(short[i])
+                if best_v[vi] >= inf:
+                    seen_v[n_uniq] = vi
+                    n_uniq += 1
+                best_v[vi] = min(best_v[vi], si)
+            next_hi = 0
+            for u in range(n_uniq):
+                vi = seen_v[u]
+                si = best_v[vi]
+                next_hi = max(next_hi, min(v_hi + vi, max_val - 1))
+                for v in range(min(v_hi + 1, max_val - vi)):
+                    min_val[e, lv, v + vi] = min(min_val[e, lv, v + vi], min_val[e, lv + 1, v] + si)
+            v_hi = next_hi
+
+
 @jit(nopython=True, cache=True)
 def _walk_exact(space, arrays, query, scratch, found, budget):
     """The loadouts of one opening whose items give up more than `least` and at most `most`, into found (rows: 9 item
     indices, 7 gem values); returns (rows, items tried, whether the walk reached its end: found full or the budget spent ends
     it early). query: (final stats, fixed row, value left, shortfalls and their item order, least, most). A walk never enters a
-    sum the layers do not hold and keeps every stat within what the slots left and the gems can still add."""
+    sum the layers do not hold, prunes by admissible suffix shortfall bounds, and keeps every stat within gem capacity."""
     items, starts, gems = space
-    values, previous, layers, lows, highs, element_row = arrays
+    values, previous, layers, lows, highs, element_row, min_val, min_res = arrays
     target, fixed, value, short, order, least, most = query
     positions, partial, left, mods, given, chosen = scratch
     levels = layers.shape[0] - 1
@@ -340,6 +388,9 @@ def _walk_exact(space, arrays, query, scratch, found, budget):
     mods[0] = _residue(partial[0])
     given[0] = 0.0
     positions[0] = starts[0]
+    most_eps = most + _SHORT_EPS
+    if value < 0 or value >= min_val.shape[1] or min_val[0, value] > most_eps or min_res[0, mods[0]] > most_eps:
+        return 0, 0, True
     tried = written = depth = 0
     while True:
         if depth == levels:
@@ -362,14 +413,19 @@ def _walk_exact(space, arrays, query, scratch, found, budget):
         child = depth + 1
         for at in range(positions[depth], end):
             i = order[at]
-            if cost + short[i] > most:
+            nc = cost + short[i]
+            if nc > most:
                 break
             tried += 1
             if tried > budget:
                 return written, tried, False
             rest = remaining - values[i]
+            if rest < 0:
+                continue
             after = previous[residue, i]
-            if rest < 0 or not (layers[child, after, rest >> 6] >> np.uint64(rest & 63)) & np.uint64(1):
+            if not (layers[child, after, rest >> 6] >> np.uint64(rest & 63)) & np.uint64(1):
+                continue
+            if nc + min_val[child, rest] > most_eps or nc + min_res[child, after] > most_eps:
                 continue
             need = 0
             for d in range(5):
@@ -384,7 +440,7 @@ def _walk_exact(space, arrays, query, scratch, found, budget):
             if need > GEM_BUDGET:
                 continue
             positions[depth], chosen[depth] = at + 1, i
-            left[child], mods[child], given[child] = rest, after, cost + short[i]
+            left[child], mods[child], given[child] = rest, after, nc
             positions[child] = starts[child] if child <= mini_level else at + 1
             depth = child
             break
@@ -415,11 +471,13 @@ def lowest_at(space, fixed, points, stats, prices, steps):
 
 
 @jit(nopython=True, cache=True)
-def _search_scratch(levels, capacity):
-    """What a target's walks work in: its final stats, its openings, and _walk_exact's rows."""
+def _search_scratch(levels, capacity, n_fixed):
+    """Reusable buffers for target openings, O(H + F) team scatter, and _walk_exact's stack."""
     return (
         np.zeros(5, dtype=np.int64),
         np.empty((capacity, 4), dtype=np.int64), np.empty(capacity),
+        np.empty((capacity, 4), dtype=np.int64), np.empty(capacity),
+        np.empty(n_fixed, dtype=np.int64),
         (
             np.empty(levels + 1, dtype=np.int64), np.empty((levels + 1, 5), dtype=np.int64), np.empty(levels + 1, dtype=np.int64),
             np.empty(levels + 1, dtype=np.int64), np.empty(levels + 1), np.empty(levels, dtype=np.int64),
@@ -427,25 +485,54 @@ def _search_scratch(levels, capacity):
     )
 
 
+@jit(nopython=True, cache=True)
+def _scatter_by_team(saved_ints, saved_rooms, seg_start, seg_end, n_fixed, counts, tmp_ints, tmp_rooms):
+    """Reorder one element segment from (stat, f) to (f, stat) in O(H + F) using a counting bucket scatter."""
+    for f in range(n_fixed):
+        counts[f] = 0
+    for k in range(seg_start, seg_end):
+        counts[saved_ints[k, 1]] += 1
+    at = seg_start
+    for f in range(n_fixed):
+        c = counts[f]
+        counts[f] = at
+        at += c
+    for k in range(seg_start, seg_end):
+        dst = counts[saved_ints[k, 1]]
+        counts[saved_ints[k, 1]] = dst + 1
+        tmp_ints[dst, 0], tmp_ints[dst, 1], tmp_ints[dst, 2], tmp_ints[dst, 3] = saved_ints[k, 0], saved_ints[k, 1], saved_ints[k, 2], saved_ints[k, 3]
+        tmp_rooms[dst] = saved_rooms[k]
+    for k in range(seg_start, seg_end):
+        saved_ints[k, 0], saved_ints[k, 1], saved_ints[k, 2], saved_ints[k, 3] = tmp_ints[k, 0], tmp_ints[k, 1], tmp_ints[k, 2], tmp_ints[k, 3]
+        saved_rooms[k] = tmp_rooms[k]
+
+
 @jit()
 def _target_loadouts(space, tables, fixed, points, vertices, query, scratch, found):
     """Walk the feasible openings in widening bands of item shortfall. An infinite first band
     searches all openings in order. A truncated walk spends the rest of the target budget."""
     element_rows, values, floors, layers, table_prices, previous, teams, lows, highs, shifts = tables
-    vertex_values, vertex_prices, shortfalls_by_vertex, orders, gifts, maxima = vertices
+    vertex_values, vertex_prices, shortfalls_by_vertex, orders, gifts, maxima, min_vals, min_ress, built = vertices
     target, step, allowed = query
-    final, saved_ints, saved_rooms, walk = scratch
+    final, saved_ints, saved_rooms, tmp_ints, tmp_rooms, counts, walk = scratch
+    v = target[6]
+    if not built[v]:
+        _build_shortfall_bounds(values, space[1], previous, shortfalls_by_vertex[v], min_vals[v], min_ress[v])
+        built[v] = 1
+    mv_v, mr_v = min_vals[v], min_ress[v]
+    max_val = mv_v.shape[2]
     base = target[5]
-    prices = vertex_prices[target[6]]
-    bound = vertex_values[target[6]]
+    prices = vertex_prices[v]
+    bound = vertex_values[v]
     for d in range(1, 5):
         final[d] = target[d]
         bound -= prices[d] * target[d]
     first_stat, last_stat = (0, points.shape[0] - 1) if target[7] < 0 else (target[7], target[7])
-    gift, best_points = gifts[target[6]], maxima[target[6]]
+    gift, best_points = gifts[v], maxima[v]
     n_open = 0
     reach = -1.0
     for e in range(len(element_rows)):
+        seg_start = n_open
         start = 2 * base - floors[e]
         for d in range(1, 5):
             start += table_prices[e, d] * final[d]
@@ -459,20 +546,18 @@ def _target_loadouts(space, tables, fixed, points, vertices, query, scratch, fou
                     mask &= mask - np.uint32(1)
                     slack = bound - gift + 2.0 * fixed[f, 5] + fixed[f, 6] + prices[0] * fixed[f, 0] - base
                     room = slack - best_points + points[stat] - prices[0] * stat
-                    if slack >= 0 and room >= 0:
-                        saved_ints[n_open] = (e, f, stat, value - shifts[e, f])
+                    val_o = value - shifts[e, f]
+                    if slack >= 0 and room >= 0 and val_o < max_val and mv_v[e, 0, val_o] <= room + _SHORT_EPS:
+                        saved_ints[n_open, 0], saved_ints[n_open, 1] = e, f
+                        saved_ints[n_open, 2], saved_ints[n_open, 3] = stat, val_o
                         saved_rooms[n_open] = room
                         reach = max(reach, room)
                         n_open += 1
+        if first_stat != last_stat and n_open > seg_start:
+            _scatter_by_team(saved_ints, saved_rooms, seg_start, n_open, len(fixed), counts, tmp_ints, tmp_rooms)
     if not n_open:
         return 0, 0, False
-    if first_stat != last_stat:
-        # Keep enumeration order under the item budget: element, team, then Perfect Points.
-        order_key = (saved_ints[:n_open, 0] * len(fixed) + saved_ints[:n_open, 1]) * len(points) + saved_ints[:n_open, 2]
-        perm = np.argsort(order_key)
-        saved_ints[:n_open] = saved_ints[perm]
-        saved_rooms[:n_open] = saved_rooms[perm]
-    short, order = shortfalls_by_vertex[target[6]], orders[target[6]]
+    short, order = shortfalls_by_vertex[v], orders[v]
     least, most = -1.0, step
     written = tried = 0
     while True:
@@ -480,8 +565,8 @@ def _target_loadouts(space, tables, fixed, points, vertices, query, scratch, fou
             room = saved_rooms[idx]
             if room <= least:
                 continue
-            e, f, stat, value = saved_ints[idx]
-            arrays = values[e], previous, layers[e], lows, highs, element_rows[e]
+            e, f, stat, value = saved_ints[idx, 0], saved_ints[idx, 1], saved_ints[idx, 2], saved_ints[idx, 3]
+            arrays = values[e], previous, layers[e], lows, highs, element_rows[e], mv_v[e], mr_v
             final[0] = stat
             bounds = final, fixed[f], value, short, order, least, min(room, most)
             rows, used, done = _walk_exact(space, arrays, bounds, walk, found[written:], allowed - tried)
@@ -501,7 +586,7 @@ def search_targets(space, tables, fixed, points, vertices, query, found):
     Each result holds nine items, seven gem values, the target index and the fixed row."""
     targets, power, budget, per_target, setup, per_line, step = query
     capacity = len(tables[0]) * len(fixed) * (len(points) if power < 0 else 1)
-    scratch = _search_scratch(tables[3].shape[1] - 1, capacity)
+    scratch = _search_scratch(tables[3].shape[1] - 1, capacity, len(fixed))
     minimum_pp = tables[7][0, 0] + fixed[:, 0].min()
     work = written = held = 0
     complete = True

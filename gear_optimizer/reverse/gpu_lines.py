@@ -7,19 +7,19 @@ tiles and pairs in one launch (_find_pairs), whose base values the host weighs a
 
   tiles  8 x 8 (CM, FM) blocks whose best corner reaches the score under the ceiling, at an FT + FF the surface has
   pairs  the (CM, FM) of those likewise, as entries of up to 16 base values
-  rows   a thread per base value: each Perfect Points stat of it and each class, in float32, and those that can hold in the game's
-         float64, the head's notes summed; a play's many classes with few body Greats go class by class in a pass of their
-         own, each to the few stats its deficit leaves (_narrow_rows)
+  rows   a thread per base value: each Perfect Points stat of it and each per-pattern (held, body, h_1, P_0, P_1) class
+         signature in float32, unpacking raw classes only on float32 hits to test the game's float64; a play's narrow
+         signatures with few body Greats run in a pass of their own, each to the few stats its deficit leaves (_narrow_rows)
 
 The float32 test never waits for float64: a value float32 cannot floor keeps both floors and a Great's floors are left to the
 exact test. A SIMD group runs as long as its slowest thread, so a rare slow path in a common test costs every lane of the group.
 The exact test is inline for the same reason a list of what to test costs more: threads queue for its one atomic counter (320 ns a
 candidate on the M4 against 2 ns to test one), and a row is a thirtieth of the candidates.
 
-Cost: O(U (B + J b + p J + b' (log s + s' o c + c' g (log A + a o)) + h r)) for U surfaces, B = 441 tiles, b tiles left, p pairs
-left, J vertices, b' base values, s stats of a residue of which s' give a sum the surface has, o <= 3 Great points, c classes
-with many body Greats and c' with few (g <= 5 counts of them in fever, a of the A = 161 stats in the range each leaves), h head
-notes and r candidates: on the M4 5 to 50 ms for most plays (numba: 20 ms to 4 s, the same rows).
+Cost: O(U (B + J b + p J + b' (log s + s' o s_b + s_n g (log A + a o)) + h r)) where s_b, s_n are the per-head-pattern
+collapsed signature counts (O(H) for listed 3-head-Great triples instead of Theta(H^2) raw classes), B = 441 tiles, b tiles
+left, p pairs left, J vertices, b' base values, s stats of a residue of which s' give a sum the surface has, o <= 3 Great
+points, g <= 5 body-fever counts, a of the A = 161 stats in range, h head notes and r candidates.
 """
 
 from dataclasses import dataclass
@@ -30,7 +30,7 @@ from gear_optimizer.gpu.runtime import init_taichi, register_reset_hook, ti
 from gear_optimizer.gpu.scoring import FLOAT32_ERROR, float64_bits, float64_floor, float64_of, float64_product, float64_words, shape_value
 from gear_optimizer.rules import MAX_STAT
 
-from .greats import CLASS_COLUMNS
+from .greats import CLASS_COLUMNS, build_pattern_sigs, radix_sort_pairs
 
 _AXIS = MAX_STAT + 1
 _TILE = 8
@@ -42,6 +42,9 @@ _SUM_WORDS = 12
 _MAX_VERTICES = 64
 _POINTS = 1024  # over every Perfect Points value: the curve ends at 485
 MAX_CLASSES = 1 << 13
+_MAX_SIGS = 1 << 18
+_MAX_SIG_CLS = 1 << 21
+_SIG_MARGIN = 1.0e-5
 CHUNK_SURFACES = 512
 _MAX_TILES = CHUNK_SURFACES * _TILES
 _MAX_PAIRS = 1 << 23
@@ -93,7 +96,6 @@ _Vec2u = ti.types.vector(2, ti.u32)
 _Vec3i = ti.types.vector(3, ti.i32)
 _Vec4i = ti.types.vector(4, ti.i32)
 _Vec7i = ti.types.vector(7, ti.i32)
-_Vec9i = ti.types.vector(CLASS_COLUMNS, ti.i32)
 _I32_ARRAY = ti.types.ndarray(dtype=ti.i32)
 
 # Name: (type, shape), or (type, shape, vector size). Shapes are baked into the compiled kernels, as in gpu.fields.
@@ -123,6 +125,10 @@ _FIELDS = {
     "relief": (ti.f32, (CHUNK_SURFACES, _MAX_VERTICES)),
     # A play.
     "classes": (ti.i32, MAX_CLASSES, CLASS_COLUMNS),
+    "sig_span": (ti.i32, CHUNK_SURFACES, 4),  # per chunk surface: (broad_start, broad_end, narrow_start, narrow_end)
+    "sig_meta": (ti.i32, _MAX_SIGS, 4),  # (held, body, cls_start, cls_end)
+    "sig_head": (ti.i32, _MAX_SIGS, 4),  # listed: (h0, h1, P0, P1); spanned: (-1, 0, fewest, most)
+    "sig_cls": (ti.i32, _MAX_SIG_CLS),  # raw class indices grouped by signature
     # The lists.
     "counters": (ti.i32, _COUNTERS),
     "live": (ti.i32, _MAX_TILES),
@@ -359,23 +365,21 @@ def _great_points(elements: ti.i32, single_color: ti.i32, option: ti.i32) -> ti.
 
 
 @ti.func
-def _head_loss_span(row: _Vec9i, u: ti.i32, cm: ti.i32, drop: ti.f32, multipliers: _Vec2f):
-    """What a class's head Greats lose at a line, float32: a listed class note by note, others by their span of positions."""
-    held: ti.i32 = row[0]
+def _sig_head_loss_span(meta: _Vec4i, head: _Vec4i, drop: ti.f32, multipliers: _Vec2f) -> _Vec2f:
+    """Float32 head-loss span of a signature at drop; listed signatures widen by _SIG_MARGIN to bound float32 reassociation."""
+    step: ti.f32 = (multipliers[0] - 1.0) * 0.01 * drop
     fewest: ti.f32 = 0.0
     most: ti.f32 = 0.0
-    if held > 0 and row[4] < 0:
-        step: ti.f32 = (multipliers[0] - 1.0) * 0.01 * drop
-        fewest = drop * ti.cast(held, ti.f32) + ti.cast(row[2], ti.f32) * step
-        most = drop * ti.cast(held, ti.f32) + ti.cast(row[3], ti.f32) * step
+    if head[0] < 0:
+        base_loss: ti.f32 = drop * ti.cast(meta[0], ti.f32)
+        fewest = base_loss + ti.cast(head[2], ti.f32) * step
+        most = base_loss + ti.cast(head[3], ti.f32) * step
     else:
-        for place in range(held):
-            note = row[4 + place]
-            value: ti.f32 = drop * tables.ramp[cm, note]
-            if ((tables.head_words[u][note >> 5] >> ti.cast(note & 31, ti.u32)) & ti.u32(1)) != ti.u32(0):
-                value *= multipliers[1]
-            fewest += value
-        most = fewest
+        normal: ti.f32 = drop * ti.cast(head[0], ti.f32) + ti.cast(head[2], ti.f32) * step
+        fevered: ti.f32 = (drop * ti.cast(head[1], ti.f32) + ti.cast(head[3], ti.f32) * step) * multipliers[1]
+        total: ti.f32 = normal + fevered
+        fewest = total * (1.0 - _SIG_MARGIN)
+        most = total * (1.0 + _SIG_MARGIN)
     return ti.Vector([fewest, most])
 
 
@@ -393,13 +397,9 @@ def _first_past(values: ti.template(), first: ti.i32, last: ti.i32, bound: ti.i3
 
 @ti.func
 def _narrow_rows(q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multipliers: _Vec2f):
-    """The rows of a base value's classes with few body Greats (from q.narrow_from on), class by class and count of them in
-    fever: a Great point's drop then costs a known rate, so the deficit leaves a drop range, a Great points range and through
-    the elements a Perfect Points range, whose stats stats_under holds. The stats there that Gear Power ties to an FT + FF the
-    surface has are tested as _class_rows tests them (_fevered, then the exact deficit), and give the same rows. The deficit is
-    the line's clean score less the score, summed once, for the first class past the float32 range; till then the base's
-    float32 range of it."""
-    u, cm = pair[0], pair[1]
+    """The rows of a base value's narrow-class signatures (sig_span[u][2:4]), signature by signature and count of body Greats
+    in fever; raw classes inside a signature are unpacked only when float32 filtering passes, then tested exact in _keeps."""
+    u = pair[0]
     combo, fever = multipliers[0], multipliers[1]
     bf: ti.i32 = tables.body_fever[u]
     outside: ti.i32 = q.body_total - bf
@@ -408,11 +408,13 @@ def _narrow_rows(q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multiplie
     span = tables.sum_span[u]
     low, high = need[0], need[1]
     clean: ti.i32 = -1
-    for k in range(q.narrow_from, q.class_count):
-        row = tables.classes[k]
-        bodies = row[1]
-        rate = _head_loss_span(row, u, cm, 1.0, multipliers)
-        spare: ti.f32 = ti.cast(row[0] + 2 * bodies, ti.f32) + 1.0
+    sig_range = tables.sig_span[u]
+    for s in range(sig_range[2], sig_range[3]):
+        meta = tables.sig_meta[s]
+        head = tables.sig_head[s]
+        bodies = meta[1]
+        rate = _sig_head_loss_span(meta, head, 1.0, multipliers)
+        spare: ti.f32 = ti.cast(meta[0] + 2 * bodies, ti.f32) + 1.0
         body_rate: ti.f32 = ti.cast(bodies, ti.f32) * combo
         f = ti.max(0, bodies - outside)
         while f <= ti.min(bodies, bf):
@@ -434,52 +436,58 @@ def _narrow_rows(q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multiplie
                             if great != previous and great != 0 and great < base:
                                 previous = great
                                 if great_low <= great and great <= great_high:
-                                    fevered = _fevered(q, pair, row, ti.Vector([base, great]), ti.Vector([low, high]), multipliers)
+                                    fevered = _fevered(q, pair, meta, head, ti.Vector([base, great]), ti.Vector([low, high]), multipliers)
                                     if fevered[0] <= f and f <= fevered[1] and clean < 0:
                                         clean = _clean_score(q, pair, base)
                                         low, high = clean - q.score, clean - q.score
-                                        fevered = _fevered(q, pair, row, ti.Vector([base, great]), ti.Vector([low, high]), multipliers)
-                                    if fevered[0] <= f and f <= fevered[1] and low > 0 and _keeps(pair, base, (k << 16) | f, great, low) != 0:
-                                        _row(pair, base, (k << 16) | f, great, stat)
+                                        fevered = _fevered(q, pair, meta, head, ti.Vector([base, great]), ti.Vector([low, high]), multipliers)
+                                    if fevered[0] <= f and f <= fevered[1] and low > 0:
+                                        for m in range(meta[2], meta[3]):
+                                            k = tables.sig_cls[m]
+                                            if _keeps(pair, base, (k << 16) | f, great, low) != 0:
+                                                _row(pair, base, (k << 16) | f, great, stat)
             f += 1
 
 
 @ti.func
 def _class_rows(q: _Search, pair: _Vec3i, line: _Vec4i, need: _Vec2i, multipliers: _Vec2f) -> ti.i32:
-    """The rows of the classes with many body Greats (up to q.narrow_from) a line's deficit can give: the float32 range of body
-    Greats in fever (_fevered), then the exact deficit. The first class past float32 sums the head, a thread's slow path: the
-    rest test the exact deficit. line: (base, Great points, stat, its clean score or -1). Returns the clean score."""
+    """The rows of a line's broad-class signatures (sig_span[u][0:2]): float32 range per signature, unpacking raw classes only
+    on hits to test exact deficit in _keeps. line: (base, Great points, stat, its clean score or -1). Returns the clean score."""
     base, great, stat, clean = line[0], line[1], line[2], line[3]
     low, high = need[0], need[1]
     if clean >= 0:
         low, high = clean - q.score, clean - q.score
-    for k in range(q.narrow_from):
-        row = tables.classes[k]
-        fevered = _fevered(q, pair, row, ti.Vector([base, great]), ti.Vector([low, high]), multipliers)
+    sig_range = tables.sig_span[pair[0]]
+    for s in range(sig_range[0], sig_range[1]):
+        meta = tables.sig_meta[s]
+        head = tables.sig_head[s]
+        fevered = _fevered(q, pair, meta, head, ti.Vector([base, great]), ti.Vector([low, high]), multipliers)
         if fevered[0] <= fevered[1] and clean < 0:
             clean = _clean_score(q, pair, base)
             low, high = clean - q.score, clean - q.score
-            fevered = _fevered(q, pair, row, ti.Vector([base, great]), ti.Vector([low, high]), multipliers)
+            fevered = _fevered(q, pair, meta, head, ti.Vector([base, great]), ti.Vector([low, high]), multipliers)
         f = fevered[0]
         while f <= fevered[1]:
-            if low > 0 and _keeps(pair, base, (k << 16) | f, great, low) != 0:
-                _row(pair, base, (k << 16) | f, great, stat)
+            if low > 0:
+                for m in range(meta[2], meta[3]):
+                    k = tables.sig_cls[m]
+                    if _keeps(pair, base, (k << 16) | f, great, low) != 0:
+                        _row(pair, base, (k << 16) | f, great, stat)
             f += 1
     return clean
 
 
 @ti.func
-def _fevered(q: _Search, pair: _Vec3i, row: _Vec9i, line: _Vec2i, need: _Vec2i, multipliers: _Vec2f) -> _Vec2i:
-    """The fewest and most body Greats in fever a class's float32 bounds leave at a line (base, Great points) for a deficit in
-    need. A Great's floors move its loss by a point each way, in fever and out of it."""
-    u, cm = pair[0], pair[1]
+def _fevered(q: _Search, pair: _Vec3i, meta: _Vec4i, head: _Vec4i, line: _Vec2i, need: _Vec2i, multipliers: _Vec2f) -> _Vec2i:
+    """The fewest and most body Greats in fever a signature's float32 bounds leave at a line (base, Great points) for a deficit
+    in need. A Great's floors move its loss by a point each way, in fever and out of it."""
     drop: ti.f32 = ti.cast(line[0] - line[1], ti.f32)
     lost: ti.f32 = drop * multipliers[0]
     gap: ti.f32 = lost * (multipliers[1] - 1.0)
-    bf: ti.i32 = tables.body_fever[u]
-    bodies: ti.i32 = row[1]
-    span = _head_loss_span(row, u, cm, drop, multipliers)
-    spare: ti.f32 = ti.cast(row[0] + 2 * bodies, ti.f32) + 1.0
+    bf: ti.i32 = tables.body_fever[pair[0]]
+    bodies: ti.i32 = meta[1]
+    span = _sig_head_loss_span(meta, head, drop, multipliers)
+    spare: ti.f32 = ti.cast(meta[0] + 2 * bodies, ti.f32) + 1.0
     body_lost: ti.f32 = ti.cast(bodies, ti.f32) * lost
     fevered: ti.i32 = ti.max(ti.cast(ti.ceil((ti.cast(need[0], ti.f32) - span[1] - spare - body_lost) / gap), ti.i32), ti.max(0, bodies - (q.body_total - bf)))
     last: ti.i32 = ti.min(ti.cast(ti.floor((ti.cast(need[1], ti.f32) - span[0] + spare - body_lost) / gap), ti.i32), ti.min(bodies, bf))
@@ -619,6 +627,17 @@ def _load_classes(count: ti.i32, values: _I32_ARRAY):
             tables.classes[i][j] = values[i, j]
 
 
+@ti.kernel
+def _load_sigs(n_surf: ti.i32, n_sigs: ti.i32, n_cls: ti.i32, spans: _I32_ARRAY, meta: _I32_ARRAY, head: _I32_ARRAY, cls_ids: _I32_ARRAY):
+    for i in range(n_surf):
+        tables.sig_span[i] = ti.Vector([spans[i, 0], spans[i, 1], spans[i, 2], spans[i, 3]])
+    for i in range(n_sigs):
+        tables.sig_meta[i] = ti.Vector([meta[i, 0], meta[i, 1], meta[i, 2], meta[i, 3]])
+        tables.sig_head[i] = ti.Vector([head[i, 0], head[i, 1], head[i, 2], head[i, 3]])
+    for i in range(n_cls):
+        tables.sig_cls[i] = cls_ids[i]
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class SongTables:
     """What a song's searches read: its multipliers and vertices."""
@@ -647,6 +666,8 @@ class SurfaceTables:
     terms: np.ndarray
     bits: np.ndarray
     counts: np.ndarray
+    pattern_words: np.ndarray  # unique head masks indexed by pattern_id
+    pattern_id: np.ndarray  # per surface its head pattern index
 
 
 def _sum_spans(bits: np.ndarray) -> np.ndarray:
@@ -674,6 +695,8 @@ def surface_tables(patterns: tuple[np.ndarray, np.ndarray], surfaces: tuple[np.n
     sum_words = np.ascontiguousarray(sums).view(np.uint32).reshape(pattern.shape[0], _SUM_WORDS)
     body_i32 = np.ascontiguousarray(bodies, dtype=np.int32)
     relief_f32 = np.ascontiguousarray(relief, dtype=np.float32)
+    pattern_words = np.ascontiguousarray(words[:, :_MASK_WORDS], dtype=np.uint32)
+    pattern_id = np.ascontiguousarray(pattern, dtype=np.int32)
     return SurfaceTables(
         head_words,
         head,
@@ -684,6 +707,8 @@ def surface_tables(patterns: tuple[np.ndarray, np.ndarray], surfaces: tuple[np.n
         np.ascontiguousarray(np.hstack((shape, head)), dtype=np.float32),
         np.ascontiguousarray(np.hstack((head_words, sum_words)), dtype=np.uint32),
         np.ascontiguousarray(np.column_stack((body_i32, _sum_spans(sum_words))), dtype=np.int32),
+        pattern_words,
+        pattern_id,
     )
 
 
@@ -777,14 +802,54 @@ def _narrow_from(classes: np.ndarray) -> int:
 def scan_order(rows: np.ndarray, threads: np.ndarray, classes: np.ndarray, points: np.ndarray) -> np.ndarray:
     """The order of line_rows' rows (threads: a key per row that orders their threads) that every later step reads: by
     thread, and in a thread as its scan of stats by Gear Power term, each stat's Great points down, then classes and body
-    Greats in fever. A thread writes its rows so, but those of a pass of narrow classes (_narrow_rows) after the rest."""
-    if _narrow_from(classes) == classes.shape[0]:
-        return np.argsort(threads, kind="stable")
+    Greats in fever."""
+    order = np.arange(rows.shape[0], dtype=np.int32)
+    if classes.shape[0] == 0:
+        _, order = radix_sort_pairs(threads.astype(np.uint64, copy=True), order)
+        return order
     at = np.empty(points.shape[0], dtype=np.int64)
     at[_stats_by_term(points.astype(np.int64))[0]] = np.arange(points.shape[0])
     stat = rows[:, 5].astype(np.int64)
     within = (np.where(stat >= 0, at[stat], 0) << 41) | ((4095 - rows[:, 4].astype(np.int64)) << 29) | rows[:, 3].astype(np.int64)
-    return np.lexsort((within, threads))
+    _, order = radix_sort_pairs(within.view(np.uint64), order)
+    _, order = radix_sort_pairs(threads[order].astype(np.uint64), order)
+    return order
+
+
+def _chunk_sig_batches(surfaces: SurfaceTables, span: slice, classes_i32: np.ndarray, narrow_from: int, sig_cache: dict):
+    """Yield (surface_spans, meta, head, cls_ids) batches fitting inside _MAX_SIGS and _MAX_SIG_CLS for one chunk."""
+    uniq_pids, local_pid = np.unique(surfaces.pattern_id[span], return_inverse=True)
+    missing = np.asarray([p for p in uniq_pids.tolist() if p not in sig_cache], dtype=np.int32)
+    if missing.shape[0]:
+        pat_spans, meta_all, head_all, cls_all = build_pattern_sigs(surfaces.pattern_words, missing, classes_i32, narrow_from)
+        n_cls = classes_i32.shape[0]
+        for i, pid in enumerate(missing.tolist()):
+            bs, be, ne = pat_spans[i].tolist()
+            sig_cache[pid] = (meta_all[bs:ne], head_all[bs:ne], cls_all[i * n_cls : (i + 1) * n_cls], be - bs)
+    pids_list = uniq_pids.tolist()
+    at = 0
+    while at < len(pids_list):
+        sig_off = cls_off = 0
+        batch_meta, batch_head, batch_cls = [], [], []
+        pid_spans = np.zeros((len(pids_list), 4), dtype=np.int32)
+        while at < len(pids_list):
+            meta_p, head_p, cls_p, n_broad = sig_cache[pids_list[at]]
+            ns, nc = meta_p.shape[0], cls_p.shape[0]
+            if batch_meta and (sig_off + ns > _MAX_SIGS or cls_off + nc > _MAX_SIG_CLS):
+                break
+            m = meta_p.copy()
+            m[:, 2:4] += cls_off
+            batch_meta.append(m)
+            batch_head.append(head_p)
+            batch_cls.append(cls_p)
+            pid_spans[at] = (sig_off, sig_off + n_broad, sig_off + n_broad, sig_off + ns)
+            sig_off, cls_off, at = sig_off + ns, cls_off + nc, at + 1
+        yield (
+            np.ascontiguousarray(pid_spans[local_pid], dtype=np.int32),
+            np.ascontiguousarray(np.vstack(batch_meta), dtype=np.int32),
+            np.ascontiguousarray(np.vstack(batch_head), dtype=np.int32),
+            np.ascontiguousarray(np.concatenate(batch_cls), dtype=np.int32),
+        )
 
 
 def line_rows(song: SongTables, surfaces: SurfaceTables, query: LineQuery) -> tuple[np.ndarray, bool]:
@@ -792,8 +857,9 @@ def line_rows(song: SongTables, surfaces: SurfaceTables, query: LineQuery) -> tu
     score, in no order, and whether they are all: the search stops before a chunk that would pass `bases`, or at MAX_ROWS rows."""
     _start()
     _load_song(song)
-    if query.classes.shape[0]:
-        _load_classes(query.classes.shape[0], query.classes.astype(np.int32))
+    classes_i32 = query.classes.astype(np.int32) if query.classes.shape[0] else np.empty((0, CLASS_COLUMNS), dtype=np.int32)
+    if classes_i32.shape[0]:
+        _load_classes(classes_i32.shape[0], classes_i32)
     terms = 5.0 * np.arange(song.points.shape[0]) - 2.0 * song.points
     vertices = song.vertex_values.shape[0]
     narrow_from = _narrow_from(query.classes)
@@ -803,6 +869,7 @@ def line_rows(song: SongTables, surfaces: SurfaceTables, query: LineQuery) -> tu
         narrow_from=narrow_from, term_low=float(terms.min()), term_high=float(terms.max()),
     )
     _forget_rows()
+    sig_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, int]] = {}
     walked = kept = first = 0
     size = CHUNK_SURFACES
     complete = True
@@ -818,11 +885,20 @@ def line_rows(song: SongTables, surfaces: SurfaceTables, query: LineQuery) -> tu
                 break
             size = max(size >> 2, 1)
             continue
-        if narrow_from < query.classes.shape[0]:
-            _find_rows_no_sync(search)
-            rows_so_far = int(_find_narrow_rows(search))
-        else:
-            rows_so_far = int(_find_rows(search))
+        rows_so_far = kept
+        if pairs > 0:
+            if classes_i32.shape[0]:
+                for surf_spans, batch_meta, batch_head, batch_cls in _chunk_sig_batches(surfaces, slice(first, last), classes_i32, narrow_from, sig_cache):
+                    _load_sigs(last - first, batch_meta.shape[0], batch_cls.shape[0], surf_spans, batch_meta, batch_head, batch_cls)
+                    if narrow_from < classes_i32.shape[0]:
+                        _find_rows_no_sync(search)
+                        rows_so_far = int(_find_narrow_rows(search))
+                    else:
+                        rows_so_far = int(_find_rows(search))
+                    if rows_so_far > MAX_ROWS:
+                        break
+            else:
+                rows_so_far = int(_find_rows(search))
         # A list that overflowed holds what the threads' race left: the chunk goes, so a run repeats.
         if rows_so_far > MAX_ROWS:
             complete = False

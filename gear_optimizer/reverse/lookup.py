@@ -39,8 +39,11 @@ from .greats import (
     cell_lines,
     cell_sums,
     explanation_costs,
+    float64_sort_keys,
     great_points_fit,
+    group_lines,
     head_witness,
+    radix_sort_pairs,
 )
 from .invert import score_ceiling
 from .partial_sets import PartialSpace, guess_set, partial_space
@@ -163,7 +166,10 @@ class ReverseSong:
     def vertices(self) -> tuple[np.ndarray, ...]:
         """Each vertex prices the same catalog for every line and every search of this song."""
         rows = (loadouts.shortfalls(self.space.items, self.space.starts, price, self.fixed_rows, self.gpu.points) for price in self.vertex_prices)
-        return self.vertex_values, self.vertex_prices, *map(np.stack, zip(*rows))
+        j, e, lv, max_val = len(self.vertex_prices), len(self.tables.element_rows), self.tables.layers.shape[1], self.tables.layers.shape[3] * 64
+        min_val = np.empty((j, e, lv, max_val), dtype=np.float32)
+        min_res = np.empty((j, lv, loadouts._RESIDUES), dtype=np.float32)
+        return self.vertex_values, self.vertex_prices, *map(np.stack, zip(*rows)), min_val, min_res, np.zeros(j, dtype=np.uint8)
 
     def search(self, targets: np.ndarray, power: int, budget: int, limit: int, per_line: int, step: float) -> tuple[np.ndarray, int, bool]:
         found = np.empty((limit * per_line, 18), dtype=np.int64)
@@ -304,7 +310,7 @@ def _timelines_of(song: ReverseSong, greats: int, near: bool, perfect_time: int 
         first = np.argsort(off, kind="stable")
         tables = surface_tables((surfaces.words, surfaces.coeffs), (pattern[first], body[first]), wide_sums[first], wide_relief[first], song.notes[1])
         owner = np.repeat(np.arange(surfaces.cell_start.shape[0] - 1), np.diff(surfaces.cell_start))
-        by_sum = np.lexsort((surfaces.cells // _AXIS + surfaces.cells % _AXIS, owner))
+        by_sum = np.lexsort((surfaces.cells, surfaces.cells // _AXIS + surfaces.cells % _AXIS, owner))
         song.timelines[key] = Timelines(tables, bands[first], surfaces.cell_start, surfaces.cells[by_sum])
     return song.timelines[key]
 
@@ -421,7 +427,7 @@ def _classes_of(play: PlayInfo, song: ReverseSong, greats: int) -> np.ndarray | 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class FoundLines:
-    """Lines in item search order. The span of each line indexes its supporting rows in held."""
+    """Lines in item search order. Each line's span indexes its supporting group ids in held, each pointing to grp_start."""
 
     timelines: Timelines
     query: LineQuery
@@ -431,6 +437,7 @@ class FoundLines:
     offsets: np.ndarray
     max_level_weight: float  # how strongly a full loadout predicts this score
     rows: np.ndarray
+    grp_start: np.ndarray
     held: np.ndarray
     spans: np.ndarray
     complete: bool
@@ -447,7 +454,7 @@ def _stat_lines(song: ReverseSong, timelines: Timelines, query: LineQuery) -> Fo
     rows = np.empty((packed.shape[0], ROW_COLUMNS), dtype=np.int64)
     rows[:, 0], rows[:, 1], rows[:, 2], rows[:, 3] = packed[:, 0], packed[:, 1] >> 8, packed[:, 1] & 255, packed[:, 2]
     rows[:, 4], rows[:, 5], rows[:, 6], rows[:, 7] = packed[:, 3] >> 16, packed[:, 4], packed[:, 5], packed[:, 3] & 65535
-    held, written = cell_lines(
+    keys, gv, grp_start, written = cell_lines(
         rows,
         query.power,
         points,
@@ -456,19 +463,24 @@ def _stat_lines(song: ReverseSong, timelines: Timelines, query: LineQuery) -> Fo
         MAX_ROWS,
     )
     complete = complete and written <= MAX_ROWS
-    keys = held[:, 1] * _AXIS**4 + held[:, 2] * _AXIS**3 + held[:, 3] * _AXIS**2 + held[:, 4] * _AXIS + held[:, 7] + 1
-    keys = keys * (1 << 16) + held[:, 5]
-    ordered = np.argsort(keys, kind="stable")
-    held, keys = held[ordered], keys[ordered]
-    first = np.flatnonzero(np.concatenate(([True], keys[1:] != keys[:-1])))[: None if keys.shape[0] else 0]
-    targets = np.column_stack((rows[held[first, 0], 0], held[first, 1:8]))
-    spans = np.column_stack((first, np.concatenate((first[1:], [keys.shape[0]]))[: first.shape[0]]))
+    keys, gv = radix_sort_pairs(keys, gv)
+    targets, held, spans = group_lines(keys, gv, rows, grp_start)
     plays = np.empty(targets.shape[0])
-    explanation_costs(held, rows, query.classes, (song.chart_fever, timelines.tables.body_fever, *song.notes[::-1], _LOG_FACTORIAL), spans, plays)
+    explanation_costs(
+        held,
+        (rows, grp_start),
+        query.classes,
+        (targets, spans),
+        (song.chart_fever, timelines.tables.body_fever, *song.notes[::-1], _LOG_FACTORIAL),
+        plays,
+    )
     costs, offsets, weight = line_costs(targets, song.space.gems, song.score_tables, plays, query.greats, query.power, query.score / song.top)
-    shuffled = np.random.default_rng(0).permutation(costs.shape[0])
-    plausible = shuffled[np.argsort(costs[shuffled], kind="stable")]
-    return FoundLines(timelines, query, targets[plausible], plays[plausible], costs[plausible], offsets[plausible], weight, rows, held, spans[plausible], complete)
+    shuffled = np.random.default_rng(0).permutation(costs.shape[0]).astype(np.int32)
+    _, plausible = radix_sort_pairs(float64_sort_keys(costs[shuffled]), shuffled)
+    return FoundLines(
+        timelines, query, targets[plausible], plays[plausible], costs[plausible], offsets[plausible],
+        weight, rows, grp_start, held, spans[plausible], complete,
+    )
 
 
 # --- the sets that reach a line ------------------------------------------------------
@@ -547,15 +559,21 @@ def _played_set(song: ReverseSong, worn: FoundSet, lines: FoundLines, t: int) ->
     line with the same Great points has the same surfaces, found once."""
     chart = song.chart
     scored = factors(worn.stats, song.curves, chart.primary, chart.secondary)
-    rows = lines.rows[lines.held[lines.spans[t, 0] : lines.spans[t, 1], 0]]
-    fitting = rows if lines.query.classes.shape[0] == 0 else rows[rows[:, 5] == scored.great_base]
-    for row in fitting[:_ROWS_PER_SET]:
-        key = (*row.tolist(), scored.great_base)
-        if key not in lines.surfaces:
-            lines.surfaces[key] = _played_surface(song, scored, row, lines)
-        surface = lines.surfaces[key]
-        if surface is not None and fg_surface_score(scored, surface, chart.total_notes) == lines.query.score:
-            return replace(worn, surface=surface)
+    has_classes = lines.query.classes.shape[0] > 0
+    seen = 0
+    for g in lines.held[lines.spans[t, 0] : lines.spans[t, 1]].tolist():
+        group = lines.rows[lines.grp_start[g] : lines.grp_start[g + 1]]
+        fitting = group[group[:, 5] == scored.great_base] if has_classes else group
+        for row in fitting[: _ROWS_PER_SET - seen]:
+            seen += 1
+            key = (*row.tolist(), scored.great_base)
+            if key not in lines.surfaces:
+                lines.surfaces[key] = _played_surface(song, scored, row, lines)
+            surface = lines.surfaces[key]
+            if surface is not None and fg_surface_score(scored, surface, chart.total_notes) == lines.query.score:
+                return replace(worn, surface=surface)
+        if seen >= _ROWS_PER_SET:
+            break
     return None
 
 
@@ -646,7 +664,7 @@ def _sets_of(play: PlayInfo, song: ReverseSong, greats: int, limit: int) -> tupl
     gaps, great_points = song.loadout_gaps(found)
     if greats:
         fits = np.empty(found.shape[0], dtype=bool)
-        great_points_fit(found, great_points, lines.held, lines.rows, lines.spans, fits)
+        great_points_fit(found, great_points, lines.held, (lines.rows, lines.grp_start), lines.spans, fits)
         found, gaps = found[fits], gaps[fits]
     tries = np.lexsort((gaps, found[:, 16]))
     named: dict[int, list[FoundSet]] = {}
