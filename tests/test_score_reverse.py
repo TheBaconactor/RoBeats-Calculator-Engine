@@ -37,6 +37,29 @@ def song():
     return prepare_song(chart, load_catalog(paths().game_export), stat_curves())
 
 
+def test_catalog_suffix_and_team_masks_match_integer_sums(song):
+    """Enumerate the relaxed two-mini suffix directly, then translate every root bit by each team bonus."""
+    tables, space = song.tables, song.space
+    minis = slice(*space.starts[-2:])
+    gains = np.diag(space.gems[:5, :5])
+    stats = space.items[minis, :5]
+    residues = np.ravel_multi_index((stats[:, None] + stats[None, :]).T, gains, mode="wrap").T
+    digits = np.array(np.unravel_index(np.arange(tables.layers.shape[2]), gains))
+    for e, values in enumerate(tables.values):
+        sums = values[minis, None] + values[None, minis]
+        suffix = np.unpackbits(tables.layers[e, -3].view(np.uint8), axis=1, bitorder="little")
+        expected = np.zeros_like(suffix)
+        expected[residues, sums] = 1
+        np.testing.assert_array_equal(suffix, expected)
+        root = np.unpackbits(tables.layers[e, 0].view(np.uint8), axis=1, bitorder="little")
+        for f, fixed in enumerate(song.fixed_rows):
+            translated = np.ravel_multi_index(digits + fixed[:5, None], gains, mode="wrap")
+            shift = tables.shifts[e, f]
+            actual = (tables.teams[e] >> f) & 1
+            np.testing.assert_array_equal(actual[translated, shift : shift + root.shape[1]], root)
+            assert actual.sum() == root.sum()
+
+
 def test_chart_time_timelines_are_among_the_reachable(song):
     """Every cell's timeline at chart time (solver.fever_timeline) is one the walk reaches."""
     chart, surfaces = song.chart, fever_surfaces(song.chart, song.curves, 0)
@@ -275,13 +298,14 @@ def test_the_lookup_worker_answers_each_line_and_outlives_a_bad_request(song):
 _WORKER_PROBE = """
 import json, sys
 import numba
-from gear_optimizer.reverse import gpu_lines, worker
+from gear_optimizer.reverse import gpu_lines, gpu_loadouts, worker
 
 
 def compiled():
     counts = {f"{name}.{key}": len(value.signatures) for name, module in sys.modules.items() if name.startswith("gear_optimizer.reverse.")
               for key, value in vars(module).items() if isinstance(value, numba.core.dispatcher.Dispatcher)}
-    counts.update({key: len(value._primal.compiled_kernels) for key, value in vars(gpu_lines).items() if hasattr(value, "_primal")})
+    for module in (gpu_lines, gpu_loadouts):
+        counts.update({key: len(value._primal.compiled_kernels) for key, value in vars(module).items() if hasattr(value, "_primal")})
     return counts
 
 
@@ -363,13 +387,18 @@ def test_a_partly_upgraded_players_row_names_a_partly_upgraded_set(song):
     played = play(song.chart, player.stats, player.perfect_time, Plan(np.zeros(song.chart.total_notes)), clock)
     reply = reverse_score(play_info(played, gear_power(player.stats, song.chart), "Compete"), song)
     guessed = next(row for row in reply.sets if row.mini_states)
-    assert sum(guessed.gems.values()) <= 90
+    _check_partial_replay(song.chart, catalog, guessed, played.score, clock)
+
+
+def _check_partial_replay(chart, catalog, guessed, score, clock):
+    assert len(guessed.mini_states) == len(set(guessed.minis)) == len(guessed.minis)
+    assert sum(guessed.gems.values()) <= 15 * len(guessed.gear)
     assert all(1 <= rank <= 4 and 1 <= level <= 20 + 10 * (rank - 1) and 0 <= ascension <= 10 for rank, level, ascension in guessed.mini_states)
-    hits = np.zeros(song.chart.total_notes)
+    hits = np.zeros(chart.total_notes)
     for note, delta in guessed.hits.items():
         hits[note] = delta
-    replayed = play(song.chart, guessed.stats, perfect_time_of(guessed.gear, catalog.gears), Plan(hits), clock)
-    assert replayed.score == played.score
+    replayed = play(chart, guessed.stats, perfect_time_of(guessed.gear, catalog.gears), Plan(hits), clock)
+    assert replayed.score == score
 
 
 def test_a_lines_sets_come_likeliest_first(song):
@@ -530,6 +559,8 @@ def test_one_song_ranks_equipment_across_stat_lines():
     song = prepare_song(chart, load_catalog(paths().game_export), stat_curves())
     info = PlayInfo(9_732_848, 100.0, 318_497, 30.56, 4606)
     answer = reverse_score(info, song)
+    line = answer.stat_lines[0]
+    assert (line.perfect_points, line.combo_multiplier, line.fever_multiplier, line.fever_time, line.fever_fill_rate) == (96, 65, 91, 37, 69)
     first = answer.sets[0]
     assert set(first.gear) == {f"Legendary Rush Chieftan's {slot}" for slot in ("Aura Band", "Beads", "Garb", "Hat", "Mask", "Pants")}
     assert gear_power(first.stats, chart) == info.gear_power
@@ -544,3 +575,36 @@ def test_score_only_keeps_the_search_order_for_lines_with_no_banded_results():
     reply = reverse_score(PlayInfo(6_923_256), song)
     assert reply.sets
     assert [(row.cost, row.gem_gap) for row in reply.sets] == sorted((row.cost, row.gem_gap) for row in reply.sets)
+
+
+def test_partial_loadouts_have_room_for_their_gems():
+    """Dev simulator, seed 20261106. A partial set must fit its gems on the gear it actually wears."""
+    chart = load_chart(paths().chart_dir("Hard") / "Chartreuse Green (Hard) by t+pazolite.txt")
+    prepared = prepare_song(chart, load_catalog(paths().game_export), stat_curves())
+    info = PlayInfo(28_693_397, 99.88, 1_218_597, 23.55, 3570)
+    reply = reverse_score(info, prepared)
+    assert reply.sets
+    for row in reply.sets:
+        assert sum(row.gems.values()) <= 15 * len(row.gear)
+        assert gear_power(row.stats, chart) == info.gear_power
+
+
+@pytest.mark.parametrize(
+    ("difficulty", "filename", "info", "mini_count"),
+    [
+        ("Hard", "Part of History (Hard) by Tobu.txt", PlayInfo(1_508_363, 100.0, 486_897, 3.10, 542), 0),
+        ("Normal", "Report 4 New World by coda.txt", PlayInfo(904_610, 100.0, 439_297, 2.06, 322), 1),
+        ("Hard", "Chartreuse Green (Hard) by t+pazolite.txt", PlayInfo(2_932_862, 100.0, 1_219_297, 2.41, 496), 2),
+    ],
+)
+def test_partial_loadouts_replay_with_empty_mini_slots(difficulty, filename, info, mini_count):
+    """Dev rows covering all three partial mini counts. Each suggested build has to play its own score."""
+    chart = load_chart(paths().chart_dir(difficulty) / filename)
+    catalog = load_catalog(paths().game_export)
+    reply = reverse_score(info, prepare_song(chart, catalog, stat_curves()))
+    matches = [found for found in reply.sets if len(found.minis) == mini_count]
+    assert matches
+    clock = np.arange(-1000.0, float(chart.timestamps[-1]) * 1000.0 + 2000.0, 1.0)
+    for row in matches:
+        assert gear_power(row.stats, chart) == info.gear_power
+        _check_partial_replay(chart, catalog, row, info.score, clock)

@@ -66,9 +66,9 @@ _PREFERRED_TIER = "T5"
 # Beyond the walk limit, search a band around the last walked timelines.
 _GREATS_SEARCHED = 16
 _GREATS_WALKED = 8
-# Partial gear combinations per search and per line.
-_GUESS_WORK = 1_200_000
-_GUESS_LINE_WORK = 150_000
+# Gear triple probes and bucket matches per search and per line.
+_GUESS_LINE_WORK = 24_000
+_GUESS_WORK = 8 * _GUESS_LINE_WORK
 _BAND_NOTES = 8
 # The most quarters only Greats can cost: an Okay costs three.
 _ONLY_GREATS = 2
@@ -162,15 +162,14 @@ class ReverseSong:
     @cached_property
     def vertices(self) -> tuple[np.ndarray, ...]:
         """Each vertex prices the same catalog for every line and every search of this song."""
-        pairs = (loadouts.shortfalls(self.space.items, self.space.starts, price) for price in self.vertex_prices)
-        short, order = zip(*pairs)
-        return self.vertex_values, self.vertex_prices, np.stack(short), np.stack(order)
+        rows = (loadouts.shortfalls(self.space.items, self.space.starts, price, self.fixed_rows, self.gpu.points) for price in self.vertex_prices)
+        return self.vertex_values, self.vertex_prices, *map(np.stack, zip(*rows))
 
     def search(self, targets: np.ndarray, power: int, budget: int, limit: int, per_line: int, step: float) -> tuple[np.ndarray, int, bool]:
         found = np.empty((limit * per_line, 18), dtype=np.int64)
         space = self.space.items, self.space.starts, self.space.gems
         query = targets, power, budget, _ITEMS_PER_TARGET, _ITEMS_PER_SETUP, per_line, step
-        done, reached, complete = loadouts.search_targets(space, self.tables.arrays, self.fixed_rows, self.gpu.points, self.vertices, query, found)
+        done, reached, complete = loadouts.search_targets(space, tuple(self.tables), self.fixed_rows, self.gpu.points, self.vertices, query, found)
         return found[:done], reached, complete
 
     def loadout_gaps(self, found: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -231,7 +230,7 @@ def prepare_song(chart: Chart, catalog: Catalog, curves: StatCurves) -> ReverseS
     return ReverseSong(
         chart, curves, dict(catalog.gears),
         {mini.name: mini for mini in song_minis(catalog.minis.values(), chart.name, chart.primary, chart.secondary)}, dict(catalog.minis),
-        space, tuple(fixed), fixed_rows, loadouts.value_tables(space), partial_space(catalog, space, fixed_rows, chart.name),
+        space, tuple(fixed), fixed_rows, loadouts.value_tables(space, fixed_rows), partial_space(catalog, space, fixed_rows, chart.name),
         values, prices, top, shapes, chart_fever, chart_head, factors(empty_stats(), curves, chart.primary, chart.secondary),
         SongTables(combo, curves.combo_ramp, fever, points, values, prices[:, 1:3], *notes, chart.primary == chart.secondary),
         {(0, 0): surfaces},
@@ -574,7 +573,7 @@ def _named_set(song: ReverseSong, found: np.ndarray, lines: FoundLines, gem_gap:
 
 
 def _guessed_set(song: ReverseSong, lines: FoundLines, t: int, budget: int) -> tuple[FoundSet | None, int]:
-    """partial_sets' guess at line t, one no max-level set reaches, within `budget` gear combinations, and how many it visited;
+    """partial_sets' guess at line t, one no max-level set reaches, within `budget` gear probes and matches, and how many it visited;
     None without the line's Perfect Points stat (a row with no Gear Power) or a guess that fits."""
     chart, space, line = song.chart, song.partial, lines.targets[t]
     stat = int(line[7])
@@ -585,8 +584,8 @@ def _guessed_set(song: ReverseSong, lines: FoundLines, t: int, budget: int) -> t
     if row is None:
         return None, used
     gear = tuple(space.names[i] for i in row[partial_sets.GEAR].tolist() if i >= 0)
-    minis = tuple(space.mini_names[i] for i in row[partial_sets.MINIS].tolist())
-    worn = tuple(zip(row[partial_sets.RANKS].tolist(), row[partial_sets.LEVELS].tolist(), row[partial_sets.ASCENSIONS].tolist()))
+    minis = tuple(space.mini_names[i] for i in row[partial_sets.MINIS].tolist() if i >= 0)
+    worn = tuple(zip(row[partial_sets.RANKS].tolist(), row[partial_sets.LEVELS].tolist(), row[partial_sets.ASCENSIONS].tolist()))[:len(minis)]
     gems = dict(zip(GEM_KINDS, (*row[partial_sets.GEMS].tolist(), int(row[partial_sets.ELEMENT_GEMS]))))
     element = chart.primary if row[partial_sets.ELEMENT_ROW] == loadouts.PRIMARY else song.space.secondary
     fixed = song.fixed[int(row[partial_sets.FIXED])]
@@ -664,13 +663,19 @@ def _sets_of(play: PlayInfo, song: ReverseSong, greats: int, limit: int) -> tupl
             best[:, 16] = t
             ranked = _ranked_sets(song, lines, t, cost, best, song.loadout_gaps(best)[0], _SHORTFALL_COST)
             named[t] = list(islice(ranked, _SETS_PER_LINE)) or [first, *matches]
+            if not greats and power > 0:
+                # A low-cost full build supports its stat line. Count the strongest witness once,
+                # independent of how many interchangeable sets the bounded search happened to list.
+                cost -= lines.max_level_weight * max(0.0, 25.0 - min(row.cost for row in named[t])) / 4.0
         listed[t] = cost
         if len(listed) >= limit:
             break
-    # Only try partial sets below the ceiling when no max-level set fits.
-    budget = 0 if at_top or named else _GUESS_WORK
+    # Far below the ceiling, a max-level match on another line need not explain the likeliest stats.
+    budget = _GUESS_LINE_WORK if named and lines.max_level_weight < 1 else 0
+    if not at_top and not named:
+        budget = _GUESS_WORK
     for t in listed:
-        if budget <= 0:
+        if budget <= 0 or t in named:
             break
         guess, used = _guessed_set(song, lines, t, min(budget, _GUESS_LINE_WORK))
         budget -= used
