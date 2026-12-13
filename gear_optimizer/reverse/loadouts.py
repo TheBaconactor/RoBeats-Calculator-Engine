@@ -43,7 +43,6 @@ GEAR_SLOTS = ("Hat", "Neck", "Face", "Shirt", "Back", "Pants")
 _ELEMENT_ROWS = 3
 _GEM_ROWS = len(STAT_GEMS) + _ELEMENT_ROWS
 _LAST_STEP = 0.02
-_UNKNOWN_GAP = 0.008
 # Over a bound's float sum: a loadout can sit exactly on the bound, and every test against it keeps that loadout.
 BOUND_ROUNDING = 1.0e-6
 
@@ -56,6 +55,7 @@ class LoadoutSpace:
     items: np.ndarray
     starts: np.ndarray
     names: tuple[str, ...]
+    color_cost: np.ndarray  # log rank by color bonus within the slot, equal bonuses share a rank
     gems: np.ndarray
     primary: str
     secondary: str
@@ -94,10 +94,14 @@ def loadout_space(catalog: Catalog, song_name: str, primary: str, secondary: str
     rows: list[np.ndarray] = []
     names: list[str] = []
     starts = [0]
+    ranks = []
 
     def add(items: Sequence[tuple[str, Mapping[str, int]]]) -> None:
         table = np.asarray([_item_row(stats, primary, secondary) for _name, stats in items], dtype=np.int64)
-        order = np.argsort(-(2 * table[:, PRIMARY] + table[:, SECONDARY]), kind="stable")
+        value = 2 * table[:, PRIMARY] + table[:, SECONDARY]
+        order = np.argsort(-value, kind="stable")
+        higher = np.r_[True, np.diff(value[order]) != 0]
+        ranks.append(np.maximum.accumulate(higher * np.arange(len(order))))
         rows.append(table[order])
         names.extend(items[index][0] for index in order.tolist())
         starts.append(starts[-1] + len(items))
@@ -107,8 +111,8 @@ def loadout_space(catalog: Catalog, song_name: str, primary: str, secondary: str
         add([(gear.name, gear.stats) for gear in gears if gear.slot == slot])
     add([(mini.name, mini.stats) for mini in song_minis(catalog.minis.values(), song_name, primary, secondary)])
     return LoadoutSpace(
-        np.concatenate(rows), np.asarray(starts, dtype=np.int64), tuple(names), _gem_table(primary, secondary), primary,
-        secondary,
+        np.concatenate(rows), np.asarray(starts, dtype=np.int64), tuple(names), np.log1p(np.concatenate(ranks)),
+        _gem_table(primary, secondary), primary, secondary,
     )
 
 
@@ -471,10 +475,11 @@ def lowest_at(space, fixed, points, stats, prices, steps):
 
 
 @jit(nopython=True, cache=True)
-def _search_scratch(levels, stats):
+def _search_scratch(levels, stats, capacity):
     """What a target's walks work in: its final stats, its openings, and _walk_exact's rows."""
     return (
         np.zeros(5, dtype=np.int64), np.empty((stats, 2), dtype=np.int64),
+        np.empty((capacity, 4), dtype=np.int64), np.empty(capacity),
         (
             np.empty(levels + 1, dtype=np.int64), np.empty((levels + 1, 7), dtype=np.int64), np.empty(levels + 1, dtype=np.int64),
             np.empty(levels + 1, dtype=np.int64), np.empty(levels + 1), np.empty(levels, dtype=np.int64),
@@ -482,99 +487,15 @@ def _search_scratch(levels, stats):
     )
 
 
-@jit(nopython=True, cache=True)
+@jit()
 def _target_loadouts(space, tables, fixed, points, vertices, query, scratch, found):
-    """The loadouts of one target row (surface, CM, FM, FT, FF, base, vertex, Perfect Points stat or negative) whose items give
-    up more than `least` and at most `most` at the vertex's prices, on every element row and TeamBuff, into found (rows: 9 item
-    indices, 7 gem values, a free place, fixed row). Returns (rows, items tried, whether every walk reached its end, whether a
-    walk started, the most any of its openings may give up). A walk cut short, by found or by the items the target may try, ends
-    the target and counts for all of those items. The vertex prices the walks; a target no subset sum holds costs its openings
-    alone. query: (target, Gear Power or negative, least, most, items it may try)."""
-    items, starts, gems = space
+    """Walk the feasible openings in widening bands of item shortfall. An infinite first band
+    searches all openings in order. A truncated walk spends the rest of the target budget."""
+    gems = space[2]
     element_rows, values, floors, layers, table_prices, removed, add, lows, highs = tables
-    vertex_values, vertex_prices = vertices
-    target, power, least, most, allowed = query
-    final, openings, walk = scratch
-    base = target[5]
-    prices = vertex_prices[target[6]]
-    bound = vertex_values[target[6]]
-    for d in range(1, 5):
-        final[d] = target[d]
-        bound -= prices[d] * target[d]
-    first_stat, last_stat = (0, points.shape[0] - 1) if target[7] < 0 else (target[7], target[7])
-    gift = _gift(fixed, prices[0])
-    best_points = points_conjugate(points, prices[0])[0]
-    short = np.empty(0)
-    order = np.empty(0, dtype=np.int64)
-    ranked = False
-    tried = written = 0
-    whole = True
-    reach = -1.0
-    for e in range(element_rows.shape[0]):
-        arrays = (floors[e], layers[e, 0], table_prices[e], element_rows[e])
-        walk_arrays = (values[e], removed, add, layers[e], lows, highs, element_rows[e])
-        for f in range(fixed.shape[0]):
-            slack = bound - gift + 2.0 * fixed[f, 5] + fixed[f, 6] + prices[0] * fixed[f, 0] - base
-            if slack < 0.0:
-                continue
-            count = _openings(arrays, gems, points, (final, base, power, fixed[f], first_stat, last_stat), openings)
-            for k in range(count):
-                stat, value = openings[k, 0], openings[k, 1]
-                room = slack - best_points + points[stat] - prices[0] * stat
-                if room < 0.0:
-                    continue
-                reach = max(reach, room)
-                if room <= least:
-                    continue
-                if tried > allowed:
-                    whole = False
-                    continue
-                if not ranked:
-                    short, order = shortfalls(items, starts, prices)
-                    ranked = True
-                final[0] = stat
-                rows, used, done = _walk_exact(space, walk_arrays, (final, fixed[f], value, short, order, least, min(room, most)), walk, found[written:], allowed - tried)
-                whole = whole and done
-                found[written : written + rows, 17] = f
-                written += rows
-                tried = tried + used if done else allowed + 1
-    return written, tried, whole, ranked, reach
-
-
-@jit(nopython=True, cache=True)
-def search_targets(space, tables, fixed, points, vertices, query, found):
-    """The loadouts of target rows (surface, CM, FM, FT, FF, base, vertex, Perfect Points stat or negative) in order, into
-    found (rows: 9 item indices, 7 gem values, target, fixed row), until `limit` targets hold loadouts or the work budget
-    ends; returns (rows, targets reached, whether every target was searched to its end). query: (targets, Gear Power or
-    negative, limit, budget, items a target may try, work per target with openings, rows per target)."""
-    targets, power, limit, budget, per_target, setup, rows_per_target = query
-    scratch = _search_scratch(tables[3].shape[1] - 1, points.shape[0])
-    work = written = held = 0
-    complete = True
-    for t in range(targets.shape[0]):
-        if held >= limit or work > budget:
-            return written, t, False
-        room = min(rows_per_target, found.shape[0] - written)
-        rows, tried, whole, opened, _reach = _target_loadouts(space, tables, fixed, points, vertices, (targets[t], power, -1.0, np.inf, per_target), scratch, found[written : written + room])
-        found[written : written + rows, 16] = t
-        written += rows
-        complete = complete and whole
-        work += setup * opened + tried
-        held += rows > 0
-    return written, targets.shape[0], complete
-
-
-@jit(nopython=True, cache=True)
-def likeliest_loadouts(space, tables, fixed, points, vertices, query, found):
-    """The loadouts of one target row whose items give up least at its vertex prices: band after band of doubling shortfall
-    from `step`, into found (search_targets' rows, the target's place left free), until found is full, a band passes what
-    the target's openings may give up, or the work budget ends; returns the rows. query: (target, Gear Power or negative,
-    the first band's width, items it may try)."""
-    items, starts, gems = space
-    element_rows, values, floors, layers, table_prices, removed, add, lows, highs = tables
-    vertex_values, vertex_prices = vertices
+    vertex_values, vertex_prices, shortfalls_by_vertex, orders = vertices
     target, power, step, allowed = query
-    final, openings, walk = _search_scratch(layers.shape[1] - 1, points.shape[0])
+    final, openings, saved_ints, saved_rooms, walk = scratch
     base = target[5]
     prices = vertex_prices[target[6]]
     bound = vertex_values[target[6]]
@@ -584,9 +505,6 @@ def likeliest_loadouts(space, tables, fixed, points, vertices, query, found):
     first_stat, last_stat = (0, points.shape[0] - 1) if target[7] < 0 else (target[7], target[7])
     gift = _gift(fixed, prices[0])
     best_points = points_conjugate(points, prices[0])[0]
-    cap = element_rows.shape[0] * fixed.shape[0] * (last_stat - first_stat + 1)
-    saved_ints = np.empty((cap, 4), dtype=np.int64)
-    saved_rooms = np.empty(cap, dtype=np.float64)
     n_open = 0
     reach = -1.0
     for e in range(element_rows.shape[0]):
@@ -606,37 +524,51 @@ def likeliest_loadouts(space, tables, fixed, points, vertices, query, found):
                 row[0], row[1], row[2], row[3] = e, f, stat, value
                 saved_rooms[n_open] = room
                 n_open += 1
-    if n_open == 0:
-        return 0
-    short, order = shortfalls(items, starts, prices)
+    if not n_open:
+        return 0, 0, False
+    short, order = shortfalls_by_vertex[target[6]], orders[target[6]]
     least, most = -1.0, step
     written = tried = 0
-    while written < found.shape[0] and tried <= allowed:
-        band_allowed = allowed - tried
-        band_tried = 0
+    while True:
         for idx in range(n_open):
             room = saved_rooms[idx]
-            if room <= least or band_tried > band_allowed:
+            if room <= least:
                 continue
-            e, f, stat, value = saved_ints[idx, 0], saved_ints[idx, 1], saved_ints[idx, 2], saved_ints[idx, 3]
-            walk_arrays = (values[e], removed, add, layers[e], lows, highs, element_rows[e])
+            e, f, stat, value = saved_ints[idx]
+            arrays = values[e], removed, add, layers[e], lows, highs, element_rows[e]
             final[0] = stat
-            rows, used, done = _walk_exact(
-                space,
-                walk_arrays,
-                (final, fixed[f], value, short, order, least, min(room, most)),
-                walk,
-                found[written:],
-                band_allowed - band_tried,
-            )
+            bounds = final, fixed[f], value, short, order, least, min(room, most)
+            rows, used, done = _walk_exact(space, arrays, bounds, walk, found[written:], allowed - tried)
             found[written : written + rows, 17] = f
             written += rows
-            band_tried = band_tried + used if done else band_allowed + 1
-        tried += band_tried
-        if most >= reach:
-            break
+            if not done:
+                return written, allowed + 1, True
+            tried += used
+        if most >= reach or written == len(found):
+            return written, tried, True
         least, most = most, most * 2.0
-    return written
+
+
+@jit()
+def search_targets(space, tables, fixed, points, vertices, query, found):
+    """Search targets in order until the item budget or the number of lines with sets is exhausted.
+    Each result holds nine items, seven gem values, the target index and the fixed row."""
+    targets, power, budget, per_target, setup, per_line, step = query
+    capacity = len(tables[0]) * len(fixed) * (len(points) if power < 0 else 1)
+    scratch = _search_scratch(tables[3].shape[1] - 1, len(points), capacity)
+    work = written = held = 0
+    complete = True
+    for t, target in enumerate(targets):
+        if held * per_line >= len(found) or work > budget:
+            return written, t, False
+        batch = found[written : written + per_line]
+        rows, tried, opened = _target_loadouts(space, tables, fixed, points, vertices, (target, power, step, per_target), scratch, batch)
+        batch[:rows, 16] = t
+        written += rows
+        complete = complete and tried <= per_target
+        work += setup * opened + tried
+        held += rows > 0
+    return written, len(targets), complete
 
 
 @jit(nopython=True, cache=True)
@@ -709,25 +641,6 @@ def gem_gaps(found, space, fixed, tables, single_color, gaps, greats):
             val = _gem_gap(stats, gems, counts, row[15], trial, tables)
             memo_k1[slot], memo_k2[slot], memo_val[slot] = k1, k2, val
             gaps[r] = val
-
-
-@jit(nopython=True, cache=True)
-def line_gaps(lines, gems, tables, gaps):
-    """Into gaps, per line (surface, CM, FM, FT, FF, base, vertex, Perfect Points stat), _gem_gap of a set that holds fever
-    stat gems and the primary's element gems, with no loadout to find first: most sets hold no Perfect Points or Combo gems.
-    A line with no stat has no such move: _UNKNOWN_GAP, about what a dev line's gap comes to."""
-    stats = np.empty(7, dtype=np.int64)
-    trial = np.empty(7, dtype=np.int64)
-    held = np.zeros(gems.shape[0], dtype=np.int64)
-    held[2 : PRIMARY + 1] = 1
-    points = tables[3]
-    for r in range(lines.shape[0]):
-        row = lines[r]
-        gaps[r] = _UNKNOWN_GAP
-        if row[7] >= 0:
-            stats[0], stats[1], stats[2], stats[3], stats[4] = row[7], row[1], row[2], row[3], row[4]
-            stats[5], stats[6] = 0, row[5] - int(points[row[7]])
-            gaps[r] = _gem_gap(stats, gems, held, PRIMARY, trial, tables)
 
 
 def time_gem_losses(space: LoadoutSpace, prices: np.ndarray) -> np.ndarray:

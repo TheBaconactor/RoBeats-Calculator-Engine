@@ -512,7 +512,8 @@ def _stat_rows(q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multipliers
             if q.greats == 0:
                 if clean < 0:
                     clean = _clean_score(q, pair, base)
-                if clean == q.score:
+                # The base includes twice the primary stat plus the secondary, three times one stat on a single color.
+                if clean == q.score and elements >= 0 and (q.single_color == 0 or elements % 3 == 0):
                     _row(pair, base, 0, 0, stat)
             elif elements > 0 and q.narrow_from > 0:
                 previous = -1

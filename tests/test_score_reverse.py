@@ -498,3 +498,49 @@ def test_small_positive_gear_multipliers_complete_reverse_classification(song):
         song,
     )
     assert over.verdict == "exploited" and over.evidence
+
+
+def test_clean_single_color_lines_have_whole_nonnegative_color_stats():
+    """On a one-color chart both color bonuses come from the same stat. Zero is possible without gear."""
+    chart = load_chart(paths().chart_dir("Normal") / "Report 4 New World by coda.txt")
+    song = prepare_song(chart, load_catalog(paths().game_export), stat_curves())
+    assert chart.primary == chart.secondary
+    for info in (PlayInfo(904_610, 100.0, 439_297, 2.06, 322), PlayInfo(439_297, 100.0, 439_297, 1.0, 0)):
+        reply = reverse_score(info, song, limit=64)
+        assert reply.stat_lines
+        for line in reply.stat_lines:
+            color = line.base - int(song.curves.f64["Perfect Points"][line.perfect_points])
+            stats = line.perfect_points + line.combo_multiplier + line.fever_multiplier + line.fever_time + line.fever_fill_rate
+            assert color >= 0 and color % 3 == 0
+            assert 5 * stats + 2 * color == info.gear_power
+
+
+def test_clean_row_recovers_the_players_stats_from_one_chart():
+    """Dev simulator, seed 20261106, Report 4, casual inventory with machine timing."""
+    chart = load_chart(paths().chart_dir("Normal") / "Report 4 New World by coda.txt")
+    song = prepare_song(chart, load_catalog(paths().game_export), stat_curves())
+    info = PlayInfo(4_945_890, 100.0, 439_297, 11.26, 2033, "Casual")
+    first = reverse_score(info, song).stat_lines[0]
+    assert (first.perfect_points, first.combo_multiplier, first.fever_multiplier, first.fever_time, first.fever_fill_rate) == (44, 21, 38, 37, 41)
+
+
+def test_one_song_ranks_equipment_across_stat_lines():
+    """Dev simulator, seed 20261106, Arcade Blasters, top inventory with pro timing."""
+    chart = load_chart(paths().chart_dir("Normal") / "Arcade Blasters by Shruggle, Velocity Music [Sound Space].txt")
+    song = prepare_song(chart, load_catalog(paths().game_export), stat_curves())
+    info = PlayInfo(9_732_848, 100.0, 318_497, 30.56, 4606)
+    answer = reverse_score(info, song)
+    first = answer.sets[0]
+    assert set(first.gear) == {f"Legendary Rush Chieftan's {slot}" for slot in ("Aura Band", "Beads", "Garb", "Hat", "Mask", "Pants")}
+    assert gear_power(first.stats, chart) == info.gear_power
+    scored = factors(first.stats, song.curves, chart.primary, chart.secondary)
+    assert fg_surface_score(scored, first.surface, chart.total_notes) == info.score
+
+
+def test_score_only_keeps_the_search_order_for_lines_with_no_banded_results():
+    """Both lines here exhaust the narrower band walk. The initial walk orders its sets by gem gap."""
+    chart = load_chart(paths().chart_dir("Normal") / "Arcade Blasters by Shruggle, Velocity Music [Sound Space].txt")
+    song = prepare_song(chart, load_catalog(paths().game_export), stat_curves())
+    reply = reverse_score(PlayInfo(6_923_256), song)
+    assert reply.sets
+    assert [(row.cost, row.gem_gap) for row in reply.sets] == sorted((row.cost, row.gem_gap) for row in reply.sets)
