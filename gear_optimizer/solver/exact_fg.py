@@ -33,7 +33,7 @@ from .exact_fg_scoring import (
 )
 from .exact_regions import _filter_fg_dual, _pincer_dual_seed, _pool_cardinality, _solve_fg_region
 from .loadout_selection import LoadoutSelection
-from .search_contracts import FgExtractRequest, PincerDual, PincerScanRequest
+from .search_contracts import FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
 from .search_inputs import SearchInputs
 
 
@@ -97,21 +97,25 @@ def solve_fg_exact(
     points = curves.f64["Perfect Points"]
     c_pp = (2.0 / 3.0) * float(points[pp_box[0]]) - 150.0
 
-    def extract_at(thresh: float, ext_dual: tuple[np.ndarray, np.ndarray] | None = None) -> tuple:
+    def extract_at(thresh: float, ext_dual: tuple[np.ndarray, np.ndarray] | None = None, surface_id: int = 0) -> tuple:
         d_pair = ext_dual if ext_dual is not None else (dual.init_values, dual.init_prices)
         return context.extract_fg(FgExtractRequest(
-            bundle, timed.timeline_key, payload, inputs.ftff_shortlist, notes, cmfm_box, ftff_box, d_pair, thresh, c_pp
+            bundle, timed.timeline_key, payload, inputs.ftff_shortlist, notes, cmfm_box, ftff_box, d_pair, thresh, c_pp,
+            shortlist_token=inputs.shortlist_token, surface_id=surface_id,
         ))
 
     cached_zero: tuple | None = None
+    cached_zero_sid = 0
     if len(elig) == 0:
-        cached_zero = extract_at(0.0)
+        cached_zero_sid = next_surface_id()
+        cached_zero = extract_at(0.0, surface_id=cached_zero_sid)
         if cached_zero[0].shape[0] == 0:
             return _rank_fg(all_fg, elig, base_eff, limit, 0)
     if len(elig) < limit:
         _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, neighbors=dual.signed.neighbors)
         if len(elig) < limit and cached_zero is None:
-            cached_zero = extract_at(0.0)
+            cached_zero_sid = next_surface_id()
+            cached_zero = extract_at(0.0, surface_id=cached_zero_sid)
             if cached_zero[0].shape[0] == 0:
                 return _rank_fg(all_fg, elig, base_eff, limit, ceil(tk_box[0]))
 
@@ -158,6 +162,7 @@ def solve_fg_exact(
                     timed.timeline_key, payload, surf, PincerDual(base_lams, base_mus, base_ve, base_vf, cost_e, cost_f),
                     bx, th, c_pp, margin, mn[3], mn[4], w_ov_m_ff, w_ov_m_ft,
                     do_sub=False, want_alive=False, stride=4, do_timing=False,
+                    surface_id=cached_zero_sid,
                 )),
                 fg_dual, points, pp_box, base_lams,
                 (
@@ -176,7 +181,12 @@ def solve_fg_exact(
             break
         t_start = eff_tk()
         ext_pair = (np.ascontiguousarray(base_ve[:, GEM_BUDGET], dtype=np.float64), base_lams)
-        sh_e0, sh_g0, u_mm0, fg_cmfm = cached_zero if (t_start == 0.0 and cached_zero is not None) else extract_at(t_start, ext_pair)
+        if t_start == 0.0 and cached_zero is not None:
+            sh_e0, sh_g0, u_mm0, fg_cmfm = cached_zero
+            reg_sid = cached_zero_sid
+        else:
+            reg_sid = next_surface_id()
+            sh_e0, sh_g0, u_mm0, fg_cmfm = extract_at(t_start, ext_pair, surface_id=reg_sid)
         if sh_e0.shape[0] > 0:
             reg_dual, reg_pincer, reg_pp = fg_dual, base_pincer, pp_box
             reg_costs = (cost_e, cost_f, w_ov_m_ff, w_ov_m_ft)
@@ -188,18 +198,23 @@ def solve_fg_exact(
                     reg_dual = filtered
                     reg_pp = (int(reg_dual.min_s[0]), int(reg_dual.max_s[0]))
                     reg_costs, reg_pincer = _init_pincer_dual(reg_dual, points, reg_pp)
-            def run_pincer(surf, d4, bx, flags, bounds, spans):
+            def run_pincer(surf, d4, bx, flags, bounds, gpu_state):
                 cost_elem, cost_free, ff_weight, ft_weight = reg_costs
                 pp_cost, min_ft, min_ff = bounds
                 do_sub, want_alive, stride, timing = flags
                 lam, mu, elem, free = d4
+                surf_id, next_sid, spans_mode = gpu_state
                 return context.pincer_scan(PincerScanRequest(
                     timed.timeline_key, payload, surf, PincerDual(lam, mu, elem, free, cost_elem, cost_free), bx,
                     eff_tk(), pp_cost, margin, min_ft, min_ff, ff_weight, ft_weight,
-                    do_sub=do_sub, want_alive=want_alive, stride=stride, do_timing=timing, row_spans=spans,
+                    do_sub=do_sub, want_alive=want_alive, stride=stride, do_timing=timing,
+                    surface_id=surf_id, next_surface_id=next_sid, gpu_spans_mode=spans_mode,
                 ))
 
-            _solve_fg_region((sh_e0, sh_g0, u_mm0, fg_cmfm), reg_dual, reg_pincer, curves, reg_pp, (run_pincer, eff_tk, eval_fg_fresh), stream_chunk, 0)
+            _solve_fg_region(
+                (sh_e0, sh_g0, u_mm0, fg_cmfm), reg_dual, reg_pincer, curves, reg_pp,
+                (run_pincer, eff_tk, eval_fg_fresh), stream_chunk, 0, surface_id=reg_sid,
+            )
         if len(elig) >= limit and tk_box[0] >= slab_t:
             break
 

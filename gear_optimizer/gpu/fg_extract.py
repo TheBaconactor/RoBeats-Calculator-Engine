@@ -23,16 +23,22 @@ _fg_ext_eff_buf = None
 _fg_ext_grt_buf = None
 _fg_ext_mm_buf = None
 _fg_ext_idx_buf = None
+_dummy_dev_eff = None
+_dummy_dev_grt = None
+_dummy_dev_mm = None
 
 
 def _clear_extraction_buffers() -> None:
     global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf
+    global _dummy_dev_eff, _dummy_dev_grt, _dummy_dev_mm
     _fg_ext_eff_buf = _fg_ext_grt_buf = _fg_ext_mm_buf = _fg_ext_idx_buf = None
+    _dummy_dev_eff = _dummy_dev_grt = _dummy_dev_mm = None
 
 
 register_reset_hook(_clear_extraction_buffers)
 
 FgExtractSpec = ti.types.struct(
+    slot=ti.i32,
     n_j=ti.i32,
     min_cm=ti.i32,
     max_cm=ti.i32,
@@ -79,8 +85,9 @@ def extract_fg_pincer_kernel(
         fields.fg_ext_count[0] = 0
         fields.vor_box[0], fields.vor_box[1], fields.vor_box[2], fields.vor_box[3] = MAX_STAT, -1, MAX_STAT, -1
     # Separable 161-thread parallel post-gem (FT, FF) reachability DP (exact <= GEM_BUDGET gems).
+    slot = spec.slot
     for ft, ff in ti.ndrange(GRID_SIZE, GRID_SIZE):
-        fields.fg_post_mask[ft, ff] = 0 if fields.shortlist_count[ft * GRID_SIZE + ff] > 0 else (GEM_BUDGET + 1)
+        fields.fg_post_mask[ft, ff] = 0 if fields.shortlist_count[slot, ft * GRID_SIZE + ff] > 0 else (GEM_BUDGET + 1)
     for ft in range(GRID_SIZE):
         for ff in range(GRID_SIZE):
             c = fields.fg_post_mask[ft, ff]
@@ -96,8 +103,8 @@ def extract_fg_pincer_kernel(
                 if c + 1 < fields.fg_post_mask[nft, ff]:
                     fields.fg_post_mask[nft, ff] = c + 1
 
-    head_len = fields.fg_meta[0]
-    body_total = fields.fg_meta[1]
+    head_len = fields.fg_meta[slot, 0]
+    body_total = fields.fg_meta[slot, 1]
     s_head = ti.cast(head_len * (head_len + 1), ti.f32) * ti.f32(0.005)
     f_h = ti.cast(head_len, ti.f32) - s_head
     pos_c = ti.i32(1) if spec.c_pp >= 0.0 else ti.i32(0)
@@ -116,10 +123,10 @@ def extract_fg_pincer_kernel(
         ff = spec.min_ff + (cell % n_ff)
         if fields.fg_post_mask[ft, ff] > GEM_BUDGET:
             continue
-        fid = fields.fg_frontier_idx[ft, ff]
+        fid = fields.fg_frontier_idx[slot, ft, ff]
         if fid < 0:
             continue
-        off, length = fields.fg_f_off[fid], fields.fg_f_len[fid]
+        off, length = fields.fg_f_off[slot, fid], fields.fg_f_len[slot, fid]
         if lane >= length:
             continue
         ft_f, ff_f = ti.cast(ft, ti.f32), ti.cast(ff, ti.f32)
@@ -142,7 +149,7 @@ def extract_fg_pincer_kernel(
                 b_cell = bv
         if b_cell <= 0.0:
             continue
-        max_bf = fields.fg_f_max_bf[fid]
+        max_bf = fields.fg_f_max_bf[slot, fid]
         phi_fid_hi = ((ti.cast(max_bf, ti.f32) + s_head) * c_hi + f_h) * f_hi + ti.cast(body_total - max_bf, ti.f32) * c_hi
         th_fid = spec.threshold if pos_c != 0 else ti.max(ti.f32(0.0), spec.threshold + spec.c_pp * phi_fid_hi)
         if b_cell * phi_fid_hi * 1.00002 < th_fid - 2.0:
@@ -306,6 +313,7 @@ def read_fg_ext_meta_kernel(meta_out: _I32_1D):
 @ti.kernel
 def read_fg_ext_surfaces_kernel(
     n_u: ti.i32,
+    store_dev: ti.i32,
     eff_src: _F32_2D,
     grt_src: _F32_2D,
     mm_src: _I32_2D,
@@ -313,8 +321,12 @@ def read_fg_ext_surfaces_kernel(
     eff_dst: _F32_2D,
     grt_dst: _F32_2D,
     mm_dst: _I32_2D,
+    eff_dev: _F32_2D,
+    grt_dev: _F32_2D,
+    mm_dev: _I32_2D,
 ):
-    """Compact extracted FG surfaces into deterministic `(ft, ff, surface_row)` order on GPU."""
+    """Compact extracted FG surfaces into deterministic `(ft, ff, surface_row)` order on GPU,
+    optionally mirroring directly into the slot's GPU-resident pincer surface buffers."""
     for ft, ff in ti.ndrange(GRID_SIZE, GRID_SIZE):
         fields.fg_post_mask[ft, ff] = 0
     for u in range(n_u):
@@ -370,20 +382,32 @@ def read_fg_ext_surfaces_kernel(
                 gap //= 3
     for out_i in range(n_u):
         u = idx_buf[out_i]
-        for d in ti.static(range(4)):
-            eff_dst[out_i, d] = eff_src[u, d]
-            grt_dst[out_i, d] = grt_src[u, d]
         ft_u = mm_src[u, 0]
+        ff_u = mm_src[u, 2]
+        ff3_u = mm_src[u, 3]
+        for d in ti.static(range(4)):
+            ev = eff_src[u, d]
+            gv = grt_src[u, d]
+            eff_dst[out_i, d] = ev
+            grt_dst[out_i, d] = gv
+            if store_dev != 0:
+                eff_dev[out_i, d] = ev
+                grt_dev[out_i, d] = gv
         mm_dst[out_i, 0] = ft_u
         mm_dst[out_i, 1] = ft_u
-        mm_dst[out_i, 2] = mm_src[u, 2]
-        mm_dst[out_i, 3] = mm_src[u, 3]
+        mm_dst[out_i, 2] = ff_u
+        mm_dst[out_i, 3] = ff3_u
+        if store_dev != 0:
+            mm_dev[out_i, 0] = ft_u
+            mm_dev[out_i, 1] = ft_u
+            mm_dev[out_i, 2] = ff_u
+            mm_dev[out_i, 3] = ff3_u
 
 
 def extract_fg_pincer_gpu(
-    request: FgExtractRequest, abort_requested: Callable[[], bool],
+    request: FgExtractRequest, abort_requested: Callable[[], bool], *, slot: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]:
-    """Extract the FG surfaces from resident FG bundle and Base timeline tables."""
+    """Extract the FG surfaces from `slot`'s resident FG bundle and Base timeline tables."""
     bundle, tl_key, tl_payload = request.bundle, request.key, request.payload
     shortlist = request.shortlist
     head_len, body_total = request.notes
@@ -399,7 +423,7 @@ def extract_fg_pincer_gpu(
     )
     if (
         min_cm > max_cm or min_fm > max_fm or min_ft > max_ft or min_ff > max_ff
-        or bundle.pool.frontier_offsets.shape[0] == 0 or bundle.pool.pattern_ids.shape[0] == 0
+        or (bundle is not None and (bundle.pool.frontier_offsets.shape[0] == 0 or bundle.pool.pattern_ids.shape[0] == 0))
     ):
         return empty
     if abort_requested():
@@ -411,9 +435,14 @@ def extract_fg_pincer_gpu(
     def run():
         global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf
         device.ensure_ready()
-        device.upload_shortlist(shortlist)
-        device.ensure_pincer_base_dp(tl_key, tl_payload)
-        surf_buf, _pw_buf, pm_buf = upload_fg_bundle(bundle, head_len, body_total)
+        if shortlist is not None:
+            device.upload_shortlist(shortlist, token=request.shortlist_token, slot=slot)
+        device.ensure_pincer_base_dp(tl_key, tl_payload, slot=slot)
+        if bundle is not None:
+            surf_buf, _pw_buf, pm_buf = upload_fg_bundle(bundle, head_len, body_total, slot=slot)
+        else:
+            from .fg_upload import fg_slot_buffers
+            surf_buf, _pw_buf, pm_buf = fg_slot_buffers(slot)
         if _fg_ext_eff_buf is None:
             _fg_ext_eff_buf = ti.ndarray(dtype=ti.f32, shape=(_FG_MIN_EXT_CAP, 4))
             _fg_ext_grt_buf = ti.ndarray(dtype=ti.f32, shape=(_FG_MIN_EXT_CAP, 4))
@@ -422,6 +451,7 @@ def extract_fg_pincer_gpu(
         while True:
             cap = int(_fg_ext_eff_buf.shape[0])
             spec = FgExtractSpec(
+                slot=slot,
                 n_j=int(val32.shape[0]),
                 min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
                 min_ft=min_ft, max_ft=max_ft, min_ff=min_ff, max_ff=max_ff,
@@ -445,9 +475,26 @@ def extract_fg_pincer_gpu(
         eff_np = np.empty((n_ext, 4), dtype=np.float32)
         grt_np = np.empty((n_ext, 4), dtype=np.float32)
         mm_np = np.empty((n_ext, 4), dtype=np.int32)
-        read_fg_ext_surfaces_kernel(
-            n_ext, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf, eff_np, grt_np, mm_np
-        )
+        if request.surface_id != 0:
+            eff_dev, grt_dev, mm_dev = device.ensure_pincer_surface_buffers(slot, n_ext)
+            read_fg_ext_surfaces_kernel(
+                n_ext, 1, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf,
+                eff_np, grt_np, mm_np, eff_dev, grt_dev, mm_dev,
+            )
+            st = device.slot_state(slot)
+            st.pincer_surf_id = request.surface_id
+            st.pincer_n_u = n_ext
+            st.pincer_spans_id = 0
+        else:
+            global _dummy_dev_eff, _dummy_dev_grt, _dummy_dev_mm
+            if _dummy_dev_eff is None:
+                _dummy_dev_eff = ti.ndarray(dtype=ti.f32, shape=(1, 4))
+                _dummy_dev_grt = ti.ndarray(dtype=ti.f32, shape=(1, 4))
+                _dummy_dev_mm = ti.ndarray(dtype=ti.i32, shape=(1, 4))
+            read_fg_ext_surfaces_kernel(
+                n_ext, 0, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf,
+                eff_np, grt_np, mm_np, _dummy_dev_eff, _dummy_dev_grt, _dummy_dev_mm,
+            )
         return eff_np, grt_np, mm_np, (int(meta[1]), int(meta[2]), int(meta[3]), int(meta[4]))
 
     return device.with_vulkan_retry(run)

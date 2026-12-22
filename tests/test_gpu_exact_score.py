@@ -27,6 +27,9 @@ pytestmark = pytest.mark.gpu
 
 
 _I32 = ti.types.ndarray(dtype=ti.i32, ndim=1)
+_I32_2D = ti.types.ndarray(dtype=ti.i32, ndim=2)
+_U32_2D = ti.types.ndarray(dtype=ti.u32, ndim=2)
+_F32_2D = ti.types.ndarray(dtype=ti.f32, ndim=2)
 _U64 = ti.types.ndarray(dtype=ti.u64, ndim=1)
 
 
@@ -116,28 +119,32 @@ def test_a_note_scores_the_games_floor_where_float32_cannot_tell():
 @ti.kernel
 def _pair_columns(
     stats: ti.types.vector(7, ti.i32), budget: ti.i32, base_init: ti.i32, flags: GpuColorFlags, n_surfaces: ti.i32,
+    tl_body: _I32_2D, tl_masks: _U32_2D, tl_shape: _F32_2D,
     out: ti.types.ndarray(dtype=ti.i32, ndim=4),
 ):
     """Per surface and (CM, FM) pair: its score, its bound, the score it is sure of, and the score a floor of its own, or
     of one above it, returns."""
     for pool_idx, g_cm, g_fm in ti.ndrange(n_surfaces, 21, 21):
-        ctx = search_context(budget, stats, base_init, flags, pool_idx)
-        score = pair_score(ctx, g_cm * 3, g_fm * 3, 0)
+        ctx = search_context(0, budget, stats, base_init, flags, pool_idx, tl_shape)
+        score = pair_score(ctx, g_cm * 3, g_fm * 3, 0, tl_body, tl_masks)
         out[pool_idx, g_cm, g_fm, 0] = score
         out[pool_idx, g_cm, g_fm, 1] = ti.cast(pair_bound(ctx, g_cm * 3, g_fm * 3), ti.i32)
-        out[pool_idx, g_cm, g_fm, 2] = pair_floor(ctx, g_cm * 3, g_fm * 3)
-        out[pool_idx, g_cm, g_fm, 3] = pair_score(ctx, g_cm * 3, g_fm * 3, score)
-        out[pool_idx, g_cm, g_fm, 4] = pair_score(ctx, g_cm * 3, g_fm * 3, score + 100_000)
+        out[pool_idx, g_cm, g_fm, 2] = pair_floor(ctx, g_cm * 3, g_fm * 3, tl_body)
+        out[pool_idx, g_cm, g_fm, 3] = pair_score(ctx, g_cm * 3, g_fm * 3, score, tl_body, tl_masks)
+        out[pool_idx, g_cm, g_fm, 4] = pair_score(ctx, g_cm * 3, g_fm * 3, score + 100_000, tl_body, tl_masks)
 
 
 def test_a_pairs_bound_and_floor_hold_its_score_and_a_floor_keeps_it():
     inputs = search_inputs(song(n_notes=400, name="Pairs"))
     device.ensure_ready()
-    device.upload_timeline(inputs.timed_song.timeline_key, exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload)
+    tl_body, tl_masks, tl_shape = device.upload_timeline(
+        inputs.timed_song.timeline_key,
+        exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload,
+    )
     stats = ti.Vector([60, 60, 60, 80, 60, 60, 60], dt=ti.i32)
     n_surfaces = 64
     out = np.zeros((n_surfaces, 21, 21, 5), dtype=np.int32)
-    _pair_columns(stats, 60, 220, gpu_color_flags(inputs.color_flags), n_surfaces, out)
+    _pair_columns(stats, 60, 220, gpu_color_flags(inputs.color_flags), n_surfaces, tl_body, tl_masks, tl_shape, out)
     ti.sync()
     scores = out[..., 0]
     assert np.all(scores > 0)
@@ -150,10 +157,14 @@ def test_a_pairs_bound_and_floor_hold_its_score_and_a_floor_keeps_it():
 @ti.kernel
 def _surface_scores(
     stats: ti.types.vector(7, ti.i32), flags: GpuColorFlags, pools: _I32, bases: _I32, combo_stats: _I32, fever_stats: _I32,
+    tl_body: _I32_2D, tl_masks: _U32_2D, tl_shape: _F32_2D,
     out: _I32,
 ):
     for i in range(pools.shape[0]):
-        out[i] = _surface_score(search_context(60, stats, 220, flags, pools[i]), bases[i], combo_stats[i], fever_stats[i], 0)
+        out[i] = _surface_score(
+            search_context(0, 60, stats, 220, flags, pools[i], tl_shape),
+            bases[i], combo_stats[i], fever_stats[i], 0, tl_body, tl_masks,
+        )
 
 
 def test_a_surface_scores_as_score_py():
@@ -161,7 +172,7 @@ def test_a_surface_scores_as_score_py():
     inputs = search_inputs(song(n_notes=400, name="Surfaces"))
     device.ensure_ready()
     payload = exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
-    device.upload_timeline(inputs.timed_song.timeline_key, payload)
+    tl_body, tl_masks, tl_shape = device.upload_timeline(inputs.timed_song.timeline_key, payload)
     rng = np.random.default_rng(3)
     n = 20_000
     pools = rng.integers(0, int(payload.frontier_pool_used), n).astype(np.int32)
@@ -170,7 +181,10 @@ def test_a_surface_scores_as_score_py():
     fever_stats = rng.integers(0, 161, n).astype(np.int32)
     out = np.zeros(n, dtype=np.int32)
     stats = ti.Vector([60, 60, 60, 80, 60, 60, 60], dt=ti.i32)
-    _surface_scores(stats, gpu_color_flags(inputs.color_flags), pools, bases, combo_stats, fever_stats, out)
+    _surface_scores(
+        stats, gpu_color_flags(inputs.color_flags), pools, bases, combo_stats, fever_stats,
+        tl_body, tl_masks, tl_shape, out,
+    )
     ti.sync()
     for i in range(n):
         pool = pools[i]
@@ -189,16 +203,17 @@ def test_a_surface_scores_as_score_py():
 @ti.kernel
 def _valid_pair_columns(
     stats: ti.types.vector(7, ti.i32), budget: ti.i32, base_init: ti.i32, flags: GpuColorFlags, n_surfaces: ti.i32,
+    tl_body: _I32_2D, tl_masks: _U32_2D, tl_shape: _F32_2D,
     out: ti.types.ndarray(dtype=ti.i32, ndim=4),
 ):
     for pool_idx, g_cm, g_fm in ti.ndrange(n_surfaces, 21, 21):
         if g_cm * 3 + g_fm * 3 <= budget:
-            ctx = search_context(budget, stats, base_init, flags, pool_idx)
-            score = pair_score(ctx, g_cm * 3, g_fm * 3, 0)
+            ctx = search_context(0, budget, stats, base_init, flags, pool_idx, tl_shape)
+            score = pair_score(ctx, g_cm * 3, g_fm * 3, 0, tl_body, tl_masks)
             out[pool_idx, g_cm, g_fm, 0] = score
             out[pool_idx, g_cm, g_fm, 1] = ti.cast(pair_bound(ctx, g_cm * 3, g_fm * 3), ti.i32)
-            out[pool_idx, g_cm, g_fm, 2] = pair_floor(ctx, g_cm * 3, g_fm * 3)
-            out[pool_idx, g_cm, g_fm, 3] = pair_score(ctx, g_cm * 3, g_fm * 3, score)
+            out[pool_idx, g_cm, g_fm, 2] = pair_floor(ctx, g_cm * 3, g_fm * 3, tl_body)
+            out[pool_idx, g_cm, g_fm, 3] = pair_score(ctx, g_cm * 3, g_fm * 3, score, tl_body, tl_masks)
         else:
             for c in ti.static(range(4)):
                 out[pool_idx, g_cm, g_fm, c] = 0
@@ -209,7 +224,7 @@ def test_gpu_pair_bound_and_floor_admissible_at_extreme_stat_corners():
     inputs = search_inputs(song(n_notes=2500, name="ExtremePairs"))
     device.ensure_ready()
     payload = exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
-    device.upload_timeline(inputs.timed_song.timeline_key, payload)
+    tl_body, tl_masks, tl_shape = device.upload_timeline(inputs.timed_song.timeline_key, payload)
     n_surfaces = min(32, int(payload.frontier_pool_used))
     flags = gpu_color_flags(inputs.color_flags)
     cases = (
@@ -220,7 +235,10 @@ def test_gpu_pair_bound_and_floor_admissible_at_extreme_stat_corners():
     )
     out = np.zeros((n_surfaces, 21, 21, 4), dtype=np.int32)
     for stat_vec, budget, base_init in cases:
-        _valid_pair_columns(ti.Vector(stat_vec, dt=ti.i32), budget, base_init, flags, n_surfaces, out)
+        _valid_pair_columns(
+            ti.Vector(stat_vec, dt=ti.i32), budget, base_init, flags, n_surfaces,
+            tl_body, tl_masks, tl_shape, out,
+        )
         ti.sync()
         # Only valid pairs (3*g_cm + 3*g_fm <= budget) are legal allocations.
         g_cm = np.arange(21)[None, :, None] * 3

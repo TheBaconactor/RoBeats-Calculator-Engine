@@ -15,11 +15,13 @@ from .fields import (
 from .runtime import ti
 from .scoring import (
     shape_value,
+    tl_shape_vec,
 )
 
 VoronoiScanSpec = ti.types.struct(
     n_u=ti.i32,
     u_offset=ti.i32,
+    surf_offset=ti.i32,
     n_j=ti.i32,
     min_cm=ti.i32,
     max_cm=ti.i32,
@@ -38,6 +40,7 @@ VoronoiPincerSpec = ti.types.struct(
     do_timing=ti.i32,
     n_u=ti.i32,
     u_offset=ti.i32,
+    surf_offset=ti.i32,
     n_j=ti.i32,
     min_cm=ti.i32,
     max_cm=ti.i32,
@@ -81,17 +84,17 @@ def _fg_base_dominates(
 
 
 @ti.kernel
-def pincer_base_dp_init_kernel():
-    """Populate step-0 Base witness surfaces across the 161x161 (FT, FF) grid directly from resident GPU VRAM."""
+def pincer_base_dp_init_kernel(slot: ti.i32, tl_shape: ti.types.ndarray(dtype=ti.f32, ndim=2)):
+    """Populate step-0 Base witness surfaces across the 161x161 (FT, FF) grid from `slot`'s resident timeline."""
     c160 = fields.ref_cm_field[MAX_STAT]
     f160 = fields.ref_fm_field[MAX_STAT]
     for ft, ff in ti.ndrange(GRID_SIZE, GRID_SIZE):
-        off = fields.grid_frontier_offset[ft, ff]
-        cnt = fields.grid_frontier_count[ft, ff]
+        off = fields.grid_frontier_offset[slot, ft, ff]
+        cnt = fields.grid_frontier_count[slot, ft, ff]
         best_v = ti.f32(-1.0)
         best_sh = ti.Vector([0.0, 0.0, 0.0, 0.0])
         for k in range(off, off + cnt):
-            sh = fields.grid_frontier_shape_pool[k]
+            sh = tl_shape_vec(tl_shape, k)
             v = shape_value(sh, c160, f160)
             if v > best_v:
                 best_v = v
@@ -376,7 +379,8 @@ def _voronoi_scan_row(
             row_ok = 0
     elif ti.static(mode == _WITNESS_EXTRACT):
         sl_floor = ti.max(ti.f32(0.0), ti.cast(ti.max(0, target_sl) - 4, ti.f32) * ti.f32(1.0 / VORONOI_SLACK_SCALE))
-    sh = ti.Vector([eff[u, i] for i in ti.static(range(4))])
+    u_src = spec.surf_offset + u
+    sh = ti.Vector([eff[u_src, i] for i in ti.static(range(4))])
     cv = fields.ref_cm_field[cm]
     al, be = sh[0] * cv + sh[2], sh[1] * cv + sh[3]
     if row_ok != 0:
@@ -387,7 +391,7 @@ def _voronoi_scan_row(
                 row_ok = 0
                 break
     if row_ok != 0:
-        mm = ti.Vector([bounds[u, i] for i in ti.static(range(4))])
+        mm = ti.Vector([bounds[u_src, i] for i in ti.static(range(4))])
         row_fm_lo, row_fm_hi = MAX_STAT, -1
         prev_m, prev_sl = ti.i32(-1), ti.i32(-1)
         fm0 = spec.min_fm

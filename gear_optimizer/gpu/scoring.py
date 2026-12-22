@@ -130,6 +130,7 @@ def gem_weights(flags: GpuColorFlags) -> ti.types.vector(4, ti.i32):
 
 # What one surface's search needs of the genome, the budget and the surface.
 SearchContext = ti.types.struct(
+    slot=ti.i32,
     budget=ti.i32,
     max_pp_gems=ti.i32,
     max_cm_gems=ti.i32,
@@ -158,21 +159,28 @@ def gems_to_cap(stat: ti.i32, gain: ti.i32) -> ti.i32:
 
 
 @ti.func
+def tl_shape_vec(tl_shape: ti.template(), pool_idx: ti.i32) -> ti.types.vector(4, ti.f32):
+    return ti.Vector([tl_shape[pool_idx, 0], tl_shape[pool_idx, 1], tl_shape[pool_idx, 2], tl_shape[pool_idx, 3]])
+
+
+@ti.func
 def search_context(
-    budget: ti.i32, stats: ti.types.vector(7, ti.i32), base_init: ti.i32, flags: GpuColorFlags, pool_idx: ti.i32
+    slot: ti.i32, budget: ti.i32, stats: ti.types.vector(7, ti.i32), base_init: ti.i32, flags: GpuColorFlags,
+    pool_idx: ti.i32, tl_shape: ti.template(),
 ) -> SearchContext:
     """The search of surface pool_idx with `budget` gems, for pre-gem stats and base_init: their 2 x primary + secondary."""
-    return surface_context(budget, stats, base_init, flags, pool_idx, fields.grid_frontier_shape_pool[pool_idx])
+    return surface_context(slot, budget, stats, base_init, flags, pool_idx, tl_shape_vec(tl_shape, pool_idx))
 
 
 @ti.func
 def surface_context(
-    budget: ti.i32, stats: ti.types.vector(7, ti.i32), base_init: ti.i32, flags: GpuColorFlags,
+    slot: ti.i32, budget: ti.i32, stats: ti.types.vector(7, ti.i32), base_init: ti.i32, flags: GpuColorFlags,
     pool_idx: ti.i32, shape: ti.types.vector(4, ti.f32),
 ) -> SearchContext:
     weights = gem_weights(flags)
     allow_pp: ti.i32 = ti.cast((flags.is_p_pp != 0) | (flags.is_s_pp != 0), ti.i32)
     return SearchContext(
+        slot=slot,
         budget=budget,
         max_pp_gems=ti.min(budget, gems_to_cap(stats[0], STAT_GEM_GAIN_NORMAL) * allow_pp),
         max_cm_gems=ti.min(budget, gems_to_cap(stats[1], STAT_GEM_GAIN_NORMAL)),
@@ -227,11 +235,14 @@ def _score_note(
 
 
 @ti.func
-def _surface_score(ctx: SearchContext, base: ti.i32, combo_stat: ti.i32, fever_stat: ti.i32, floor: ti.i32) -> ti.i32:
+def _surface_score(
+    ctx: SearchContext, base: ti.i32, combo_stat: ti.i32, fever_stat: ti.i32, floor: ti.i32,
+    tl_body: ti.template(), tl_masks: ti.template(),
+) -> ti.i32:
     """The exact score of a surface; -1 if it stays below `floor`, which the notes past the head and the head's sum before
     floors can tell."""
-    body_fever = fields.grid_frontier_body_fever_pool[ctx.pool_idx]
-    body_normal = fields.grid_frontier_body_normal_pool[ctx.pool_idx]
+    body_fever = tl_body[ctx.pool_idx, 0]
+    body_normal = tl_body[ctx.pool_idx, 1]
     base_f = ti.cast(base, ti.f32)
     fm_f = fields.ref_fm_field[fever_stat]
     score = (body_fever * _score_note(base, base_f, combo_stat, COMBO_RAMP_NOTES, fever_stat, fm_f, ti.u32(1))) + (
@@ -242,12 +253,12 @@ def _surface_score(ctx: SearchContext, base: ti.i32, combo_stat: ti.i32, fever_s
     if score + ti.cast(head_sum + _HEAD_MARGIN, ti.i32) < floor:
         score = -1
     else:
-        head_len = fields.song_head_len[0]
+        head_len = fields.song_head_len[ctx.slot]
         for wi in range(4):
             start = wi << 5
             if start < head_len:
                 end = ti.min(head_len, start + 32)
-                bits = fields.grid_frontier_masks_bits_pool[ctx.pool_idx, wi]
+                bits = tl_masks[ctx.pool_idx, wi]
                 for note in range(start, end):
                     score += _score_note(base, base_f, combo_stat, note, fever_stat, fm_f, bits & ti.u32(1))
                     bits >>= ti.u32(1)
@@ -302,11 +313,10 @@ def pair_bound(ctx: SearchContext, g_cm: ti.i32, g_fm: ti.i32) -> ti.f32:
 
 
 @ti.func
-def pair_floor(ctx: SearchContext, g_cm: ti.i32, g_fm: ti.i32) -> ti.i32:
+def pair_floor(ctx: SearchContext, g_cm: ti.i32, g_fm: ti.i32, tl_body: ti.template()) -> ti.i32:
     """A score the pair is sure to reach: its value less a floor on each note, with a margin over the float order."""
     notes: ti.i32 = (
-        fields.grid_frontier_body_fever_pool[ctx.pool_idx] + fields.grid_frontier_body_normal_pool[ctx.pool_idx]
-        + fields.song_head_len[0]
+        tl_body[ctx.pool_idx, 0] + tl_body[ctx.pool_idx, 1] + fields.song_head_len[ctx.slot]
     )
     raw = _pair_base(ctx, g_cm, g_fm) * shape_value(
         ctx.shape, lookup_ref_cm(ctx.cur_cm + (g_cm * STAT_GEM_GAIN_NORMAL)),
@@ -316,11 +326,13 @@ def pair_floor(ctx: SearchContext, g_cm: ti.i32, g_fm: ti.i32) -> ti.i32:
 
 
 @ti.func
-def pair_score(ctx: SearchContext, g_cm: ti.i32, g_fm: ti.i32, floor: ti.i32) -> ti.i32:
+def pair_score(
+    ctx: SearchContext, g_cm: ti.i32, g_fm: ti.i32, floor: ti.i32, tl_body: ti.template(), tl_masks: ti.template()
+) -> ti.i32:
     """The exact score of a (CM, FM) pair, its PP gems from the prefix table (-1 below `floor`: _surface_score)."""
     return _surface_score(
         ctx, ti.cast(_pair_base(ctx, g_cm, g_fm), ti.i32), _stat_index(ctx.cur_cm + (g_cm * STAT_GEM_GAIN_NORMAL)),
-        _stat_index(ctx.cur_fm + (g_fm * STAT_GEM_GAIN_FEVER)), floor,
+        _stat_index(ctx.cur_fm + (g_fm * STAT_GEM_GAIN_FEVER)), floor, tl_body, tl_masks,
     )
 
 
@@ -362,6 +374,8 @@ def _search_fine_tile(
     floor_value: ti.f32,
     box: ti.types.vector(4, ti.i32),
     exact: ti.template(),
+    tl_body: ti.template(),
+    tl_masks: ti.template(),
 ) -> ti.types.vector(5, ti.i32):
     """Exact or bound scan over one surviving fine tile [cm0..cm1] x [fm0..fm1]."""
     g_cm: ti.i32 = box[0]
@@ -383,7 +397,7 @@ def _search_fine_tile(
                             ctx, ti.cast(base_value, ti.i32),
                             _stat_index(ctx.cur_cm + (g_cm * STAT_GEM_GAIN_NORMAL)),
                             _stat_index(ctx.cur_fm + (g_fm * STAT_GEM_GAIN_FEVER)),
-                            ti.max(best[0], floor),
+                            ti.max(best[0], floor), tl_body, tl_masks,
                         )
                     g_pp: ti.i32 = _best_pp_gems(ctx, ctx.budget - g_cm - g_fm)
                     if _improves(score, g_cm, g_fm, g_pp, best):
@@ -395,7 +409,8 @@ def _search_fine_tile(
 
 @ti.func
 def surface_search(
-    ctx: SearchContext, floor: ti.i32, exact: ti.template(), seed_cm: ti.i32 = -1, seed_fm: ti.i32 = -1
+    ctx: SearchContext, floor: ti.i32, exact: ti.template(), seed_cm: ti.i32 = -1, seed_fm: ti.i32 = -1,
+    tl_body: ti.template() = None, tl_masks: ti.template() = None,
 ) -> ti.types.vector(5, ti.i32):
     """The best [score, PP, CM, FM, element gems] on one surface. Exact: a pair whose bound is below `floor` (the caller's
     incumbent: a result under it cannot win) is not scored. Else the scores are the pairs' bounds: no result on the
@@ -414,7 +429,7 @@ def surface_search(
         s_cm: ti.i32 = ti.min(seed_cm, ctx.max_cm_gems)
         s_fm: ti.i32 = ti.min(seed_fm, ti.min(ctx.max_fm_gems, ctx.budget - s_cm))
         if pair_bound(ctx, s_cm, s_fm) >= floor_value:
-            s_score = pair_score(ctx, s_cm, s_fm, floor)
+            s_score = pair_score(ctx, s_cm, s_fm, floor, tl_body, tl_masks)
             if s_score >= floor:
                 s_pp: ti.i32 = _best_pp_gems(ctx, ctx.budget - s_cm - s_fm)
                 best = ti.Vector([s_score, s_pp, s_cm, s_fm, ctx.budget - s_cm - s_fm - s_pp])
@@ -451,7 +466,8 @@ def surface_search(
                             tile_bound: ti.f32 = _bound_upper(_pair_base(ctx, g_cm0, g_fm0) * ((b_alpha * tile_fm) + b_beta))
                             if tile_bound > ti.cast(best[0], ti.f32) and tile_bound >= floor_value:
                                 best = _search_fine_tile(
-                                    ctx, best, floor, floor_value, ti.Vector([g_cm0, cm1, g_fm0, fm1]), exact
+                                    ctx, best, floor, floor_value, ti.Vector([g_cm0, cm1, g_fm0, fm1]), exact,
+                                    tl_body, tl_masks,
                                 )
                             g_fm0 = fm1 + 1
                     g_cm0 = cm1 + 1
@@ -508,11 +524,15 @@ def reference_bound(reference, base: ti.f32, shape: ti.types.vector(4, ti.f32)) 
 
 @ti.func
 def exact_gem_search(
+    slot: ti.i32,
     option: ti.types.vector(4, ti.i32),
     stats: ti.types.vector(7, ti.i32),
     flags: GpuColorFlags,
     floor: ti.i32,
     reference,
+    tl_body: ti.template(),
+    tl_masks: ti.template(),
+    tl_shape: ti.template(),
     seed_cm: ti.i32 = -1,
     seed_fm: ti.i32 = -1,
 ) -> ti.types.vector(5, ti.i32):
@@ -523,8 +543,12 @@ def exact_gem_search(
     base: ti.f32 = ti.cast(base_init + (budget * gem_weights(flags)[3]), ti.f32)
     for pool_idx in range(option[0], option[0] + option[1]):
         cur_floor = ti.max(floor, result[0] + 1)
-        if reference_bound(reference, base, fields.grid_frontier_shape_pool[pool_idx]) >= ti.cast(cur_floor, ti.f32):
-            candidate = surface_search(search_context(budget, stats, base_init, flags, pool_idx), cur_floor, True, seed_cm, seed_fm)
+        shape = tl_shape_vec(tl_shape, pool_idx)
+        if reference_bound(reference, base, shape) >= ti.cast(cur_floor, ti.f32):
+            candidate = surface_search(
+                surface_context(slot, budget, stats, base_init, flags, pool_idx, shape),
+                cur_floor, True, seed_cm, seed_fm, tl_body, tl_masks,
+            )
             if candidate[0] > result[0]:
                 result = candidate
     return result

@@ -1,6 +1,7 @@
 """Song inputs for the exact loadout solver."""
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -21,3 +22,6 @@ class SearchInputs:
     slot_count: np.ndarray
     base_fixed_stats_arr: np.ndarray
     ftff_shortlist: FtffShortlist
+    pool_token: tuple[Any, ...] | None = None
+    shortlist_token: tuple[Any, ...] | None = None
+    cached_dual: tuple[Any, ...] | None = None

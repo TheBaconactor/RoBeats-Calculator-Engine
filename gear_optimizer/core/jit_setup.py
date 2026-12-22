@@ -34,8 +34,13 @@ def bounded_threads(count: int):
         numba.set_num_threads(previous)
 
 
+def set_num_threads(count: int) -> None:
+    """Set Numba's OpenMP/TBB thread count for this process."""
+    numba.set_num_threads(count)
+
+
 def jit(nopython: bool = True, cache: bool = True, nogil: bool = True, inline: str = "never", *, parallel: bool = False) -> Callable[[_F], _F]:
     return numba.jit(nopython=nopython, cache=cache, nogil=nogil, inline=inline, parallel=parallel)
 
 
-__all__ = ["bounded_threads", "jit", "prange"]
+__all__ = ["bounded_threads", "jit", "prange", "set_num_threads"]

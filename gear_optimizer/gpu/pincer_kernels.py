@@ -236,9 +236,10 @@ def _pincer_scan_row(
             row_ok = 0
     elif ti.static(mode == _WITNESS_EXTRACT):
         sl_floor = ti.max(ti.f32(0.0), ti.cast(ti.max(0, target_sl) - 4, ti.f32) * ti.f32(1.0 / VORONOI_SLACK_SCALE))
-    ft, ff = bounds[u, 0], bounds[u, 2]
-    sh = ti.Vector([eff[u, i] for i in ti.static(range(4))])
-    sg = ti.Vector([great[u, i] for i in ti.static(range(4))])
+    u_src = spec.surf_offset + u
+    ft, ff = bounds[u_src, 0], bounds[u_src, 2]
+    sh = ti.Vector([eff[u_src, i] for i in ti.static(range(4))])
+    sg = ti.Vector([great[u_src, i] for i in ti.static(range(4))])
     cv0 = fields.ref_cm_field[cm0]
     cv1 = cv0
     cv_g = cv0
@@ -383,6 +384,58 @@ def voronoi_pincer_chunk_kernel(
             w_tid = fields.vor_c_wtid[m]
             if w_tid < n_tid:
                 _pincer_scan_row(spec, eff, great, bounds, is_unit_stride, w_tid, _WITNESS_EXTRACT, m, fields.vor_c_wsl[m], spans)
+
+
+@ti.kernel
+def upload_pincer_surfaces_kernel(
+    n_u: ti.i32,
+    eff_src: _F32_ROWS, grt_src: _F32_ROWS, mm_src: _I32_ROWS,
+    eff_dst: _F32_ROWS, grt_dst: _F32_ROWS, mm_dst: _I32_ROWS,
+):
+    """Upload FG Pincer surfaces once into GPU-resident slot buffers."""
+    for u in range(n_u):
+        for d in ti.static(range(4)):
+            eff_dst[u, d] = eff_src[u, d]
+            grt_dst[u, d] = grt_src[u, d]
+            mm_dst[u, d] = mm_src[u, d]
+
+
+@ti.kernel
+def init_pincer_spans_kernel(n_u: ti.i32, n_cm: ti.i32, fill_val: ti.i32, spans_dst: _I32_ROWS):
+    """Initialize GPU-resident per-row FM spans without host allocation or PCIe upload."""
+    for u, c in ti.ndrange(n_u, n_cm):
+        spans_dst[u, c] = fill_val
+
+
+@ti.kernel
+def copy_pincer_spans_kernel(n_u: ti.i32, n_cm: ti.i32, src: _I32_ROWS, dst: _I32_ROWS):
+    """Copy a 2D spans matrix between host and device buffers (legacy host row_spans path)."""
+    for u, c in ti.ndrange(n_u, n_cm):
+        dst[u, c] = src[u, c]
+
+
+@ti.kernel
+def compact_pincer_state_kernel(
+    n_alive: ti.i32,
+    do_surf: ti.i32,
+    do_spans: ti.i32,
+    lo_cm: ti.i32,
+    new_n_cm: ti.i32,
+    alive_idx: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    eff_src: _F32_ROWS, grt_src: _F32_ROWS, mm_src: _I32_ROWS,
+    eff_dst: _F32_ROWS, grt_dst: _F32_ROWS, mm_dst: _I32_ROWS,
+    spans_src: _I32_ROWS, spans_dst: _I32_ROWS,
+):
+    """Compact surviving GPU-resident FG Pincer surfaces and row spans directly on device."""
+    for new_u in range(n_alive if do_surf != 0 else 0):
+        old_u = alive_idx[new_u]
+        for d in ti.static(range(4)):
+            eff_dst[new_u, d] = eff_src[old_u, d]
+            grt_dst[new_u, d] = grt_src[old_u, d]
+            mm_dst[new_u, d] = mm_src[old_u, d]
+    for new_u, c in ti.ndrange(n_alive if do_spans != 0 else 0, new_n_cm if do_spans != 0 else 0):
+        old_u = alive_idx[new_u]
+        spans_dst[new_u, c] = spans_src[old_u, lo_cm + c]
 
 
 @ti.kernel

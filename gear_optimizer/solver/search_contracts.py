@@ -1,6 +1,7 @@
-"""Typed host/device operations for the exact search. Arrays stay local to the leased process."""
+"""Typed host/device operations for the exact search. Surfaces can stay GPU-resident across cut rounds."""
 
 from dataclasses import dataclass
+import itertools
 
 import numpy as np
 
@@ -10,6 +11,13 @@ from .ftff_combos import FtffShortlist
 
 Box = tuple[int, int, int, int]
 Surfaces = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+_SURFACE_IDS = itertools.count(1)
+
+
+def next_surface_id() -> int:
+    """Return a monotonically increasing non-zero surface handle for GPU-resident surface reuse."""
+    return next(_SURFACE_IDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,8 +33,8 @@ class PincerDual:
 @dataclass(frozen=True, slots=True)
 class PincerScanRequest:
     key: tuple
-    payload: TimelineFrontierGridPayload
-    surfaces: Surfaces
+    payload: TimelineFrontierGridPayload | None
+    surfaces: Surfaces | None
     dual: PincerDual
     box: Box
     threshold: float
@@ -41,6 +49,10 @@ class PincerScanRequest:
     stride: int
     do_timing: bool
     row_spans: np.ndarray | None = None
+    surface_id: int = 0
+    next_surface_id: int = 0
+    gpu_spans_mode: int = 0
+    n_surfaces: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,13 +74,15 @@ class PincerScanResult:
 
 @dataclass(frozen=True, slots=True)
 class FgExtractRequest:
-    bundle: FgResponseFrontierScoringBundle
+    bundle: FgResponseFrontierScoringBundle | None
     key: tuple
-    payload: TimelineFrontierGridPayload
-    shortlist: FtffShortlist
+    payload: TimelineFrontierGridPayload | None
+    shortlist: FtffShortlist | None
     notes: tuple[int, int]
     cmfm: Box
     ftff: Box
     dual: tuple[np.ndarray, np.ndarray]
     threshold: float
     c_pp: float
+    shortlist_token: tuple | None = None
+    surface_id: int = 0

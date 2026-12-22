@@ -11,6 +11,7 @@ from typing import Any, NamedTuple, cast
 
 import numpy as np
 
+from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.data.loadout_equivalence import effective_mini_signature
 from gear_optimizer.solver.item_registry import MINI_SLOT_INDICES, ItemRegistry
 
@@ -58,8 +59,65 @@ def genome_keys(rows: np.ndarray) -> list[bytes]:
     return cast(list[bytes], data.view(np.dtype((np.void, data.itemsize * 9))).ravel().tolist())
 
 
+@jit(nopython=True, cache=True)
+def _pack_effective_u16(genomes, gear_rank, mini_sig):
+    """Canonicalize 6 gear ranks and 3 mini signature IDs into packed uint16 rows in one register pass."""
+    n = genomes.shape[0]
+    out = np.empty((n, 9), dtype=np.uint16)
+    for i in range(n):
+        g0 = np.uint16(gear_rank[genomes[i, 0]])
+        g1 = np.uint16(gear_rank[genomes[i, 1]])
+        g2 = np.uint16(gear_rank[genomes[i, 2]])
+        g3 = np.uint16(gear_rank[genomes[i, 3]])
+        g4 = np.uint16(gear_rank[genomes[i, 4]])
+        g5 = np.uint16(gear_rank[genomes[i, 5]])
+        # 6-element optimal Bose-Nelson sorting network (12 compare-swaps, zero branches/allocs).
+        if g1 < g0:
+            g0, g1 = g1, g0
+        if g3 < g2:
+            g2, g3 = g3, g2
+        if g5 < g4:
+            g4, g5 = g5, g4
+        if g2 < g0:
+            g0, g2 = g2, g0
+        if g4 < g2:
+            g2, g4 = g4, g2
+        if g2 < g0:
+            g0, g2 = g2, g0
+        if g3 < g1:
+            g1, g3 = g3, g1
+        if g5 < g3:
+            g3, g5 = g5, g3
+        if g3 < g1:
+            g1, g3 = g3, g1
+        if g2 < g1:
+            g1, g2 = g2, g1
+        if g4 < g3:
+            g3, g4 = g4, g3
+        if g3 < g2:
+            g2, g3 = g3, g2
+        out[i, 0], out[i, 1], out[i, 2] = g0, g1, g2
+        out[i, 3], out[i, 4], out[i, 5] = g3, g4, g5
+        m0 = np.uint16(mini_sig[genomes[i, 6]])
+        m1 = np.uint16(mini_sig[genomes[i, 7]])
+        m2 = np.uint16(mini_sig[genomes[i, 8]])
+        if m1 < m0:
+            m0, m1 = m1, m0
+        if m2 < m1:
+            m1, m2 = m2, m1
+        if m1 < m0:
+            m0, m1 = m1, m0
+        out[i, 6], out[i, 7], out[i, 8] = m0, m1, m2
+    return out
+
+
 def effective_keys(genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray) -> list[bytes]:
     """Canonicalize gear names and mini signatures independently for both leaderboards."""
+    if genomes.shape[0] == 0:
+        return []
+    if gear_rank.shape[0] < 65536 and mini_sig.shape[0] < 65536:
+        packed = _pack_effective_u16(genomes, gear_rank, mini_sig)
+        return cast(list[bytes], packed.view(np.dtype((np.void, 18))).ravel().tolist())
     gear = np.sort(gear_rank[genomes[:, :6]], axis=1)
     minis = np.sort(mini_sig[genomes[:, 6:]], axis=1)
     return genome_keys(np.column_stack((gear, minis)))

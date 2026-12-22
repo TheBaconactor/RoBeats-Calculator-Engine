@@ -332,9 +332,11 @@ def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():
     np.testing.assert_array_equal(again[0], fresh[0])
     np.testing.assert_array_equal(again[1], fresh[1])
     flags = gpu_color_flags(second.color_flags)
+    items_buf = device.items_buffer(0)
     shortlist = device.upload_shortlist(second.ftff_shortlist)
-    base_eval_kernels.evaluate_kernel(16, flags, *shortlist, 0)
-    base_eval_kernels.evaluate_kernel(16, flags, *shortlist, 0)
+    tl_bufs = device.timeline_buffers(0)
+    base_eval_kernels.evaluate_kernel(0, 16, flags, items_buf, *shortlist, *tl_bufs, 0)
+    base_eval_kernels.evaluate_kernel(0, 16, flags, items_buf, *shortlist, *tl_bufs, 0)
     assert int(fields.ga_search_count[0]) == 0
 
 
@@ -357,15 +359,15 @@ def test_a_floored_evaluation_does_not_populate_the_base_memo():
 @ti.kernel
 def _find_representatives(n_genomes: ti.i32):
     """The test harness's representative pass: the production stages of evaluate_kernel, on stats the test uploaded."""
-    base_eval_kernels._prepare_evals()
+    base_eval_kernels._prepare_evals(0)
     for g in range(n_genomes):
-        base_eval_kernels._memo_lookup(g)
-    base_eval_kernels._resolve_representatives(n_genomes)
+        base_eval_kernels._memo_lookup(0, g)
+    base_eval_kernels._resolve_representatives(0, 0, n_genomes)
 
 
 @ti.kernel
 def _scatter_results(n_genomes: ti.i32):
-    base_eval_kernels._scatter_results(n_genomes, 0)
+    base_eval_kernels._scatter_results(0, 0, n_genomes, 0)
 
 
 def _prepare_memo(stats):
@@ -380,7 +382,7 @@ def _prepare_memo(stats):
 
 @ti.kernel
 def _finish_lanes(n_genomes: ti.i32):
-    base_eval_kernels._finish_lanes(n_genomes)
+    base_eval_kernels._finish_lanes(0, n_genomes)
 
 
 def test_a_tie_between_lanes_goes_to_the_lowest_combo():
@@ -539,7 +541,9 @@ def _item_upload_args(fill: int = 0):
 
 def test_an_unchanged_upload_is_not_transferred_again(monkeypatch):
     device.ensure_ready()
-    device._ga_uploads.clear()
+    st = device.slot_state(0)
+    st.items_token = None
+    st.items_fallback = None
     calls = 0
     real_kernel = upload_kernels.upload_items_kernel
 
@@ -555,6 +559,9 @@ def test_an_unchanged_upload_is_not_transferred_again(monkeypatch):
     assert calls == 1
     device.upload_items(*_item_upload_args(1))
     assert calls == 2
+    device.upload_items(*args, token=("tok", 0))
+    device.upload_items(*args, token=("tok", 0))
+    assert calls == 3
 
 
 def test_a_failed_upload_is_not_remembered(monkeypatch):
@@ -569,7 +576,7 @@ def test_a_failed_upload_is_not_remembered(monkeypatch):
     monkeypatch.setattr(upload_kernels, "upload_items_kernel", failing)
     with pytest.raises(RuntimeError):
         device.upload_items(*_item_upload_args(1))
-    assert "items" not in device._ga_uploads
+    assert device.slot_state(0).items_fallback is None and device.slot_state(0).items_token is None
     calls = 0
 
     def counting(*a):
@@ -586,12 +593,12 @@ def test_a_hard_reset_forgets_uploaded_copies():
     device.ensure_ready()
     args = _item_upload_args(0)
     device.upload_items(*args)
-    assert "items" in device._ga_uploads
+    assert device.slot_state(0).items_fallback is not None
     device.hard_reset("test")
-    assert "items" not in device._ga_uploads
+    assert device.slot_state(0).items_fallback is None
     device.ensure_ready()
     device.upload_items(*args)
-    assert "items" in device._ga_uploads
+    assert device.slot_state(0).items_fallback is not None
 
 
 def test_shortlist_upload_reuses_and_grows_device_buffer_and_handles_empty_and_mutations(monkeypatch):
@@ -650,7 +657,13 @@ def test_shortlist_upload_reuses_and_grows_device_buffer_and_handles_empty_and_m
 
 
 @ti.kernel
-def _score_every_pair(n_genomes: ti.i32, n_combos: ti.i32, flags: GpuColorFlags, out: ti.types.ndarray(dtype=ti.i32, ndim=3)):
+def _score_every_pair(
+    n_genomes: ti.i32, n_combos: ti.i32, flags: GpuColorFlags,
+    tl_body: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    tl_masks: ti.types.ndarray(dtype=ti.u32, ndim=2),
+    tl_shape: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    out: ti.types.ndarray(dtype=ti.i32, ndim=3),
+):
     """out[genome, combo]: [best score, PP, CM, FM, element gems] of the combo, or -1 past the genome's FT/FF gem limits, by
     scoring every (CM, FM) pair of every surface: no bound decides anything here."""
     for genome, combo in ti.ndrange(n_genomes, n_combos):
@@ -658,13 +671,13 @@ def _score_every_pair(n_genomes: ti.i32, n_combos: ti.i32, flags: GpuColorFlags,
         result = ti.Vector([-1, 0, 0, 0, 0], dt=ti.i32)
         ft, ff = fields.ftff_combo_ft[combo], fields.ftff_combo_ff[combo]
         if stats[5] + (ft * 3) <= MAX_STAT and stats[6] + (ff * 3) <= MAX_STAT:
-            option = base_eval_kernels._combo_option(combo, stats, flags)
+            option = base_eval_kernels._combo_option(0, combo, stats, flags)
             for pool_idx in range(option[0], option[0] + option[1]):
-                ctx = search_context(option[2], stats, option[3], flags, pool_idx)
+                ctx = search_context(0, option[2], stats, option[3], flags, pool_idx, tl_shape)
                 best = ti.Vector([-1, 0, 0, 0, 0], dt=ti.i32)
                 for g_cm in range(ctx.max_cm_gems + 1):
                     for g_fm in range(ti.min(ctx.max_fm_gems, ctx.budget - g_cm) + 1):
-                        score = pair_score(ctx, g_cm, g_fm, 0)
+                        score = pair_score(ctx, g_cm, g_fm, 0, tl_body, tl_masks)
                         g_pp = _best_pp_gems(ctx, ctx.budget - g_cm - g_fm)
                         if _improves(score, g_cm, g_fm, g_pp, best):
                             best = ti.Vector([score, g_pp, g_cm, g_fm, ctx.budget - g_cm - g_fm - g_pp])
@@ -675,25 +688,31 @@ def _score_every_pair(n_genomes: ti.i32, n_combos: ti.i32, flags: GpuColorFlags,
 
 
 @ti.kernel
-def _reference_bounds(n_genomes: ti.i32, n_combos: ti.i32, flags: GpuColorFlags, out: ti.types.ndarray(dtype=ti.f32, ndim=2)):
+def _reference_bounds(
+    n_genomes: ti.i32, n_combos: ti.i32, flags: GpuColorFlags,
+    tl_shape: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    out: ti.types.ndarray(dtype=ti.f32, ndim=2),
+):
     """out[genome, combo]: the largest reference bound over the combo's surfaces."""
     w_ov: ti.i32 = gem_weights(flags)[3]
     for genome, combo in ti.ndrange(n_genomes, n_combos):
         stats = ti.cast(fields.genome_base_stats[genome], ti.i32)
-        option = base_eval_kernels._combo_option(combo, stats, flags)
+        option = base_eval_kernels._combo_option(0, combo, stats, flags)
         base = ti.cast(option[3] + (option[2] * w_ov), ti.f32)
         bound: ti.f32 = 0.0
         for pool_idx in range(option[0], option[0] + option[1]):
-            bound = ti.max(bound, reference_bound(fields.ga_gem_reference[genome], base, fields.grid_frontier_shape_pool[pool_idx]))
+            sh = ti.Vector([tl_shape[pool_idx, i] for i in ti.static(range(4))])
+            bound = ti.max(bound, reference_bound(fields.ga_gem_reference[genome], base, sh))
         out[genome, combo] = bound
 
 
 def _exhaustive_winners(n_genomes: int, flags, shortlist) -> np.ndarray:
     """Each genome's winner over its key's shortlist: the highest score, then the lowest combo index."""
+    tl_body, tl_masks, tl_shape = device.timeline_buffers(0)
     out = np.zeros((n_genomes, fields.MAX_FTFF_COMBOS, 5), dtype=np.int32)
-    _score_every_pair(n_genomes, fields.MAX_FTFF_COMBOS, flags, out)
+    _score_every_pair(n_genomes, fields.MAX_FTFF_COMBOS, flags, tl_body, tl_masks, tl_shape, out)
     bounds = np.zeros((n_genomes, fields.MAX_FTFF_COMBOS), dtype=np.float32)
-    _reference_bounds(n_genomes, fields.MAX_FTFF_COMBOS, flags, bounds)
+    _reference_bounds(n_genomes, fields.MAX_FTFF_COMBOS, flags, tl_shape, bounds)
     ti.sync()
     stats = fields.genome_base_stats.to_numpy()[:n_genomes]
     representatives = fields.ga_exact_eval_rep_idx.to_numpy()[:n_genomes]
@@ -712,15 +731,18 @@ def test_the_culled_shortlist_search_finds_the_exhaustive_winners_every_time(n_n
     inputs = search_inputs(song(n_notes=n_notes, name=f"Exhaustive {n_notes}"), multipliers=multipliers, elements=elements)
     n_genomes = 24
     device.ensure_ready()
-    device.upload_timeline(inputs.timed_song.timeline_key, exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload)
-    device.upload_items(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr)
+    tl_bufs = device.upload_timeline(
+        inputs.timed_song.timeline_key,
+        exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload,
+    )
+    items_buf = device.upload_items(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr)
     upload_kernels.load_population_kernel(sample_genomes(inputs, n_genomes), n_genomes)
     flags = gpu_color_flags(inputs.color_flags)
     shortlist = device.upload_shortlist(inputs.ftff_shortlist)
 
     def search() -> np.ndarray:
         fields.ga_eval_cache_results.fill(0)
-        base_eval_kernels.evaluate_kernel(n_genomes, flags, *shortlist, 0)
+        base_eval_kernels.evaluate_kernel(0, n_genomes, flags, items_buf, *shortlist, *tl_bufs, 0)
         return fields.chunk_best_results.to_numpy()[:n_genomes].copy()
 
     winners = search()
@@ -730,11 +752,17 @@ def test_the_culled_shortlist_search_finds_the_exhaustive_winners_every_time(n_n
 
 
 @ti.kernel
-def _surface_rows(result: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+def _surface_rows(
+    tl_body: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    tl_masks: ti.types.ndarray(dtype=ti.u32, ndim=2),
+    tl_shape: ti.types.ndarray(dtype=ti.f32, ndim=2),
+    result: ti.types.ndarray(dtype=ti.i32, ndim=1),
+):
     stats = ti.Vector([0, 0, 0, 0, 0, 0, 0], dt=ti.i32)
     for _ in range(1):
         result[0] = exact_gem_search(
-            ti.Vector([0, 2, 0, 0]), stats, GpuColorFlags(*[0] * 12), 0, fields.ga_gem_reference[0]
+            0, ti.Vector([0, 2, 0, 0]), stats, GpuColorFlags(*[0] * 12), 0, fields.ga_gem_reference[0],
+            tl_body, tl_masks, tl_shape,
         )[0]
 
 
@@ -742,18 +770,15 @@ def test_the_score_of_a_cell_is_its_best_surface():
     """Two retained surfaces of one cell: normal head + normal body is 2 x the first's; the second's fever body wins."""
     device.ensure_ready()
     fields.song_head_len[0] = 0
-    fields.grid_frontier_body_fever_pool[0] = 0
-    fields.grid_frontier_body_normal_pool[0] = 1
-    fields.grid_frontier_body_fever_pool[1] = 1
-    fields.grid_frontier_body_normal_pool[1] = 0
-    fields.grid_frontier_shape_pool[0] = [0, 1, 0, 0]
-    fields.grid_frontier_shape_pool[1] = [1, 0, 0, 0]
+    tl_body = np.array([[0, 1], [1, 0]], dtype=np.int32)
+    tl_masks = np.zeros((2, 4), dtype=np.uint32)
+    tl_shape = np.array([[0, 1, 0, 0], [1, 0, 0, 0]], dtype=np.float32)
     fields.ga_gem_reference[0] = {
         "base": 0.0, "scale": [1.0e20] * 4, "combo_lo": 1.0, "combo_hi": 1.0, "fever_lo": 1.0, "fever_hi": 1.0,
         "inverse_base_lo": 1.0, "inverse_base_hi": 1.0,
     }
     out = np.zeros(1, dtype=np.int32)
-    _surface_rows(out)
+    _surface_rows(tl_body, tl_masks, tl_shape, out)
     curves = exact_search.stat_curves().f32
     base = float(curves["Perfect Points"][0])
     combo, fever = float(curves["Combo Multiplier"][0]), float(curves["Fever Multiplier"][0])
@@ -946,3 +971,129 @@ def test_fused_base_fg_matches_separate_dispatch_with_split_batches(tmp_path, mo
             np.testing.assert_array_equal(actual, base)
             np.testing.assert_array_equal(totals, stats)
             assert fg == expected
+
+
+def test_multislot_isolation_and_gpu_resident_pincer_compaction(tmp_path):
+    """Interleaving two distinct songs across GPU slots 0 and 1 (and compacting GPU-resident pincer surfaces
+    and row spans across cut rounds) must produce bit-identical Base and FG outputs to isolated slot-0 runs."""
+    from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+    from gear_optimizer.gpu import fg_extract, fg_scoring
+    from gear_optimizer.solver.search_contracts import FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
+    from tests.fg_cache_support import ensure_cache, load_scoring_bundle
+
+    s0 = song(n_notes=120, name="MultiSlotA")
+    s1 = song(n_notes=150, name="MultiSlotB")
+    in0, in1 = search_inputs(s0), search_inputs(s1)
+    p0 = build_timeline_payload(s0, in0.curves)
+    p1 = build_timeline_payload(s1, in1.curves)
+    g0 = sample_genomes(in0, n=16, seed=101)
+    g1 = sample_genomes(in1, n=16, seed=202)
+    with temporary_frontier_cache_scope(tmp_path):
+        ensure_cache(s0, in0.curves)
+        ensure_cache(s1, in1.curves)
+        b0 = load_scoring_bundle(s0, in0.curves)
+        b1 = load_scoring_bundle(s1, in1.curves)
+
+        # Reference isolated runs on slot 0.
+        ref0_base = exact_search.eval_genomes(in0, g0, lambda: False, slot=0, payload=p0)
+        ref0_pol = exact_search.eval_seed_and_polish(in0, g0[:3], lambda: False, n_expand=1, n_polish=2, n_polish3=1, slot=0, payload=p0)
+        ref0_fused = exact_search.eval_base_then_fg(in0, g0, b0, 0, lambda: False, slot=0, payload=p0)
+        ref1_base = exact_search.eval_genomes(in1, g1, lambda: False, slot=0, payload=p1)
+        ref1_pol = exact_search.eval_seed_and_polish(in1, g1[:3], lambda: False, n_expand=1, n_polish=2, n_polish3=1, slot=0, payload=p1)
+        ref1_fused = exact_search.eval_base_then_fg(in1, g1, b1, 0, lambda: False, slot=0, payload=p1)
+
+        # Interleaved multi-slot execution: slot 0 holds s0, slot 1 holds s1 concurrently.
+        exact_search.eval_genomes(in0, g0[:4], lambda: False, slot=0, payload=p0)
+        exact_search.eval_genomes(in1, g1[:4], lambda: False, slot=1, payload=p1)
+        got0_base = exact_search.eval_genomes(in0, g0, lambda: False, slot=0, payload=None)
+        got1_base = exact_search.eval_genomes(in1, g1, lambda: False, slot=1, payload=None)
+        got0_pol = exact_search.eval_seed_and_polish(in0, g0[:3], lambda: False, n_expand=1, n_polish=2, n_polish3=1, slot=0, payload=None)
+        got1_pol = exact_search.eval_seed_and_polish(in1, g1[:3], lambda: False, n_expand=1, n_polish=2, n_polish3=1, slot=1, payload=None)
+        got0_fused = exact_search.eval_base_then_fg(in0, g0, b0, 0, lambda: False, slot=0, payload=None)
+        got1_fused = exact_search.eval_base_then_fg(in1, g1, b1, 0, lambda: False, slot=1, payload=None)
+
+        np.testing.assert_array_equal(got0_base[0], ref0_base[0])
+        np.testing.assert_array_equal(got0_base[1], ref0_base[1])
+        np.testing.assert_array_equal(got1_base[0], ref1_base[0])
+        np.testing.assert_array_equal(got1_base[1], ref1_base[1])
+        for a, b in zip(got0_pol, ref0_pol, strict=True):
+            np.testing.assert_array_equal(a, b)
+        for a, b in zip(got1_pol, ref1_pol, strict=True):
+            np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(got0_fused[0], ref0_fused[0])
+        assert got0_fused[2] == ref0_fused[2]
+        np.testing.assert_array_equal(got1_fused[0], ref1_fused[0])
+        assert got1_fused[2] == ref1_fused[2]
+
+        # Extract into slot 1 with surface_id, then run 2 consecutive GPU-resident pincer scans with compaction.
+        sid0 = next_surface_id()
+        values = np.array([2200.0, 2350.0], dtype=np.float64)
+        prices = np.array([[0.8, 1.5, 1.5, 0.8, 0.8], [0.8, 0.0, 0.0, 0.0, 0.0]], dtype=np.float64)
+        eff, grt, mm, box = fg_extract.extract_fg_pincer_gpu(
+            FgExtractRequest(
+                b1, s1.timeline_key, p1, in1.ftff_shortlist, (100, 50),
+                (10, 160, 10, 160), (0, 160, 0, 160), (values, prices), 500_000.0, 120.0,
+                surface_id=sid0,
+            ),
+            lambda: False,
+            slot=1,
+        )
+        assert eff.shape[0] > 0
+        mus = np.zeros_like(prices)
+        k_axis = np.arange(fields.GEM_BUDGET + 1, dtype=np.float64)
+        v_elem = values[:, None] - 4.0 * (fields.GEM_BUDGET - k_axis[None, :])
+        v_free = values[:, None] - 5.0 * (fields.GEM_BUDGET - k_axis[None, :])
+        cost = np.zeros((fields.VORONOI_PINCER_COST_ROWS, fields.VORONOI_PINCER_K + 1), dtype=np.float64)
+        dual = PincerDual(prices, mus, v_elem, v_free, cost, cost)
+
+        # Round 1 & 2 via GPU-resident surfaces + GPU-resident row_spans (passing surfaces=None on round 2!).
+        sid1, sid2 = next_surface_id(), next_surface_id()
+        r1_gpu = exact_search.voronoi_pincer_scan(
+            PincerScanRequest(
+                s1.timeline_key, None, None, dual, box, 500_000.0, 120.0, 154.0, 0, 0, 6.0, 6.0,
+                False, True, 4, False, surface_id=sid0, next_surface_id=sid1, gpu_spans_mode=1, n_surfaces=len(eff),
+            ),
+            lambda: False,
+            slot=1,
+        )
+        assert r1_gpu.alive is not None and np.any(r1_gpu.alive)
+        n_alive1 = int(np.count_nonzero(r1_gpu.alive))
+        r2_gpu = exact_search.voronoi_pincer_scan(
+            PincerScanRequest(
+                s1.timeline_key, None, None, dual, r1_gpu.box, 550_000.0, 120.0, 154.0, 0, 0, 6.0, 6.0,
+                False, True, 4, False, surface_id=sid1, next_surface_id=sid2, gpu_spans_mode=2, n_surfaces=n_alive1,
+            ),
+            lambda: False,
+            slot=1,
+        )
+        # Compare against legacy host-uploaded scans with explicit host spans on slot 0.
+        spans = np.full((len(eff), (box[1] - box[0]) // 4 + 1), (box[2] << 8) | box[3], dtype=np.int32)
+        r1_host = exact_search.voronoi_pincer_scan(
+            PincerScanRequest(
+                s1.timeline_key, p1, (eff, grt, mm), dual, box, 500_000.0, 120.0, 154.0, 0, 0, 6.0, 6.0,
+                False, True, 4, False, row_spans=spans,
+            ),
+            lambda: False,
+            slot=0,
+        )
+        lo = (r1_host.box[0] - box[0]) // 4
+        hi = (r1_host.box[1] - box[0]) // 4 + 1
+        spans2 = spans[r1_host.alive, lo:hi].copy()
+        r2_host = exact_search.voronoi_pincer_scan(
+            PincerScanRequest(
+                s1.timeline_key, p1, (eff[r1_host.alive], grt[r1_host.alive], mm[r1_host.alive]), dual,
+                r1_host.box, 550_000.0, 120.0, 154.0, 0, 0, 6.0, 6.0,
+                False, True, 4, False, row_spans=spans2,
+            ),
+            lambda: False,
+            slot=0,
+        )
+        np.testing.assert_array_equal(r1_gpu.slacks, r1_host.slacks)
+        np.testing.assert_array_equal(r1_gpu.witnesses, r1_host.witnesses)
+        assert r1_gpu.box == r1_host.box
+        np.testing.assert_array_equal(r1_gpu.alive, r1_host.alive)
+        np.testing.assert_array_equal(r2_gpu.slacks, r2_host.slacks)
+        np.testing.assert_array_equal(r2_gpu.witnesses, r2_host.witnesses)
+        assert r2_gpu.box == r2_host.box
+        np.testing.assert_array_equal(r2_gpu.alive, r2_host.alive)

@@ -35,6 +35,7 @@ from .scoring import (
 )
 
 FgSongSpec = ti.types.struct(
+    slot=ti.i32,
     n_batch=ti.i32,
     budget=ti.i32,
     single_color=ti.i32,
@@ -53,9 +54,10 @@ FgSongSpec = ti.types.struct(
 )
 
 
-def _fg_song_spec(n_batch: int, budget: int, flags: dict[str, int], single_color: int) -> FgSongSpec:
+def _fg_song_spec(n_batch: int, budget: int, flags: dict[str, int], single_color: int, slot: int = 0) -> FgSongSpec:
     sg, eg = STAT_GEM_ELEMENT_GAIN, ELEMENT_GEM_GAIN
     return FgSongSpec(
+        slot=slot,
         n_batch=n_batch,
         budget=budget,
         single_color=single_color,
@@ -109,6 +111,7 @@ def _fg_gem_reference(ctx: SearchContext, base: ti.i32, best_bound: ti.i32) -> f
 
 @ti.func
 def _fg_surface_score(
+    slot: ti.i32,
     sdata: ti.types.vector(4, ti.i32),  # pid, body_fever, body_great, body_fever_great
     head_shape: ti.types.vector(4, ti.f32),
     stats_pair: ti.types.vector(6, ti.i32),  # pri, sec, pp_stat, cm_stat, fm_stat, single_color
@@ -124,7 +127,7 @@ def _fg_surface_score(
     base = (pri << 1) + sec + pp_val
     base_f = ti.cast(base, ti.f32)
     fm_f = fields.ref_fm_field[fm_stat]
-    body_total = fields.fg_meta[1]
+    body_total = fields.fg_meta[slot, 1]
 
     combo_val = _score_note(base, base_f, cm_stat, COMBO_RAMP_NOTES, fm_stat, fm_f, ti.u32(0))
     fever_val = _score_note(base, base_f, cm_stat, COMBO_RAMP_NOTES, fm_stat, fm_f, ti.u32(1))
@@ -146,7 +149,7 @@ def _fg_surface_score(
     if score + ti.cast(head_sum + _HEAD_MARGIN, ti.i32) < floor:
         score = -1
     else:
-        head_len = fields.fg_meta[0]
+        head_len = fields.fg_meta[slot, 0]
         if great_or == ti.u32(0):
             for wi in range(4):
                 start = wi << 5
@@ -202,7 +205,7 @@ def _fg_eval_pair(
         g_pp = _best_pp_gems(ctx, leftover) if no_greats != 0 else ti.i32(0)
         cur_f = ti.max(best[0], floor)
         sc = _fg_surface_score(
-            sdata, head_shape,
+            spec.slot, sdata, head_shape,
             ti.Vector([
                 pri_base + g_pp * pp_dp, sec_base + g_pp * pp_ds,
                 _stat_index(ctx.cur_pp + g_pp * STAT_GEM_GAIN_NORMAL), cm_stat, fm_stat, spec.single_color,
@@ -220,7 +223,7 @@ def _fg_eval_pair(
             bv = ti.cast(base_lin + g_pp * ctx.delta_pp_vs_ov, ti.f32) + fields.ref_pp_field[pp_stat]
             if _bound_upper(bv * pair_val) - pair_gl >= ti.cast(cur_f, ti.f32):
                 sc = _fg_surface_score(
-                    sdata, head_shape,
+                    spec.slot, sdata, head_shape,
                     ti.Vector([pri_base + g_pp * pp_dp, sec_base + g_pp * pp_ds, pp_stat, cm_stat, fm_stat, spec.single_color]),
                     cur_f, pat_words,
                 )
@@ -327,11 +330,12 @@ def _fg_score_one_cell(
 
     best_sc, best_ls, best_pk = ti.i32(-1), ti.i32(0), ti.i32(0)
     ref = fields.fg_ref[c]
-    if reference_bound(ref, base_cell_f, fields.fg_f_shape[fid]) >= ti.cast(floor, ti.f32):
+    slot = spec.slot
+    if reference_bound(ref, base_cell_f, fields.fg_f_shape[slot, fid]) >= ti.cast(floor, ti.f32):
         gap = ti.cast(base_init_c, ti.f32) / 3.0 + lookup_ref_pp(stats[0]) - 150.0
         gl_scale = ti.f32(1.0 - _BOUND_REL)
-        body_total = fields.fg_meta[1]
-        start, length = fields.fg_f_off[fid], fields.fg_f_len[fid]
+        body_total = fields.fg_meta[slot, 1]
+        start, length = fields.fg_f_off[slot, fid], fields.fg_f_len[slot, fid]
         for ls in range(length):
             sr = start + ls
             sdata = ti.Vector([surf_data[sr, 0], surf_data[sr, 1], surf_data[sr, 2], surf_data[sr, 3]])
@@ -355,7 +359,7 @@ def _fg_score_one_cell(
             if reference_bound(ref, base_cell_f, shape) - min_gl >= ti.cast(surf_floor, ti.f32):
                 head_shape = ti.Vector([rf, rn, n_hf - rf, n_hn - rn])
                 no_greats = ti.i32(1) if (bg == 0 and n_gn == 0 and n_gf == 0) else ti.i32(0)
-                ctx = surface_context(r_bud, stats, base_init_c, flags, 0, shape)
+                ctx = surface_context(slot, r_bud, stats, base_init_c, flags, 0, shape)
                 cand = _fg_surface_search(
                     ctx, sdata, head_shape, great_shape, ti.Vector([pri_c, sec_c, no_greats, surf_floor]), spec, pat_words
                 )
@@ -380,7 +384,8 @@ def _setup_loadouts(
     ff_gain = (spec.ff_p << 1) + spec.ff_s
     ft_caps = (ft_gain < w_ov) or (ft_gain == 0)
     ff_caps = (ff_gain < w_ov) or (ff_gain == 0)
-    s_ae, s_fg = fields.fg_song_totals[0], fields.fg_song_totals[1]
+    slot = spec.slot
+    s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
     for c in range(spec.n_batch):
         st = ti.Vector.zero(ti.i32, 7)
         fl = 0
@@ -401,10 +406,10 @@ def _setup_loadouts(
 
         x_hi = _stat_index(st[5] + STAT_GEM_GAIN_FEVER * ft_c)
         y_hi = _stat_index(st[6] + STAT_GEM_GAIN_FEVER * ff_c)
-        pa, pf = fields.fg_pref_a[x_hi, y_hi], fields.fg_pref_f[x_hi, y_hi]
+        pa, pf = fields.fg_pref_a[slot, x_hi, y_hi], fields.fg_pref_f[slot, x_hi, y_hi]
         ref_shape = ti.Vector([pa, s_ae - pa, pf, s_fg - pf])
         base_init = (st[3] << 1) + st[4]
-        ctx_ref = surface_context(spec.budget, st, base_init, flags, 0, ref_shape)
+        ctx_ref = surface_context(slot, spec.budget, st, base_init, flags, 0, ref_shape)
         ref_bound_val = surface_search(ctx_ref, 0, False)[0]
         fields.fg_ref[c] = _fg_gem_reference(ctx_ref, base_init + spec.budget * w_ov, ref_bound_val)
 
@@ -418,12 +423,13 @@ def _seed_loadouts(
     pat_meta: _I32_2D,
 ):
     """Score the highest-bound non-dominated coarse cell to set an initial pruning floor."""
+    slot = spec.slot
     w_ov = (spec.ov_p << 1) + spec.ov_s
     ft_gain = (spec.ft_p << 1) + spec.ft_s
     ff_gain = (spec.ff_p << 1) + spec.ff_s
     ft_d, ff_d = ft_gain - w_ov, ff_gain - w_ov
     ft_dom, ff_dom = ti.i32(1 if ft_gain < w_ov else 0), ti.i32(1 if ff_gain < w_ov else 0)
-    s_ae, s_fg = fields.fg_song_totals[0], fields.fg_song_totals[1]
+    s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
     for c in range(spec.n_batch):
         if fields.fg_in_floor[c] >= 0:
             continue
@@ -442,11 +448,11 @@ def _seed_loadouts(
             b = ti.i32(0)
             while b <= b_lim:
                 yy = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b)
-                fid = fields.fg_frontier_idx[xx, yy]
-                dom_ft = ft_dom != 0 and a > 0 and fields.fg_frontier_idx[xx_prev, yy] == fid
-                dom_ff = ff_dom != 0 and b > 0 and fields.fg_frontier_idx[xx, _stat_index(ff0 + STAT_GEM_GAIN_FEVER * (b - 1))] == fid
+                fid = fields.fg_frontier_idx[slot, xx, yy]
+                dom_ft = ft_dom != 0 and a > 0 and fields.fg_frontier_idx[slot, xx_prev, yy] == fid
+                dom_ff = ff_dom != 0 and b > 0 and fields.fg_frontier_idx[slot, xx, _stat_index(ff0 + STAT_GEM_GAIN_FEVER * (b - 1))] == fid
                 if fid >= 0 and not dom_ft and not dom_ff:
-                    ca, cf = fields.fg_cell_a[xx, yy], fields.fg_cell_f[xx, yy]
+                    ca, cf = fields.fg_cell_a[slot, xx, yy], fields.fg_cell_f[slot, xx, yy]
                     ub = reference_bound(ref, ti.cast(base0 + a * ft_d + b * ff_d, ti.f32), ti.Vector([ca, s_ae - ca, cf, s_fg - cf]))
                     if ub > best_ub:
                         best_ub, sa, sb, sfid = ub, a, b, fid
@@ -463,12 +469,13 @@ def _score_lanes(
     spec: FgSongSpec, flags: GpuColorFlags, surf_data: _I32_2D, pat_words: _U32_2D, pat_meta: _I32_2D,
 ):
     """Each lane visits increasing (FT, FF) pairs, so its first maximum wins all local ties."""
+    slot = spec.slot
     w_ov = (spec.ov_p << 1) + spec.ov_s
     ft_gain = (spec.ft_p << 1) + spec.ft_s
     ff_gain = (spec.ff_p << 1) + spec.ff_s
     ft_d, ff_d = ft_gain - w_ov, ff_gain - w_ov
     ft_dom, ff_dom = ti.i32(1 if ft_gain < w_ov else 0), ti.i32(1 if ff_gain < w_ov else 0)
-    s_ae, s_fg = fields.fg_song_totals[0], fields.fg_song_totals[1]
+    s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
     for tid in range(spec.n_batch * FG_CELL_LANES):
         c = tid // FG_CELL_LANES
         lane = tid - c * FG_CELL_LANES
@@ -489,21 +496,21 @@ def _score_lanes(
                 b1 = ti.min(b_lim, b0 + 7)
                 b_hi_base = b1 if ff_d > 0 else b0
                 y1 = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b1)
-                pa, pf = fields.fg_pref_a[xx, y1], fields.fg_pref_f[xx, y1]
+                pa, pf = fields.fg_pref_a[slot, xx, y1], fields.fg_pref_f[slot, xx, y1]
                 s_ub = reference_bound(
                     ref, ti.cast(base0 + a * ft_d + b_hi_base * ff_d, ti.f32), ti.Vector([pa, s_ae - pa, pf, s_fg - pf])
                 )
                 if s_ub >= ti.cast(floor, ti.f32):
                     for b in range(b0, b1 + 1):
                         yy = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b)
-                        fid = fields.fg_frontier_idx[xx, yy]
+                        fid = fields.fg_frontier_idx[slot, xx, yy]
                         if fid < 0:
                             continue
-                        if ft_dom != 0 and a > 0 and fields.fg_frontier_idx[xx_prev, yy] == fid:
+                        if ft_dom != 0 and a > 0 and fields.fg_frontier_idx[slot, xx_prev, yy] == fid:
                             continue
-                        if ff_dom != 0 and b > 0 and fields.fg_frontier_idx[xx, _stat_index(ff0 + STAT_GEM_GAIN_FEVER * (b - 1))] == fid:
+                        if ff_dom != 0 and b > 0 and fields.fg_frontier_idx[slot, xx, _stat_index(ff0 + STAT_GEM_GAIN_FEVER * (b - 1))] == fid:
                             continue
-                        ca, cf = fields.fg_cell_a[xx, yy], fields.fg_cell_f[xx, yy]
+                        ca, cf = fields.fg_cell_a[slot, xx, yy], fields.fg_cell_f[slot, xx, yy]
                         c_ub = reference_bound(
                             ref, ti.cast(base0 + a * ft_d + b * ff_d, ti.f32), ti.Vector([ca, s_ae - ca, cf, s_fg - cf])
                         )

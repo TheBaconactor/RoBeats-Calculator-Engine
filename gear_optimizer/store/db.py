@@ -156,10 +156,12 @@ def store_results(
     if strays:
         raise ValueError(f"results for {sorted(strays)} cannot be stored under {mode} {song!r} {tier}")
     now = time.time() if now is None else now
+    blobs: dict[bytes, bytes] = {}
+    incoming = [reference_row(row, blobs) for row in results] if results else []
     conn.execute("BEGIN IMMEDIATE")
     try:
         _touch_song(conn, mode, song, now)
-        if results:
+        if incoming:
             # One MAX per query: SQLite reads a lone MIN/MAX from the index; two in one query scan the table.
             last_meta = conn.execute("SELECT MAX(meta_seq) FROM loadouts").fetchone()[0]
             last_fg = conn.execute("SELECT MAX(fg_seq) FROM loadouts").fetchone()[0]
@@ -172,8 +174,6 @@ def store_results(
                     scope,
                 )
             }
-            blobs: dict[bytes, bytes] = {}
-            incoming = [reference_row(row, blobs) for row in results]
             merged = merge(existing.values(), incoming, now=int(now), next_seq=next_seq)
             changed = [r for r in merged if existing.get(r.loadout.loadout_hash) != r]
             removed = existing.keys() - {r.loadout.loadout_hash for r in merged}

@@ -118,7 +118,7 @@ def ftff_shortlist(payload, *, reach: np.ndarray, color_flags: dict[str, int]) -
     frontier = (np.asarray(payload.grid_frontier_offset[0], dtype=np.int64).ravel(),
                 np.asarray(payload.grid_frontier_count[0], dtype=np.int64).ravel(), surface_of_row)
     surfaces = rows[order[is_first]]
-    min_y, active_yo = _shortlist_min_y(frontier, surfaces, weights)
+    min_y, active_yo = _shortlist_min_y(frontier, surfaces, weights, reach_flat)
     start, count, combos = _emit_shortlist(reach_flat, min_y, active_yo)
     for values in (start, count, combos):
         values.setflags(write=False)
@@ -134,7 +134,7 @@ def _popcount64(x):
 
 
 @jit(nopython=True, cache=True, nogil=True)
-def _shortlist_min_y(frontier, surfaces, weights):
+def _shortlist_min_y(frontier, surfaces, weights, reach_flat):
     """Per (x_key, j = y % g, a = xo - X, yo = y // g), the smallest lattice row Y still unbeaten by any option on a
     beating surface (or higher combo on the same surface); `lattice` means no Y survives.
 
@@ -146,15 +146,34 @@ def _shortlist_min_y(frontier, surfaces, weights):
 
     Distinct surfaces ordered by descending (body, popcount(masks)) form a topological order of surface dominance:
     every beater of r has index < r. Walking r - 1 down to 0 while skipping ancestors already covered by an immediate
-    dominator builds beaters[r] via Hasse edges only (O(E_hasse x side x g) bitwise ORs instead of O(S^2 + beater
-    options)). Every surviving option marks a suffix Y in [y_min, yo] with fixed (x_key, j, a, yo), so multiple options
-    collapse into a single scalar minimum `min_y` in O(1) without touching a key-by-combo bitset."""
+    dominator builds beaters[r] via Hasse edges only (O(E_hasse x active_words) bitwise ORs). Every surviving option
+    marks a suffix Y in [y_min, yo] with fixed (x_key, j, a <= GEM_BUDGET, yo) bounded by reachable (FT, FF) keys."""
     offsets, counts, surface_of_row = frontier
     masks, body = surfaces[:, :4], surfaces[:, 4]
     wx, wy = weights
     g = STAT_GEM_GAIN_FEVER
     side, lattice = MAX_STAT + 1, MAX_STAT // g + 1
+    max_a_cap = min(lattice, GEM_BUDGET + 1)
     n_surfaces = surfaces.shape[0]
+
+    # Precompute reachable key bounds per residue class so unreachable X / Y ranges exit immediately.
+    row_has_reach = np.zeros((side, g), dtype=np.bool_)
+    min_reach_x = np.full((g, g), lattice, dtype=np.int64)
+    min_reach_y = np.full(g, lattice, dtype=np.int64)
+    for x_key in range(side):
+        row_base = x_key * side
+        ri = x_key % g
+        rx = x_key // g
+        for j in range(g):
+            max_y = (MAX_STAT - j) // g
+            for Y in range(max_y + 1):
+                if reach_flat[row_base + j + g * Y]:
+                    row_has_reach[x_key, j] = True
+                    if rx < min_reach_x[ri, j]:
+                        min_reach_x[ri, j] = rx
+                    if Y < min_reach_y[j]:
+                        min_reach_y[j] = Y
+                    break
 
     # Topological order: descending (body, popcount(masks)); every surface beating r has strictly smaller rank.
     order_key = np.empty(n_surfaces, dtype=np.int64)
@@ -202,43 +221,77 @@ def _shortlist_min_y(frontier, surfaces, weights):
     n_words = side * g
     ancestors = np.zeros((n_surfaces, (n_surfaces + 63) >> 6), dtype=np.uint64)
     reach_all = np.zeros((n_surfaces, n_words), dtype=np.uint64)
-    beaters = np.empty(n_words, dtype=np.uint64)
-    own_r = np.empty(n_words, dtype=np.uint64)
-    min_y = np.full((side, g, lattice, lattice), np.int8(lattice), dtype=np.int8)
-    active_yo = np.zeros((side, g, lattice), dtype=np.uint64)
+    lo_word = np.full(n_surfaces, n_words, dtype=np.int64)
+    hi_word = np.full(n_surfaces, -1, dtype=np.int64)
+    beaters = np.zeros(n_words, dtype=np.uint64)
+    own_r = np.zeros(n_words, dtype=np.uint64)
+    min_y = np.full((side, g, max_a_cap, lattice), np.int8(lattice), dtype=np.int8)
+    active_yo = np.zeros((side, g, max_a_cap), dtype=np.uint64)
 
     for r in range(n_surfaces):
-        beaters[:] = 0
+        b_lo, b_hi = n_words, -1
         m0, m1, m2, m3 = t_m0[r], t_m1[r], t_m2[r], t_m3[r]
         anc_r = ancestors[r]
-        for other in range(r - 1, -1, -1):
-            if (anc_r[other >> 6] >> np.uint64(other & 63)) & np.uint64(1):
-                continue
-            if ((m0 & ~t_m0[other]) | (m1 & ~t_m1[other])
-                    | (m2 & ~t_m2[other]) | (m3 & ~t_m3[other])) == np.uint64(0):
-                anc_r[other >> 6] |= np.uint64(1) << np.uint64(other & 63)
-                anc_o = ancestors[other]
-                for w in range((other >> 6) + 1):
-                    anc_r[w] |= anc_o[w]
-                ro = reach_all[other]
-                for w in range(n_words):
-                    beaters[w] |= ro[w]
+        w_cur = (r - 1) >> 6
+        while w_cur >= 0:
+            rem_bits = r - (w_cur << 6)
+            valid = ~np.uint64(0) if rem_bits >= 64 else ((np.uint64(1) << np.uint64(rem_bits)) - np.uint64(1))
+            rem = valid & ~anc_r[w_cur]
+            while rem:
+                bit = np.int64(63) - np.int64(leading_zeros(rem))
+                other = (w_cur << 6) + bit
+                rem &= ~(np.uint64(1) << np.uint64(bit))
+                if ((m0 & ~t_m0[other]) | (m1 & ~t_m1[other])
+                        | (m2 & ~t_m2[other]) | (m3 & ~t_m3[other])) == np.uint64(0):
+                    anc_r[w_cur] |= np.uint64(1) << np.uint64(bit)
+                    anc_o = ancestors[other]
+                    for k in range(w_cur + 1):
+                        anc_r[k] |= anc_o[k]
+                    rem &= ~anc_o[w_cur]
+                    ol, oh = lo_word[other], hi_word[other]
+                    if ol <= oh:
+                        ro = reach_all[other]
+                        for k in range(ol, oh + 1):
+                            beaters[k] |= ro[k]
+                        if ol < b_lo:
+                            b_lo = ol
+                        if oh > b_hi:
+                            b_hi = oh
+            w_cur -= 1
 
-        own_r[:] = 0
+        o_lo, o_hi = n_words, -1
         for o in range(option_start[r], option_start[r + 1]):
             cell = int(option_cell[o])
             x, y = cell // side, cell % side
-            own_r[x * g + y % g] |= np.uint64(1) << np.uint64(y // g)
-        rr = reach_all[r]
-        for w in range(n_words):
-            rr[w] = own_r[w] | beaters[w]
+            w_idx = x * g + y % g
+            own_r[w_idx] |= np.uint64(1) << np.uint64(y // g)
+            if w_idx < o_lo:
+                o_lo = w_idx
+            if w_idx > o_hi:
+                o_hi = w_idx
+        r_lo = b_lo if b_lo < o_lo else o_lo
+        r_hi = b_hi if b_hi > o_hi else o_hi
+        lo_word[r], hi_word[r] = r_lo, r_hi
+        if r_lo <= r_hi:
+            rr = reach_all[r]
+            for w in range(r_lo, r_hi + 1):
+                rr[w] = own_r[w] | beaters[w]
 
         for o in range(option_start[r], option_start[r + 1]):
             cell = int(option_cell[o])
             x, y = cell // side, cell % side
             i, j, xo, yo = x % g, y % g, x // g, y // g
+            x_floor = min_reach_x[i, j]
+            if xo < x_floor or yo < min_reach_y[j]:
+                continue
+            x_stop = xo - GEM_BUDGET
+            if x_floor > x_stop:
+                x_stop = x_floor
+            if x_stop < 0:
+                x_stop = 0
             beaten_up_to = -1
-            for X in range(min((MAX_STAT - i) // g, xo + min(yo, (yo * wy) // wx)), -1, -1):
+            x_start = min((MAX_STAT - i) // g, xo + min(yo, (yo * wy) // wx))
+            for X in range(x_start, x_stop - 1, -1):
                 top = yo + rise[X - xo + lattice - 1]
                 x_key = i + g * X
                 word = x_key * g + j
@@ -248,12 +301,19 @@ def _shortlist_min_y(frontier, surfaces, weights):
                     beaten_up_to = max(beaten_up_to, min(63 - np.int64(leading_zeros(found)), yo))
                     if beaten_up_to == yo:
                         break
-                if X <= xo:
+                if X <= xo and row_has_reach[x_key, j]:
                     a = xo - X
                     y_min = max(beaten_up_to + 1, yo - (GEM_BUDGET - a), 0)
                     if y_min <= yo and y_min < int(min_y[x_key, j, a, yo]):
                         min_y[x_key, j, a, yo] = np.int8(y_min)
                         active_yo[x_key, j, a] |= np.uint64(1) << np.uint64(yo)
+
+        if b_lo <= b_hi:
+            for w in range(b_lo, b_hi + 1):
+                beaters[w] = np.uint64(0)
+        if o_lo <= o_hi:
+            for w in range(o_lo, o_hi + 1):
+                own_r[w] = np.uint64(0)
     return min_y, active_yo
 
 

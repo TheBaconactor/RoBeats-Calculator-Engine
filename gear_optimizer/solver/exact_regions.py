@@ -30,7 +30,7 @@ from .exact_dual import (
     _reduce_dual_space,
     winner_ids,
 )
-from .search_contracts import PincerScanResult
+from .search_contracts import PincerScanResult, next_surface_id
 
 
 def _filter_fg_dual(dual: DualState, u_mm: np.ndarray, box: tuple[int, int, int, int]) -> DualState | None:
@@ -358,6 +358,8 @@ def _solve_fg_region(
     ops: tuple[Callable, Callable[[], float], Callable[[np.ndarray], None]],
     stream_chunk: int,
     depth: int,
+    *,
+    surface_id: int = 0,
 ) -> None:
     """Partition the root or reprice the feasible items of a child before scanning."""
     sh_e, sh_g, u_mm, box = region
@@ -366,7 +368,7 @@ def _solve_fg_region(
         if 0 < fits.sum() < len(fits) / 2:
             for side in (fits, ~fits):
                 child = sh_e[side], sh_g[side], u_mm[side], box
-                _solve_fg_region(child, dual, base_pincer, curves, pp_box, ops, stream_chunk, 1)
+                _solve_fg_region(child, dual, base_pincer, curves, pp_box, ops, stream_chunk, 1, surface_id=0)
             return
     else:
         filtered = _filter_fg_dual(dual, u_mm, box)
@@ -377,7 +379,7 @@ def _solve_fg_region(
             pp_box = (int(dual.min_s[0]), int(dual.max_s[0]))
             b_ve, b_vf = _eval_10p_caps_batch(dual.signed.space, curves.f64["Perfect Points"], pp_box, dual.max_pre_pp, *base_pincer[:2])
             base_pincer = (base_pincer[0], base_pincer[1], b_ve, b_vf)
-    _search_fg_region(region, dual, base_pincer, curves, pp_box, ops, stream_chunk, depth)
+    _search_fg_region(region, dual, base_pincer, curves, pp_box, ops, stream_chunk, depth, surface_id=surface_id)
 
 
 def _search_fg_region(
@@ -388,6 +390,8 @@ def _search_fg_region(
     pp_box: tuple[int, int],
     ops: tuple[Callable, Callable[[], float], Callable[[np.ndarray], None]],
     stream_chunk: int, depth: int,
+    *,
+    surface_id: int = 0,
 ) -> None:
     """Tighten one region, then split or exhaust its surviving pieces."""
     sh_e, sh_g, u_mm, cur_box = region
@@ -398,31 +402,40 @@ def _search_fg_region(
     lams, mus, ve, vf = base_pincer
     pending_wins: list[tuple[int, ...]] = []
     p_out: PincerScanResult | None = None
-    bounds, spans, last_stride = None, None, 0
+    bounds, last_stride = None, 0
+    cur_sid = surface_id if surface_id else next_surface_id()
+    gpu_spans_ready = False
 
     def scan(do_sub: bool, stride: int) -> PincerScanResult | None:
-        nonlocal sh_e, sh_g, u_mm, cur_box, bounds, spans, last_stride
+        nonlocal sh_e, sh_g, u_mm, cur_box, bounds, last_stride, cur_sid, gpu_spans_ready
         # Only consecutive cut scans extend the same dual on the same aligned grid.
         if do_sub or stride < 4:
-            spans = None
-        elif spans is None or stride != last_stride:
-            n_cm = (cur_box[1] - cur_box[0]) // stride + 1
-            spans = np.full((len(sh_e), n_cm), (cur_box[2] << 8) | cur_box[3], dtype=np.int32)
+            spans_mode = 0
+            gpu_spans_ready = False
+        elif not gpu_spans_ready or stride != last_stride:
+            spans_mode = 1
+        else:
+            spans_mode = 2
         last_stride = stride
-        result = run_pincer((sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box, (do_sub, True, stride, do_sub and stride == 1), d_bounds, spans)
+        next_sid = 0 if do_sub else next_surface_id()
+        result = run_pincer(
+            (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box,
+            (do_sub, True, stride, do_sub and stride == 1), d_bounds,
+            (cur_sid, next_sid, spans_mode),
+        )
         narrower, alive = result.box, result.alive
         assert alive is not None
         if narrower[0] > narrower[1] or not np.any(alive):
             return None
-        if spans is not None:
-            lo = (narrower[0] - cur_box[0]) // stride
-            hi = (narrower[1] - cur_box[0]) // stride + 1
-            spans = spans[alive, lo:hi]
+        gpu_spans_ready = spans_mode != 0
         cur_box = narrower
         bounds = _pincer_pieces(result) if do_sub else None
         if not np.all(alive):
             _remap_wpt(result.witnesses, alive)
             sh_e, sh_g, u_mm = sh_e[alive], sh_g[alive], u_mm[alive]
+            cur_sid = next_sid if next_sid else next_surface_id()
+        elif next_sid:
+            cur_sid = next_sid
         return result
 
     def flush_wins() -> None:
@@ -455,7 +468,8 @@ def _search_fg_region(
             keep = _pincer_frontier(sh_e, sh_g, u_mm, curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], cur_box, current_tk(), max_cost)
             if len(keep) < len(sh_e):
                 sh_e, sh_g, u_mm = sh_e[keep], sh_g[keep], u_mm[keep]
-        spans = None
+                cur_sid = next_surface_id()
+        gpu_spans_ready = False
         p_out = scan(init_sub, st0)
         if p_out is None:
             return
@@ -538,8 +552,11 @@ def _search_fg_region(
             if depth == 0 and children[0][3][0] < children[1][3][0]:
                 children = children[::-1]
             child_pincer = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out.slacks)
-            for child in children:
-                _solve_fg_region(child, dual, child_pincer, curves, pp_box, ops, stream_chunk, depth + 1)
+            for idx, child in enumerate(children):
+                child_sid = cur_sid if (idx == 0 and child[0] is sh_e) else 0
+                _solve_fg_region(
+                    child, dual, child_pincer, curves, pp_box, ops, stream_chunk, depth + 1, surface_id=child_sid,
+                )
             return
 
     traverse(True, stream=True)

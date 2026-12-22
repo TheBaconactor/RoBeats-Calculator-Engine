@@ -82,15 +82,21 @@ def _record_fg_winners(
 ) -> None:
     genomes, base_res, base_stats = batch
     elig, all_fg, _, _, tk_box = state
+    if not all_fg:
+        return
+    base_scores = base_res[:, 0].tolist()
+    get_fg = all_fg.get
     changed = False
     for idx, (eff_key, stat_key) in enumerate(keys):
-        winner = all_fg.get(stat_key)
+        winner = get_fg(stat_key)
         if winner is None:
             continue
         score = int(winner.inner_row[0])
-        if score > base_res[idx, 0] and score >= cutoff and (eff_key not in elig or score > elig[eff_key][0]):
-            elig[eff_key] = (score, stat_key, tuple(genomes[idx].tolist()), base_res[idx].copy(), base_stats[idx].copy())
-            changed = True
+        if score > base_scores[idx] and score >= cutoff:
+            prev = elig.get(eff_key)
+            if prev is None or score > prev[0]:
+                elig[eff_key] = (score, stat_key, tuple(genomes[idx].tolist()), base_res[idx].copy(), base_stats[idx].copy())
+                changed = True
     if changed:
         _refresh_tk(elig, tk_box, limit)
 
@@ -128,33 +134,34 @@ def _score_and_record_fg(
     if bulk:
         base_res, base_stats, winners = evaluators.evaluate_bulk(genomes, min_fg_floor)
         all_fg.update(winners)
-        floors = np.maximum(min_fg_floor, base_res[:, 0].astype(np.int64) + 1)
-    else:
-        base_stats = _genomes_base_stats7(genomes, inputs)
-        floors = np.full(len(genomes), min_fg_floor, dtype=np.int64)
+        stat_keys = list(unpack_totals(base_stats))
+        req_scores = np.maximum(min_fg_floor, base_res[:, 0].astype(np.int64) + 1).tolist()
+        cf_get = checked_floor.get
+        for key, req in zip(stat_keys, req_scores, strict=True):
+            if key not in all_fg and req < cf_get(key, 1 << 60):
+                checked_floor[key] = req
+        cutoff = max(min_fg_floor, int(tk_box[0] + 0.5))
+        _record_fg_winners((genomes, base_res, base_stats), zip(eks, stat_keys, strict=True), state, cutoff, limit)
+        return
 
+    base_stats = _genomes_base_stats7(genomes, inputs)
     stat_keys = list(unpack_totals(base_stats))
-    required = floors.tolist()
+    cf_get = checked_floor.get
     pending: dict[tuple[int, ...], int] = {}
     for i, key in enumerate(stat_keys):
-        if key in all_fg or checked_floor.get(key, 1 << 60) <= required[i]:
-            continue
-        previous = pending.get(key)
-        if previous is None or required[i] < required[previous]:
+        if key not in all_fg and key not in pending and cf_get(key, 1 << 60) > min_fg_floor:
             pending[key] = i
     if pending:
         idx = list(pending.values())
-        if not bulk:
-            all_fg.update(evaluate_fg(base_stats[idx], floors[idx]))
-        for key, i in pending.items():
+        floors = np.full(len(idx), min_fg_floor, dtype=np.int64)
+        all_fg.update(evaluate_fg(base_stats[idx], floors))
+        for key in pending:
             if key not in all_fg:
-                checked_floor[key] = required[i]
+                checked_floor[key] = min_fg_floor
 
     cutoff = max(min_fg_floor, int(tk_box[0] + 0.5))
-    if bulk:
-        _record_fg_winners((genomes, base_res, base_stats), zip(eks, stat_keys, strict=True), state, cutoff, limit)
-        return
-    survivors = [i for i, key in enumerate(stat_keys) if key in all_fg and all_fg[key].inner_row[0] >= cutoff]
+    get_fg = all_fg.get
+    survivors = [i for i, key in enumerate(stat_keys) if (w := get_fg(key)) is not None and w.inner_row[0] >= cutoff]
     if survivors:
         cand_genomes = genomes[survivors]
         cand_base_res, cand_base_stats = evaluate_batch(cand_genomes, 0, None)

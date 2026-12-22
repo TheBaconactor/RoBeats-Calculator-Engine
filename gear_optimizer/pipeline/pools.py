@@ -26,6 +26,11 @@ def prune_mini_pool_lossless_for_song(mini_list, primary_color, secondary_color=
 
 def gears_digest_bytes(gears: Mapping[str, Gear]) -> bytes:
     """Content digest of a gear catalog (keys, names, slots, Perfect Time, and stats)."""
+    cache = getattr(gears, "_digest_cache", None)
+    if cache is not None:
+        cached = cache.get("gears_digest")
+        if cached is not None:
+            return cached
     parts = []
     for key in sorted(gears):
         gear = gears[key]
@@ -36,7 +41,10 @@ def gears_digest_bytes(gears: Mapping[str, Gear]) -> bytes:
             g("Chill", 0), g("Flow", 0), g("Rush", 0), g("Beat", 0), g("Vibe", 0),
         )
         parts.append(f"{key}\0{gear.name}\0{gear.slot}\0{gear.perfect_time}\0{stats_tuple}\n")
-    return hashlib.blake2b("".join(parts).encode(), digest_size=16).digest()
+    digest = hashlib.blake2b("".join(parts).encode(), digest_size=16).digest()
+    if cache is not None:
+        cache["gears_digest"] = digest
+    return digest
 
 
 _CACHE_LOCK = threading.Lock()

@@ -2,12 +2,13 @@
 kernel cache serves every search size. allocate_fields sets each name of the table on this module, where the kernels
 read it."""
 
-from gear_optimizer.frontier.timeline_producer import GRID_SIZE, MAX_TIMELINE_FRONTIER_SURFACES
+from gear_optimizer.frontier.timeline_producer import GRID_SIZE
 from gear_optimizer.gamedata import COMBO_RAMP_NOTES
 from gear_optimizer.rules import GEM_BUDGET
 
 from .runtime import ti
 
+GPU_SLOTS = 3  # Concurrent resident song contexts per GPU process (slot 0 is the single-song default).
 MAX_GENOMES = 7040  # Batch capacity for exact GPU gem evaluation and on-device 1-swap polish.
 MAX_SLOTS = 9  # 6 gear + 3 minis
 MAX_ITEMS = 65536  # Items per song (id 0 is the empty slot).
@@ -64,32 +65,27 @@ _FIELDS = {
     "fever_bits": (ti.u32, GRID_SIZE, 2),
     "ftff_combo_ft": (ti.i32, MAX_FTFF_COMBOS),
     "ftff_combo_ff": (ti.i32, MAX_FTFF_COMBOS),
-    # The song's timeline frontier: per (FT, FF) cell, then its surfaces in one pool.
-    "song_head_len": (ti.i32, 1),
-    "grid_frontier_count": (ti.i32, (GRID_SIZE, GRID_SIZE)),
-    "grid_frontier_offset": (ti.i32, (GRID_SIZE, GRID_SIZE)),
-    "grid_frontier_body_fever_pool": (ti.i32, MAX_TIMELINE_FRONTIER_SURFACES),
-    "grid_frontier_body_normal_pool": (ti.i32, MAX_TIMELINE_FRONTIER_SURFACES),
-    "grid_frontier_masks_bits_pool": (ti.u32, (MAX_TIMELINE_FRONTIER_SURFACES, 4)),
-    "grid_frontier_shape_pool": (ti.f32, MAX_TIMELINE_FRONTIER_SURFACES, 4),  # A, E, F, G (scoring)
-    # The song's FT/FF shortlist index: per pre-gem (FT, FF) key, its span in the device's shortlist combos buffer.
-    "shortlist_start": (ti.i32, GRID_SIZE * GRID_SIZE),
-    "shortlist_count": (ti.i32, GRID_SIZE * GRID_SIZE),
-    # The song's items.
-    "item_stats": (ti.i32, (MAX_ITEMS, ITEM_STAT_DIM)),
-    "base_fixed_stats": (ti.i32, ITEM_STAT_DIM),
-    "slot_start": (ti.i32, MAX_SLOTS),
-    "slot_count": (ti.i32, MAX_SLOTS),
+    # Per-slot song timeline headers & grids (surface pools live in compact grow-only per-slot ndarrays).
+    "song_head_len": (ti.i32, GPU_SLOTS),
+    "grid_frontier_count": (ti.i32, (GPU_SLOTS, GRID_SIZE, GRID_SIZE)),
+    "grid_frontier_offset": (ti.i32, (GPU_SLOTS, GRID_SIZE, GRID_SIZE)),
+    # Per-slot FT/FF shortlist index: per pre-gem (FT, FF) key, its span in the slot's shortlist combos buffer.
+    "shortlist_start": (ti.i32, (GPU_SLOTS, GRID_SIZE * GRID_SIZE)),
+    "shortlist_count": (ti.i32, (GPU_SLOTS, GRID_SIZE * GRID_SIZE)),
+    # Per-slot song item metadata (item stat rows live in compact grow-only per-slot ndarrays).
+    "base_fixed_stats": (ti.i32, (GPU_SLOTS, ITEM_STAT_DIM)),
+    "slot_start": (ti.i32, (GPU_SLOTS, MAX_SLOTS)),
+    "slot_count": (ti.i32, (GPU_SLOTS, MAX_SLOTS)),
     # Active candidate batch + on-device 1-swap neighborhood scratch.
     "population_indices": (ti.i32, (MAX_GENOMES, MAX_SLOTS)),
     "genome_base_stats": (ti.i16, MAX_GENOMES, 7),  # PP, CM, FM, primary, secondary, FT, FF
     "swap_centers": (ti.i32, (MAX_SWAP_CENTERS, MAX_SLOTS)),
     "swap_center_stats": (ti.i16, MAX_SWAP_CENTERS, 7),
     "swap_count": (ti.i32, 4),
-    # Evaluation: the memo, the unique uncached rows, and each genome's winner.
-    "ga_eval_cache_stats": (ti.i32, GA_EVAL_CACHE_SIZE, 7),
-    "ga_eval_cache_results": (ti.i32, GA_EVAL_CACHE_SIZE, GA_WINNER_COLS),
-    "ga_eval_cache_owner": (ti.i32, GA_EVAL_CACHE_SIZE),
+    # Evaluation: per-slot memo, unique uncached rows, and each genome's winner.
+    "ga_eval_cache_stats": (ti.i32, (GPU_SLOTS, GA_EVAL_CACHE_SIZE), 7),
+    "ga_eval_cache_results": (ti.i32, (GPU_SLOTS, GA_EVAL_CACHE_SIZE), GA_WINNER_COLS),
+    "ga_eval_cache_owner": (ti.i32, (GPU_SLOTS, GA_EVAL_CACHE_SIZE)),
     "ga_eval_dirty_slots": (ti.i32, MAX_GENOMES),
     "ga_eval_dirty_count": (ti.i32, 1),
     "ga_exact_eval_rep_idx": (ti.i32, MAX_GENOMES),
@@ -151,19 +147,19 @@ _FIELDS = {
     "vor_b_mn": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, 4)),
     "vor_b_pmn": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, 2)),
     "vor_timing_cells": (ti.i32, (GRID_SIZE * GRID_SIZE, 6)),  # pre-FT/FF minima, then post-CM/FM minima and maxima
-    # Song-level and batch-level GPU FG exact gem scorer tables.
-    "fg_meta": (ti.i32, 4),  # head_len, body_total, n_frontiers, n_surfaces
-    "fg_song_totals": (ti.f32, 2),  # s_ae, s_fg
+    # Per-slot song-level and shared batch-level GPU FG exact gem scorer tables.
+    "fg_meta": (ti.i32, (GPU_SLOTS, 4)),  # head_len, body_total, n_frontiers, n_surfaces
+    "fg_song_totals": (ti.f32, (GPU_SLOTS, 2)),  # s_ae, s_fg
     "fg_row_totals": (ti.f32, (GRID_SIZE, 2)),
-    "fg_frontier_idx": (ti.i32, (GRID_SIZE, GRID_SIZE)),
-    "fg_cell_a": (ti.f32, (GRID_SIZE, GRID_SIZE)),
-    "fg_cell_f": (ti.f32, (GRID_SIZE, GRID_SIZE)),
-    "fg_pref_a": (ti.f32, (GRID_SIZE, GRID_SIZE)),
-    "fg_pref_f": (ti.f32, (GRID_SIZE, GRID_SIZE)),
-    "fg_f_off": (ti.i32, GRID_SIZE * GRID_SIZE),
-    "fg_f_len": (ti.i32, GRID_SIZE * GRID_SIZE),
-    "fg_f_max_bf": (ti.i32, GRID_SIZE * GRID_SIZE),
-    "fg_f_shape": (ti.f32, GRID_SIZE * GRID_SIZE, 4),
+    "fg_frontier_idx": (ti.i32, (GPU_SLOTS, GRID_SIZE, GRID_SIZE)),
+    "fg_cell_a": (ti.f32, (GPU_SLOTS, GRID_SIZE, GRID_SIZE)),
+    "fg_cell_f": (ti.f32, (GPU_SLOTS, GRID_SIZE, GRID_SIZE)),
+    "fg_pref_a": (ti.f32, (GPU_SLOTS, GRID_SIZE, GRID_SIZE)),
+    "fg_pref_f": (ti.f32, (GPU_SLOTS, GRID_SIZE, GRID_SIZE)),
+    "fg_f_off": (ti.i32, (GPU_SLOTS, GRID_SIZE * GRID_SIZE)),
+    "fg_f_len": (ti.i32, (GPU_SLOTS, GRID_SIZE * GRID_SIZE)),
+    "fg_f_max_bf": (ti.i32, (GPU_SLOTS, GRID_SIZE * GRID_SIZE)),
+    "fg_f_shape": (ti.f32, (GPU_SLOTS, GRID_SIZE * GRID_SIZE), 4),
     "fg_post_mask": (ti.i32, (GRID_SIZE, GRID_SIZE)),
     "fg_ext_count": (ti.i32, 1),
     "fg_ext_row_off": (ti.i32, GRID_SIZE),

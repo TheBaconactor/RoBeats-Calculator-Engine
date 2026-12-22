@@ -18,46 +18,59 @@ def run_exact_search(song: Any, executor: Any, limit: int = LOADOUTS_PER_SONG_LI
     """Solve a prepared song's Base and FG boards via capless GPU Exact Voronoi + Pincer Branch-and-Cut,
     overlapping FG bundle loading with the fused GPU seed+polish pass."""
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
-    from gear_optimizer.gpu import exact_search, fg_extract, fg_scoring
     from gear_optimizer.pipeline.fg import fg_turn, prepare_fg_static
     from gear_optimizer.solver.exact_bnb import ExactCallbacks
     from gear_optimizer.solver.exact_base import solve_base_exact
 
     inputs = song.gpu_inputs
     fg = song.runtime.fg
+    payload = build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
 
     def load_fg() -> None:
         if fg.fg_response_scoring_bundle is None:
             prepare_fg_static(song)
 
-    def gpu(fn, *args, **kwargs):
-        return executor.call(fn, *args, abort_requested=executor.abort_requested, **kwargs)
+    if hasattr(executor, "make_search_backend"):
+        # Decoupled remote GPU slot proxy: runs on a pure CPU worker without importing Taichi.
+        (
+            seed_and_polish,
+            evaluate_batch,
+            scan_voronoi,
+            scan_pincer,
+            extract_fg_pincer,
+            evaluate_fg,
+            evaluate_bulk,
+        ) = executor.make_search_backend(song, payload)
+    else:
+        from gear_optimizer.gpu import exact_search, fg_extract, fg_scoring
 
-    def evaluate_batch(genomes: np.ndarray, min_floor: int, on_submitted: Callable[[], None] | None):
-        return gpu(exact_search.eval_genomes, inputs, genomes, min_floor=min_floor, on_submitted=on_submitted)
+        def gpu(fn, *args, **kwargs):
+            return executor.call(fn, *args, abort_requested=executor.abort_requested, **kwargs)
 
-    def seed_and_polish(centers: np.ndarray, on_submitted: Callable[[], None] | None):
-        return gpu(exact_search.eval_seed_and_polish, inputs, centers, on_submitted=on_submitted)
+        def evaluate_batch(genomes: np.ndarray, min_floor: int, on_submitted: Callable[[], None] | None):
+            return gpu(exact_search.eval_genomes, inputs, genomes, min_floor=min_floor, on_submitted=on_submitted)
 
-    def scan_voronoi(surfaces, relief, vertices, box, params):
-        return gpu(exact_search.voronoi_scan, surfaces, relief, vertices, box, params)
+        def seed_and_polish(centers: np.ndarray, on_submitted: Callable[[], None] | None):
+            return gpu(exact_search.eval_seed_and_polish, inputs, centers, on_submitted=on_submitted)
 
-    def scan_pincer(request):
-        return gpu(exact_search.voronoi_pincer_scan, request)
+        def scan_voronoi(surfaces, relief, vertices, box, params):
+            return gpu(exact_search.voronoi_scan, surfaces, relief, vertices, box, params)
 
-    def extract_fg_pincer(request):
-        return gpu(fg_extract.extract_fg_pincer_gpu, request)
+        def scan_pincer(request):
+            return gpu(exact_search.voronoi_pincer_scan, request)
 
-    def evaluate_bulk(genomes, floor):
-        return gpu(exact_search.eval_base_then_fg, inputs, genomes, fg.fg_response_scoring_bundle, floor)
+        def extract_fg_pincer(request):
+            return gpu(fg_extract.extract_fg_pincer_gpu, request)
 
-    def evaluate_fg(base_components: np.ndarray, floors: np.ndarray | None) -> dict:
-        return gpu(
-            fg_scoring.eval_fg_batch, base_components, inputs.timed_song, inputs.meta_primary_color,
-            fg.fg_response_scoring_bundle, floors=floors,
-        )
+        def evaluate_bulk(genomes, floor):
+            return gpu(exact_search.eval_base_then_fg, inputs, genomes, fg.fg_response_scoring_bundle, floor)
 
-    payload = build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
+        def evaluate_fg(base_components: np.ndarray, floors: np.ndarray | None) -> dict:
+            return gpu(
+                fg_scoring.eval_fg_batch, base_components, inputs.timed_song, inputs.meta_primary_color,
+                fg.fg_response_scoring_bundle, floors=floors,
+            )
+
     exact = solve_base_exact(
         inputs,
         payload,

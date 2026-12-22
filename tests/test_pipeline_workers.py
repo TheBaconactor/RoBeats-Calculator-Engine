@@ -1,67 +1,119 @@
-"""The run's worker pool (pipeline.workers.solve_queue) with stand-in workers: a task's song name scripts what its
-worker does ("ok:<best after>", "gpu:<best after>", "fail", "crash", "memory:<best after>", "fatal", "wait"); and the
-GPU process's protocol (_GpuClient, _serve) in one process."""
+"""The run's worker pool (pipeline.workers.solve_queue) with stand-in workers and host-side GPU IPC tests:
+a task's song name scripts what its worker does ("ok:<best after>", "gpu:<best after>", "fail", "crash",
+"crash_in_slot", "memory:<best after>", "fatal", "wait"); plus the shared-memory GPU server loop (`serve_gpu_loop`,
+`GpuPoolClient`, orphan-slot recovery, overflow shared memory, slot-affinity scheduling, and epoch rehydration)."""
+
+from __future__ import annotations
 
 import multiprocessing
+from multiprocessing.connection import Listener
 import os
 import threading
+import traceback
 
+import numpy as np
 import pytest
 
 from gear_optimizer.core.timing_modes import PRECISE
 from gear_optimizer.domain.jobs import SharedRunContext, SongTask
-from gear_optimizer.pipeline import workers
-from gear_optimizer.gpu.executor import GpuFatalError, is_stop_abort_exception
+from gear_optimizer.gpu.executor import GpuFatalError, is_fatal_gpu_error, is_stop_abort_exception
+from gear_optimizer.pipeline import gpu_ipc, workers
 
 
-def _scripted_worker(worker, workers_total, pending, events, stop, memory_limit_bytes, executor):
+def _scripted_worker(worker, workers_total, pending, events, stop, memory_limit_bytes, server_addrs, slot_pool, authkey):
     """A worker main that plays each task's script instead of solving it."""
-    while not stop.is_set():
-        item = pending.get()
-        if item is None:
+    if stop.is_set():
+        return
+    try:
+        client = gpu_ipc.GpuPoolClient(worker, server_addrs, slot_pool, stop, authkey)
+    except Exception as exc:
+        if stop.is_set() and is_stop_abort_exception(exc):
             return
-        index, (_file_path, script, *_rest) = item
-        events.send(("start", index))
-        kind, _, value = script.partition(":")
-        if kind == "ok":
-            events.send(("done", 0, int(value)))
-        elif kind == "gpu":  # the best after, squared on the GPU process
-            events.send(("done", 0, executor.search(int(value), "square", 2)))
-        elif kind == "fail":
-            events.send(("failed", "ValueError: bad chart", "Traceback"))
-        elif kind == "crash":
-            os._exit(1)
-        elif kind == "memory":
-            events.send(("done", 0, int(value)))
-            raise SystemExit(workers._EXIT_FOR_MEMORY)
-        elif kind == "fatal":
-            events.send(("fatal", "GpuFatalError: device lost"))
-            return
-        else:  # "wait": until the run is stopped
-            stop.wait(30)
-            return
+        raise
+    try:
+        while not stop.is_set():
+            item = pending.get()
+            if item is None:
+                return
+            index, (_file_path, script, *_rest) = item
+            events.send(("start", index))
+            kind, _, value = script.partition(":")
+            if kind == "ok":
+                events.send(("done", 0, int(value)))
+            elif kind == "gpu":  # the best after, squared on the GPU server via SharedMemory
+                with client.lease_slot() as proxy:
+                    meta, out = proxy._call_op("square", int(value), (np.array([int(value)], dtype=np.int32),))
+                    events.send(("done", 0, int(out[0][0])))
+            elif kind == "fail":
+                events.send(("failed", "ValueError: bad chart", "Traceback"))
+            elif kind == "crash":
+                os._exit(1)
+            elif kind == "crash_in_slot":
+                with client.lease_slot():
+                    os._exit(1)
+            elif kind == "memory":
+                events.send(("done", 0, int(value)))
+                raise SystemExit(workers._EXIT_FOR_MEMORY)
+            elif kind == "fatal":
+                events.send(("fatal", "GpuFatalError: device lost"))
+                return
+            else:  # "wait": until the run is stopped
+                stop.wait(30)
+                return
+    finally:
+        client.close()
 
 
-def _broken_worker(worker, workers_total, pending, events, stop, memory_limit_bytes, executor):
+def _broken_worker(worker, workers_total, pending, events, stop, memory_limit_bytes, server_addrs, slot_pool, authkey):
     raise RuntimeError("cannot start")
 
 
-def _host_search(value, operation, limit):
-    if operation == "fail":
-        _fail(value)
-    if operation == "lost":
-        _lose_device()
-    if operation == "divmod":
-        return divmod(value, limit)
-    return pow(value, limit)
+def _host_dispatch(conn, req, shm, slot_owner, reply_overflows):
+    op, slot = req[0], req[1]
+    if op == "acquire":
+        slot_owner[slot] = conn
+        return ("ok", (0, None, None, None, None), [], None)
+    if op == "release":
+        if slot_owner[slot] is conn:
+            slot_owner[slot] = None
+        return ("ok", None, [], None)
+    _epoch, meta, in_specs, in_ov_name = req[2], req[3], req[4], req[5]
+    in_arrs, in_ov = gpu_ipc._view_arrays(shm, in_specs, in_ov_name, copy=False) if in_specs else ([], None)
+    try:
+        if op == "square":
+            out = (in_arrs[0] * in_arrs[0]).astype(np.int32)
+            out_specs, out_ov = gpu_ipc._pack_arrays(shm, (out,))
+            if out_ov is not None:
+                reply_overflows[conn] = out_ov
+            return ("ok", None, out_specs, out_ov.name if out_ov is not None else None)
+        if op == "echo":
+            out_specs, out_ov = gpu_ipc._pack_arrays(shm, (in_arrs[0].copy(),))
+            if out_ov is not None:
+                reply_overflows[conn] = out_ov
+            return ("ok", meta, out_specs, out_ov.name if out_ov is not None else None)
+        if op == "fail":
+            raise ValueError(meta)
+        if op == "lost":
+            raise RuntimeError("Vulkan device lost")
+        if op == "rehydrate":
+            return ("rehydrate", int(meta))
+        raise ValueError(f"unknown op {op}")
+    except Exception as exc:
+        return ("err", (is_fatal_gpu_error(exc), str(exc), traceback.format_exc()))
+    finally:
+        gpu_ipc._safe_close_shm(in_ov, unlink=False)
 
 
-def _host_gpu(calls, replies, stop, leases):
-    """A GPU process main without Taichi."""
-    workers._serve(calls, replies, stop, _host_search)
+def _host_gpu(server_idx, ready_conn, slot_pool, stop, authkey):
+    """A GPU server main without Taichi."""
+    listener = Listener(authkey=authkey)
+    ready_conn.send(("ready", listener.address, 2))
+    ready_conn.close()
+    gpu_ipc.serve_gpu_loop(server_idx, 2, listener, slot_pool, stop, _host_dispatch)
 
 
-def _dead_gpu(calls, replies, stop, leases):
+def _dead_gpu(server_idx, ready_conn, slot_pool, stop, authkey):
+    ready_conn.close()
     os._exit(1)
 
 
@@ -104,14 +156,22 @@ def test_a_task_whose_worker_died_fails_and_a_new_worker_goes_on(monkeypatch):
     assert stored == 2 and failed == [f"crash ({PRECISE})"]
 
 
+def test_a_worker_crashing_inside_a_gpu_slot_returns_the_slot_to_the_pool(monkeypatch):
+    stored, done, failed = _run(
+        monkeypatch, ["crash_in_slot", "crash_in_slot", "gpu:3", "gpu:4", "gpu:5"], workers_count=2,
+    )
+    assert stored == 3 and failed == [f"crash_in_slot ({PRECISE})", f"crash_in_slot ({PRECISE})"]
+    assert sorted(after for _label, _before, after in done) == [9, 16, 25]
+
+
 def test_a_stop_request_takes_no_further_task(monkeypatch):
-    stored, done, failed = _run(monkeypatch, ["ok:1", "wait", "ok:2", "ok:3"], workers_count=2, stop_after=1)
+    stored, done, failed = _run(monkeypatch, ["ok:1", "wait", "ok:2", "ok:3"], workers_count=3, stop_after=1)
     assert stored < 4 and failed == []
 
 
 def test_a_lost_gpu_stops_the_run(monkeypatch):
     with pytest.raises(GpuFatalError, match="device lost"):
-        _run(monkeypatch, ["fatal", "wait", "ok:1"], workers_count=2)
+        _run(monkeypatch, ["fatal", "wait", "ok:1"], workers_count=3)
 
 
 def test_a_worker_that_cannot_start_ends_the_run(monkeypatch):
@@ -120,97 +180,87 @@ def test_a_worker_that_cannot_start_ends_the_run(monkeypatch):
 
 
 def test_every_worker_reaches_the_gpu_processes(monkeypatch):
-    stored, done, failed = _run(monkeypatch, ["gpu:1", "gpu:2", "gpu:3", "memory:4", "gpu:5"], workers_count=2)
+    stored, done, failed = _run(monkeypatch, ["gpu:1", "gpu:2", "gpu:3", "memory:4", "gpu:5"], workers_count=3)
     assert stored == 5 and failed == []
     assert sorted(after for _label, _before, after in done) == [1, 4, 4, 9, 25]
 
 
 def test_a_gpu_process_that_exits_stops_the_run(monkeypatch):
-    with pytest.raises(GpuFatalError, match=r"GPU process \d exited"):
+    with pytest.raises(GpuFatalError, match=r"GPU process \d"):
         _run(monkeypatch, ["wait", "wait"], workers_count=2, gpu=_dead_gpu)
 
 
-def _fail(message):
-    raise ValueError(message)
-
-
-def _lose_device():
-    raise RuntimeError("Vulkan device lost")
-
-
 @pytest.fixture
-def gpu_process():
-    """A GPU process loop on a thread, serving two workers' clients; yields (client 0, client 1, the reply queues,
-    the stop event)."""
+def ipc_server():
+    """A host-side GPU IPC server loop serving two clients over named pipes + SharedMemory."""
     ctx = multiprocessing.get_context("spawn")
-    calls, replies, stop = ctx.Queue(), [ctx.Queue(), ctx.Queue()], ctx.Event()
-    server = threading.Thread(target=workers._serve, args=(calls, replies, stop, _host_search), daemon=True)
+    stop = ctx.Event()
+    slot_pool = ctx.Queue()
+    for s in range(2):
+        slot_pool.put((0, s))
+    authkey = os.urandom(16)
+    listener = Listener(authkey=authkey)
+    server = threading.Thread(
+        target=gpu_ipc.serve_gpu_loop,
+        args=(0, 2, listener, slot_pool, stop, _host_dispatch),
+        daemon=True,
+    )
     server.start()
-    yield workers._GpuClient(0, calls, replies[0], stop), workers._GpuClient(1, calls, replies[1], stop), replies, stop
+    c0 = gpu_ipc.GpuPoolClient(0, (listener.address,), slot_pool, stop, authkey)
+    c1 = gpu_ipc.GpuPoolClient(1, (listener.address,), slot_pool, stop, authkey)
+    yield c0, c1, stop
     stop.set()
+    c0.close()
+    c1.close()
     server.join(5)
 
 
-def test_a_gpu_call_returns_its_result_to_the_worker_that_made_it(gpu_process):
-    first, second, _replies, _stop = gpu_process
-    assert first.search(3, "square", 2) == 9
-    assert second.search(2, "square", 5) == 32
-    assert first.search(7, "divmod", 2) == (3, 1)
+def test_gpu_ipc_routes_results_errors_and_overflow_shared_memory(ipc_server, monkeypatch):
+    first, second, _stop = ipc_server
+    with first.lease_slot() as p0, second.lease_slot() as p1:
+        _, out0 = p0._call_op("square", None, (np.array([3, 7], dtype=np.int32),))
+        _, out1 = p1._call_op("square", None, (np.array([5], dtype=np.int32),))
+        np.testing.assert_array_equal(out0[0], [9, 49])
+        np.testing.assert_array_equal(out1[0], [25])
+
+        # Exercise one-shot overflow SharedMemory in both request and reply directions (> _ARENA_BYTES).
+        big = np.arange(gpu_ipc._ARENA_BYTES // 4 + 256, dtype=np.int32)
+        meta, echoed = p0._call_op("echo", "overflow-ok", (big,))
+        assert meta == "overflow-ok"
+        np.testing.assert_array_equal(echoed[0], big)
+        # Subsequent normal call must release the server's reply overflow cleanly and succeed.
+        _, out2 = p0._call_op("square", None, (np.array([6], dtype=np.int32),))
+        np.testing.assert_array_equal(out2[0], [36])
+
+        with pytest.raises(RuntimeError, match=r"bad chart\nGPU process Traceback[\s\S]*ValueError: bad chart"):
+            p0._call_op("fail", "bad chart")
+        with pytest.raises(GpuFatalError, match="Vulkan device lost"):
+            p0._call_op("lost", None)
+        with pytest.raises(gpu_ipc._RehydrateNeeded) as reh:
+            p0._call_op("rehydrate", 9)
+        assert reh.value.new_epoch == 9
 
 
-def test_a_gpu_call_error_comes_back_with_the_gpu_process_traceback(gpu_process):
-    first, _second, _replies, _stop = gpu_process
-    with pytest.raises(RuntimeError, match=r"bad chart\nGPU process Traceback[\s\S]*ValueError: bad chart"):
-        first.search("bad chart", "fail", 1)
-    with pytest.raises(GpuFatalError, match="Vulkan device lost"):
-        first.search(0, "lost", 1)
-
-
-def test_an_answer_left_for_a_replaced_worker_is_skipped(gpu_process):
-    first, _second, replies, _stop = gpu_process
-    replies[0].put(((0, 1), "the dead worker's table", None))
-    assert first.search(4, "square", 2) == 16
-
-
-def test_a_stop_ends_the_wait_with_the_stop_abort(gpu_process):
-    first, _second, _replies, stop = gpu_process
+def test_a_stop_ends_gpu_ipc_with_stop_abort(ipc_server):
+    first, _second, stop = ipc_server
     stop.set()
     with pytest.raises(RuntimeError) as raised:
-        first.search(1, "square", 2)
+        with first.lease_slot():
+            pass
     assert is_stop_abort_exception(raised.value)
 
 
-def test_only_one_song_at_a_time_enters_each_search_process():
-    import queue
-    ctx = multiprocessing.get_context("spawn")
-    stop = ctx.Event()
-    calls, replies = ctx.Queue(), [ctx.Queue()]
-    entered = []
-    release = threading.Event()
-    started = threading.Event()
-
-    def search(song, key, limit):
-        entered.append(song)
-        if song == "A":
-            started.set()
-            release.wait(5)
-        return key
-
-    server = threading.Thread(target=workers._serve, args=(calls, replies, stop, search), daemon=True)
-    server.start()
-    for name in ("A", "B"):
-        calls.put((0, name, name, name, 51))
-    try:
-        assert started.wait(5)
-        with pytest.raises(queue.Empty):
-            replies[0].get(timeout=0.2)
-        assert entered == ["A"]
-        release.set()
-        assert [replies[0].get(timeout=5)[1] for _ in range(2)] == ["A", "B"]
-    finally:
-        release.set()
-        stop.set()
-        server.join(5)
+def test_slot_affinity_picker_prefers_control_then_hot_pincer_slot_with_starvation_bound():
+    pick = gpu_ipc._pick_next_request
+    # Control op always runs first.
+    pending = [(None, ("pincer_scan", 1), 0), (None, ("acquire", 0), 0)]
+    assert pick(pending, active_pincer_slot=1) == 1
+    # Hot pincer slot preferred over cold slot when oldest is not starving.
+    pending = [(None, ("pincer_scan", 0), 1), (None, ("pincer_scan", 1), 0)]
+    assert pick(pending, active_pincer_slot=1) == 1
+    # Starvation bound forces oldest item once age reaches _MAX_STARVE_AGE.
+    pending = [(None, ("pincer_scan", 0), gpu_ipc._MAX_STARVE_AGE), (None, ("pincer_scan", 1), 0)]
+    assert pick(pending, active_pincer_slot=1) == 0
 
 
 def test_pincer_rejects_a_mismatched_or_lost_resident_timeline(monkeypatch):
@@ -227,7 +277,7 @@ def test_pincer_rejects_a_mismatched_or_lost_resident_timeline(monkeypatch):
         device.ensure_pincer_base_dp(None, None)
 
 
-@pytest.mark.parametrize("count,sizes", [(1, (1, 1)), (2, (1, 1)), (4, (2, 2)), (6, (3, 3)), (12, (8, 4)), (16, (10, 6))])
+@pytest.mark.parametrize("count,sizes", [(1, (1, 1)), (2, (1, 1)), (4, (3, 1)), (6, (4, 2)), (12, (9, 3)), (16, (12, 4))])
 def test_worker_budget_reserves_one_client_per_gpu_lease(count, sizes):
     assert workers._pool_sizes(count) == sizes
 

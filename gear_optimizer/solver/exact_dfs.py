@@ -202,12 +202,14 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
 
 
 @jit(inline="always")
-def _pen5(prices, j, ov):
-    s = 0.0
-    for d in range(5):
-        if prices[j, d] > 0.0 and ov[d] > 0.0:
-            s += prices[j, d] * ov[d]
-    return s
+def _pen5(pos_prices, j, ov):
+    return (
+        pos_prices[j, 0] * ov[0]
+        + pos_prices[j, 1] * ov[1]
+        + pos_prices[j, 2] * ov[2]
+        + pos_prices[j, 3] * ov[3]
+        + pos_prices[j, 4] * ov[4]
+    )
 
 
 @jit(nopython=True, cache=True)
@@ -249,11 +251,16 @@ def _timing_ok(stats, grid):
 
 
 @jit(inline="always")
-def _subbox_ok(f_st, leaf_sh, tot_prices, sub_lim, sub_cp, sub_mn, sub_pmn, hard_ftff):
+def _subbox_ok(f_st, leaf_sh, pos_prices, primary, sub_lim, sub_cp, sub_mn, sub_pmn, hard_ftff):
     n_sub, n_j = sub_lim.shape[0], leaf_sh.shape[0]
     if n_sub == 0:
         return True
     f0, f1, f2, f3, f4 = f_st[0], f_st[1], f_st[2], f_st[3], f_st[4]
+    pp0, pp1, pp2, pp3, pp4 = (
+        pos_prices[primary, 0], pos_prices[primary, 1], pos_prices[primary, 2],
+        pos_prices[primary, 3], pos_prices[primary, 4],
+    )
+    leaf_p = leaf_sh[primary]
     for sb in range(n_sub):
         if f3 < sub_pmn[sb, 0] or f4 < sub_pmn[sb, 1]:
             continue
@@ -277,14 +284,21 @@ def _subbox_ok(f_st, leaf_sh, tot_prices, sub_lim, sub_cp, sub_mn, sub_pmn, hard
         o2 = float(f2 - sub_cp[sb, 2]) if f2 > sub_cp[sb, 2] else 0.0
         o3 = float(f3 - sub_cp[sb, 3]) if f3 > sub_cp[sb, 3] else 0.0
         o4 = float(f4 - sub_cp[sb, 4]) if f4 > sub_cp[sb, 4] else 0.0
+        if leaf_p + pp0 * o0 + pp1 * o1 + pp2 * o2 + pp3 * o3 + pp4 * o4 > sub_lim[sb, primary]:
+            continue
         ok = True
         for j in range(n_j):
-            p0 = tot_prices[j, 0] if tot_prices[j, 0] > 0.0 else 0.0
-            p1 = tot_prices[j, 1] if tot_prices[j, 1] > 0.0 else 0.0
-            p2 = tot_prices[j, 2] if tot_prices[j, 2] > 0.0 else 0.0
-            p3 = tot_prices[j, 3] if tot_prices[j, 3] > 0.0 else 0.0
-            p4 = tot_prices[j, 4] if tot_prices[j, 4] > 0.0 else 0.0
-            if leaf_sh[j] + p0 * o0 + p1 * o1 + p2 * o2 + p3 * o3 + p4 * o4 > sub_lim[sb, j]:
+            if j == primary:
+                continue
+            if (
+                leaf_sh[j]
+                + pos_prices[j, 0] * o0
+                + pos_prices[j, 1] * o1
+                + pos_prices[j, 2] * o2
+                + pos_prices[j, 3] * o3
+                + pos_prices[j, 4] * o4
+                > sub_lim[sb, j]
+            ):
                 ok = False
                 break
         if ok:
@@ -400,7 +414,7 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
         live = not timing.size or _timing_ok(stats[9], timing)
         if not live and not probe_left.size:
             continue
-        if not _subbox_ok(stats[9], used[9], prices, sub_lim, sub_cp, sub_mn, sub_pmn, is_fg):
+        if not _subbox_ok(stats[9], used[9], prices, primary, sub_lim, sub_cp, sub_mn, sub_pmn, is_fg):
             continue
         # Charge a probe for each raw candidate. A selective filter must not turn a probe into a full search.
         if probe_left.size:
@@ -444,6 +458,7 @@ def _walk_pieces(
     spare = None
     slack_drop = 0.0
     bounds = None
+    pos_prices = np.ascontiguousarray(np.maximum(tot_prices, 0.0), dtype=np.float64)
     order = list(range(len(v_sl)))
     if is_fg and on_chunk is not None:
         # Give unexplored pieces a chance to tighten the floor before revisiting the largest gap.
@@ -468,7 +483,7 @@ def _walk_pieces(
         def advance(out, slacks, sub_slacks):
             return _dfs_piece_chunk(
                 compact, tables, stat_tables,
-                (tot_prices, slacks, v_cp[m], v_pmn[m], m, is_fg, timing),
+                (pos_prices, slacks, v_cp[m], v_pmn[m], m, is_fg, timing),
                 (sub_slacks, m_bcp, m_bmn, m_bpm), state, out, probe_left,
             )
 

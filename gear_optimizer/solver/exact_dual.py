@@ -178,9 +178,14 @@ def _extract_base_surfaces(grid_offset, grid_count, pool_arrays, ftff_box):
     return active_shapes, cstart, cft, cff
 
 
-def _build_priced_space(inputs: SearchInputs):
+def _build_priced_space_arrays(
+    cf: dict[str, int],
+    item_stats: np.ndarray,
+    slot_start: np.ndarray,
+    slot_count: np.ndarray,
+    base_fixed_stats_arr: np.ndarray,
+):
     """Build compact `(space, orig_ids, min_clamped, max_gem, max_pre_pp)` in `[PP, CM, FM, FT, FF, elem]`."""
-    cf = inputs.color_flags
     elem_w = color_weights(cf) @ np.array([2, 1], dtype=np.int64)
 
     def to_row6(arr: np.ndarray) -> np.ndarray:
@@ -189,16 +194,16 @@ def _build_priced_space(inputs: SearchInputs):
         out[..., 5] = arr[..., 5:10].astype(np.int64) @ elem_w
         return out
 
-    fixed6 = to_row6(inputs.base_fixed_stats_arr)
+    fixed6 = to_row6(base_fixed_stats_arr)
     slot_ids = []
-    for start, count in zip(inputs.slot_start[:7], inputs.slot_count[:7], strict=True):
+    for start, count in zip(slot_start[:7], slot_count[:7], strict=True):
         # ID zero represents a missing gear slot.
         slot_ids.append(np.arange(start, start + count, dtype=np.int32) if count else np.zeros(1, dtype=np.int32))
     if len(slot_ids[6]) < 3:
         raise ValueError("Exact search requires at least three distinct minis")
     orig_ids = np.concatenate(slot_ids)
     starts_arr = np.cumsum([0, *map(len, slot_ids)], dtype=np.int64)
-    items6 = to_row6(inputs.item_stats[orig_ids])
+    items6 = to_row6(item_stats[orig_ids])
     # Lossless stat clamping: when no item or fixed base is negative in stat d, points above MAX_STAT can never change
     # clamped post-gem stats, pre-gem lower bounds (<= MAX_STAT), or hard upper bounds (< MAX_STAT).
     for d in range(5):
@@ -223,6 +228,13 @@ def _build_priced_space(inputs: SearchInputs):
         np.clip(min_s, 0, MAX_STAT),
         np.clip(max_s + GEM_BUDGET * gains_arr, 0, MAX_STAT),
         max_pre_pp,
+    )
+
+
+def _build_priced_space(inputs: SearchInputs):
+    """Build compact `(space, orig_ids, min_clamped, max_gem, max_pre_pp)` in `[PP, CM, FM, FT, FF, elem]`."""
+    return _build_priced_space_arrays(
+        inputs.color_flags, inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr
     )
 
 
@@ -453,6 +465,8 @@ def _ceiling_peak(shapes, cell_start, multipliers, cmfm_box, dual):
     for pass_i in range(2):
         stride_u = 16 if (pass_i == 0 and n_u >= 64) else step_u
         for u in range(0, n_u, stride_u):
+            if pass_i == 1 and n_u >= 64 and (u & 15) == 0:
+                continue
             a, e, f, g = shapes[u, 0], shapes[u, 1], shapes[u, 2], shapes[u, 3]
             # Seed placement samples shapes and can relax each price over all their cells.
             lo, hi = cell_start[u], cell_start[u + 1]
@@ -465,10 +479,13 @@ def _ceiling_peak(shapes, cell_start, multipliers, cmfm_box, dual):
                 ac_top, bc_top = a * combo[cc1] + f, e * combo[cc1] + g
                 for cf0 in range(min_fm, max_fm + 1, 32):
                     cf1 = min(cf0 + 31, max_fm)
-                    if not _all_ge_req(v_plus_r, prices, cc0, cf0, best / (ac_top * fever[cf1] + bc_top)):
+                    f_cf1 = fever[cf1]
+                    if not _all_ge_req(v_plus_r, prices, cc0, cf0, best / (ac_top * f_cf1 + bc_top)):
                         continue
                     for cm in range(cc0, cc1 + 1, 2):
                         al, be = a * combo[cm] + f, e * combo[cm] + g
+                        if not _all_ge_req(v_plus_r, prices, cm, cf0, best / (al * f_cf1 + be)):
+                            continue
                         for fm in range(cf0, cf1 + 1, 2):
                             sh = al * fever[fm] + be
                             req = best / sh

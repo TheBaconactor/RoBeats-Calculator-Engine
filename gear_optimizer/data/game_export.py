@@ -10,9 +10,36 @@ import msgspec
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from gear_optimizer.gamedata import ELEMENTS, Gear, Mini, empty_stats, load_cached
+
+_V = TypeVar("_V")
+
+
+class ReadOnlyCatalogMap(Mapping[str, _V], Generic[_V]):
+    """Immutable, picklable string-keyed catalog map with lazy content-digest caching."""
+
+    __slots__ = ("_data", "_digest_cache")
+
+    def __init__(self, data: dict[str, _V]) -> None:
+        self._data = data
+        self._digest_cache: dict[str, Any] = {}
+
+    def __getitem__(self, key: str) -> _V:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._data
+
+    def __reduce__(self):
+        return (ReadOnlyCatalogMap, (self._data,))
 
 _GEAR_SLOTS = {"1": "Shirt", "2": "Pants", "3": "Hat", "4": "Face", "5": "Neck", "6": "Back"}
 _COLOR_STATS = {"Chill": "ColorBlue", "Flow": "ColorPurple", "Rush": "ColorRed", "Beat": "ColorOrange", "Vibe": "ColorGreen"}
@@ -109,8 +136,8 @@ def read_catalog(path: Path) -> Catalog:
     _unique((gear.name for gear in gears), "gear")
     _unique((mini.name for mini in minis), "mini")
     return Catalog(
-        {gear.name: gear for gear in gears},
-        {mini.name: mini for mini in minis},
+        ReadOnlyCatalogMap({gear.name: gear for gear in gears}),
+        ReadOnlyCatalogMap({mini.name: mini for mini in minis}),
         frozenset(song_names.values()),
     )
 
@@ -145,4 +172,4 @@ def custom_catalog(catalog: Catalog, pool: Mapping[str, list]) -> Catalog:
         gears[item["name"]] = Gear(item["name"], item["type"], _custom_stats(item, CUSTOM_GEAR_STATS))
     for item in pool["customMinis"]:
         minis[item["name"]] = Mini(item["name"], item["type"], _custom_stats(item, CUSTOM_MINI_STATS), {}, frozenset())
-    return Catalog(gears, minis, catalog.songs)
+    return Catalog(ReadOnlyCatalogMap(gears), ReadOnlyCatalogMap(minis), catalog.songs)

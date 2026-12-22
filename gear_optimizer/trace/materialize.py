@@ -11,7 +11,7 @@ from gear_optimizer.domain.frontier_types import FgResponseFrontierSolveResult
 from gear_optimizer.trace.reconstruct import FgTraceEdgeOptionsCache, reconstruct_force_greats_response_trace
 
 
-from .physical_replay import validate_force_greats_physical_replay
+from .physical_replay import SongReplayGeometry, build_song_replay_geometry, validate_force_greats_physical_replay
 
 
 @dataclass(slots=True)
@@ -21,6 +21,7 @@ class FgTraceMaterializationCache:
     traces: dict[Any, list[dict[str, Any]]] = field(default_factory=dict)
     raw_traces: dict[Any, list[dict[str, Any]]] = field(default_factory=dict)
     edge_options: FgTraceEdgeOptionsCache = field(default_factory=FgTraceEdgeOptionsCache)
+    geometry: tuple[tuple[Any, Any, Any], SongReplayGeometry] | None = None
 
 
 def materialize_force_payload_from_response_frontier(
@@ -73,6 +74,12 @@ def materialize_force_payload_from_response_frontier(
                 )
             )
             trace_cache.raw_traces[raw_key] = raw_trace
+        geom_key = (song_inputs.timestamps, song.chart.note_types, song_inputs.lanes)
+        if trace_cache.geometry is not None and all(a is b for a, b in zip(trace_cache.geometry[0], geom_key, strict=True)):
+            geom = trace_cache.geometry[1]
+        else:
+            geom = build_song_replay_geometry(song_inputs.timestamps, song.chart.note_types, song_inputs.lanes)
+            trace_cache.geometry = (geom_key, geom)
         validate_force_greats_physical_replay(
             frontier_trace=raw_trace,
             surface=surface,
@@ -83,6 +90,7 @@ def materialize_force_payload_from_response_frontier(
             real_fever_time=result.real_fever_time,
             timing_mode=song.mode,
             perfect_time=perfect_time,
+            geometry=geom,
         )
         base_trace = raw_trace
         trace_cache.traces[trace_key] = base_trace

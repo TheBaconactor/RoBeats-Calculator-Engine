@@ -194,12 +194,17 @@ def _new_plan(
     lanes: Sequence[int] | np.ndarray,
     timing_mode: str,
     perfect_time: int,
+    *,
+    precomputed: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> NotePlan:
     if timing_mode not in TIMING_MODES:
         raise ValueError(f"note_graph: unknown timing_mode {timing_mode!r}")
-    hit_ms = _chart_times_ms(total_notes, timestamps)
-    is_tail = np.asarray(note_types).reshape(-1) == HELD_TAIL_TYPE
-    lane_ids = np.asarray(lanes, dtype=np.int64).reshape(-1)
+    if precomputed is not None:
+        hit_ms, is_tail, lane_ids = precomputed
+    else:
+        hit_ms = _chart_times_ms(total_notes, timestamps)
+        is_tail = np.asarray(note_types).reshape(-1) == HELD_TAIL_TYPE
+        lane_ids = np.asarray(lanes, dtype=np.int64).reshape(-1)
     if not len(hit_ms) == len(is_tail) == len(lane_ids) == total_notes:
         raise ValueError("note_graph: timestamps, note_types and lanes must match total_notes")
     return _empty_plan(
@@ -359,12 +364,15 @@ def force_greats_plan(
     lanes: Sequence[int] | np.ndarray,
     timing_mode: str,
     perfect_time: int,
+    precomputed: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> NotePlan:
     """FG plan from the persisted witness trace (the per-loadout ForceGreats.frontier_trace). Each section carries a
     sequential region of the chart: a fever window [activation, fever_end), a forced run of Great selectors, and the
     activation note, a Great when its judgment is late_great. Every other note is a Perfect; a note may be both fever
     and Great."""
-    plan = _new_plan(total_notes, timestamps, note_types, lanes, timing_mode, perfect_time)
+    plan = _new_plan(
+        total_notes, timestamps, note_types, lanes, timing_mode, perfect_time, precomputed=precomputed
+    )
     sections = _sections(frontier_trace)
     for sec in sections:
         run = slice(sec.forced_run_start, sec.forced_run_start + sec.forced_run_count)

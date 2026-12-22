@@ -22,17 +22,17 @@ class NativeSongConfig:
 
 @dataclass
 class RankedInputs(SearchInputs):
-    meta_primary_color: str
-    fg_gear_name_rank: np.ndarray
-    fg_mini_sig_id: np.ndarray
+    meta_primary_color: str = ""
+    fg_gear_name_rank: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int32))
+    fg_mini_sig_id: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int32))
 
 
 @dataclass
 class NativeSongGPUInputs(RankedInputs):
     # The song's minis by name (Mini Ascension applied).
-    minis_by_name: dict[str, SongMini]
-    meta_secondary_color: str
-    registry: ItemRegistry
+    minis_by_name: dict[str, SongMini] = field(default_factory=dict)
+    meta_secondary_color: str = ""
+    registry: ItemRegistry = field(default=None)  # type: ignore[assignment]
 
     def as_search_inputs(self) -> RankedInputs:
         """Compact search inputs without host item registries or cached FG envelopes."""
@@ -62,6 +62,9 @@ class NativeSongGPUInputs(RankedInputs):
             slot_count=self.slot_count,
             base_fixed_stats_arr=self.base_fixed_stats_arr,
             ftff_shortlist=self.ftff_shortlist,
+            pool_token=self.pool_token,
+            shortlist_token=self.shortlist_token,
+            cached_dual=self.cached_dual,
         )
 
 

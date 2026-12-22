@@ -26,6 +26,7 @@ from gear_optimizer.trace.physical_replay import (
     _REPLAY_ERR_JUDGMENT,
     _REPLAY_ERR_LANE,
     _REPLAY_OK,
+    _build_lane_csr,
     _replay_kernel,
     _judgment_code,
     validate_force_greats_physical_replay,
@@ -142,7 +143,27 @@ def _run_kernel(delta_ms, hit_time_ms, input_order, expected_code, expected_feve
     replay_fever = np.empty(n, dtype=np.int8)
     is_tail = np.asarray(note_types, dtype=np.int32) == _HELD_TAIL_TYPE
     edges = np.asarray([_edges(False), _edges(True)], dtype=np.float64)
-    status, a, b = _replay_kernel((np.asarray(delta_ms, dtype=np.float64), np.asarray(hit_time_ms, dtype=np.float64), np.asarray(input_order, dtype=np.int64), np.asarray(expected_code, dtype=np.int8), np.asarray(expected_fever, dtype=np.int8), is_tail), edges, np.asarray(lanes, dtype=np.int32), float(denom), float(duration), (event_order, replay_fever), True)
+    lanes_arr = np.asarray(lanes, dtype=np.int32)
+    lane_min, lane_offset, lane_members = _build_lane_csr(lanes_arr)
+    status, a, b = _replay_kernel(
+        (
+            np.asarray(delta_ms, dtype=np.float64),
+            np.asarray(hit_time_ms, dtype=np.float64),
+            np.asarray(input_order, dtype=np.int64),
+            np.asarray(expected_code, dtype=np.int8),
+            np.asarray(expected_fever, dtype=np.int8),
+            is_tail,
+        ),
+        edges,
+        lanes_arr,
+        lane_min,
+        lane_offset,
+        lane_members,
+        float(denom),
+        float(duration),
+        (event_order, replay_fever),
+        True,
+    )
     return int(status), int(a), int(b), event_order, replay_fever
 
 

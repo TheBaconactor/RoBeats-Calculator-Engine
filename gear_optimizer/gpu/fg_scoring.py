@@ -24,7 +24,7 @@ _NO_FLOORS = np.zeros(1, dtype=np.int32)
 
 def score_into(
     out: np.ndarray, budget: int, flags: dict[str, int], single_color: int, gpu_bufs: tuple[Any, Any, Any],
-    *, stats: np.ndarray = _NO_STATS, floors: np.ndarray = _NO_FLOORS, min_floor: int | None = None,
+    *, stats: np.ndarray = _NO_STATS, floors: np.ndarray = _NO_FLOORS, min_floor: int | None = None, slot: int = 0,
 ) -> None:
     """A minimum floor selects the resident Base stats and combined 22-column output."""
     n = len(out)
@@ -36,9 +36,48 @@ def score_into(
     ):
         raise ValueError("FG needs seven stats and one floor per output row")
     fg_score_kernel(
-        _fg_song_spec(n, budget, flags, single_color), gpu_color_flags(flags),
+        _fg_song_spec(n, budget, flags, single_color, slot=slot), gpu_color_flags(flags),
         stats, floors, *gpu_bufs, int(resident), min_floor or 0, out,
     )
+
+
+def eval_fg_raw(
+    uniq_stats: np.ndarray,
+    uniq_floors: np.ndarray,
+    flags_dict: dict[str, int],
+    single_color: int,
+    head_len: int,
+    body_total: int,
+    scoring_bundle: FgResponseFrontierScoringBundle | None,
+    *,
+    budget: int = GEM_BUDGET,
+    slot: int = 0,
+    abort_requested: Callable[[], bool],
+) -> np.ndarray:
+    """Execute only the GPU FG scoring kernel over already-deduped `(uniq_stats, uniq_floors)` on `slot`."""
+    n_u = int(uniq_stats.shape[0])
+    if n_u == 0:
+        return np.empty((0, 8), dtype=np.int32)
+
+    def run() -> np.ndarray:
+        device.ensure_ready()
+        if scoring_bundle is not None:
+            gpu_bufs = upload_fg_bundle(scoring_bundle, head_len, body_total, slot=slot)
+        else:
+            from .fg_upload import fg_slot_buffers
+            gpu_bufs = fg_slot_buffers(slot)
+        rows = np.empty((n_u, 8), dtype=np.int32)
+        for off in range(0, n_u, FG_MAX_BATCH):
+            if abort_requested():
+                raise RuntimeError("GpuExecutor aborted: before fg_score_chunk")
+            chunk = slice(off, off + FG_MAX_BATCH)
+            score_into(
+                rows[chunk], budget, flags_dict, single_color, gpu_bufs,
+                stats=uniq_stats[chunk], floors=uniq_floors[chunk], slot=slot,
+            )
+        return rows
+
+    return device.with_vulkan_retry(run)
 
 
 def eval_fg_batch(
@@ -49,6 +88,7 @@ def eval_fg_batch(
     *,
     floors: np.ndarray | None = None,
     budget: int = GEM_BUDGET,
+    slot: int = 0,
     abort_requested: Callable[[], bool],
 ) -> dict[tuple[int, ...], GemWinner]:
     """GPU exact FG gem scorer matching `solver.fg_scoring.score_fg_base_components` bit-for-bit."""
@@ -65,20 +105,10 @@ def eval_fg_batch(
     head_len, body_total = min(total_notes, 100), max(0, total_notes - 100)
     flags_dict = build_color_flags(inputs.primary_color, inputs.secondary_color, selected_color)
     single_color = int(inputs.primary_color == inputs.secondary_color)
-    n_u = int(uniq_stats.shape[0])
-
-    def run() -> np.ndarray:
-        device.ensure_ready()
-        gpu_bufs = upload_fg_bundle(scoring_bundle, head_len, body_total)
-        rows = np.empty((n_u, 8), dtype=np.int32)
-        for off in range(0, n_u, FG_MAX_BATCH):
-            if abort_requested():
-                raise RuntimeError("GpuExecutor aborted: before fg_score_chunk")
-            chunk = slice(off, off + FG_MAX_BATCH)
-            score_into(rows[chunk], budget, flags_dict, single_color, gpu_bufs, stats=uniq_stats[chunk], floors=uniq_floors[chunk])
-        return rows
-
-    rows = device.with_vulkan_retry(run)
+    rows = eval_fg_raw(
+        uniq_stats, uniq_floors, flags_dict, single_color, head_len, body_total, scoring_bundle,
+        budget=budget, slot=slot, abort_requested=abort_requested,
+    )
     return decode_winners(scoring_bundle, rows, uniq_stats, uniq_floors, budget)
 
 

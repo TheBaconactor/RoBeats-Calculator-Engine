@@ -121,8 +121,67 @@ def _fever_walk(event_order, event_times_ms, result_codes, fever_fill_denominato
     return _REPLAY_OK
 
 
+@dataclass(frozen=True, slots=True)
+class SongReplayGeometry:
+    """Precomputed song-level note and lane tables shared across all physical replay checks of one song."""
+
+    hit_ms: np.ndarray
+    is_tail: np.ndarray
+    lanes_i64: np.ndarray
+    lanes_i32: np.ndarray
+    lane_min: int
+    lane_offset: np.ndarray
+    lane_members: np.ndarray
+
+
 @jit(nopython=True, cache=True, nogil=True)
-def _replay_kernel(plan, edges, lanes, fever_fill_denominator, real_fever_time, replayed, check_combo_order):
+def _build_lane_csr(lanes):
+    n = lanes.shape[0]
+    if n == 0:
+        return 0, np.zeros(1, dtype=np.int64), np.empty(0, dtype=np.int64)
+    lane_min = lanes[0]
+    lane_max = lanes[0]
+    for i in range(1, n):
+        v = lanes[i]
+        if v < lane_min:
+            lane_min = v
+        if v > lane_max:
+            lane_max = v
+    span = lane_max - lane_min + 1
+    lane_offset = np.zeros(span + 1, dtype=np.int64)
+    for i in range(n):
+        lane_offset[lanes[i] - lane_min + 1] += 1
+    for s in range(span):
+        lane_offset[s + 1] += lane_offset[s]
+    lane_members = np.empty(n, dtype=np.int64)
+    fill_cursor = lane_offset[:span].copy()
+    for i in range(n):
+        li = lanes[i] - lane_min
+        lane_members[fill_cursor[li]] = i
+        fill_cursor[li] += 1
+    return int(lane_min), lane_offset, lane_members
+
+
+def build_song_replay_geometry(
+    timestamps: Sequence[float] | np.ndarray,
+    note_types: Sequence[int] | np.ndarray,
+    lanes: Sequence[int] | np.ndarray,
+) -> SongReplayGeometry:
+    nt = np.asarray(note_types, dtype=np.int32).reshape(-1)
+    n = int(nt.shape[0])
+    hit_ms = np.floor(np.asarray(timestamps, dtype=np.float64).reshape(-1)[:n] * 1000.0 + 0.5)
+    is_tail = nt == HELD_TAIL_TYPE
+    lanes_i32 = np.asarray(lanes, dtype=np.int32).reshape(-1)
+    lanes_i64 = lanes_i32.astype(np.int64)
+    lane_min, lane_offset, lane_members = _build_lane_csr(lanes_i32)
+    return SongReplayGeometry(hit_ms, is_tail, lanes_i64, lanes_i32, lane_min, lane_offset, lane_members)
+
+
+@jit(nopython=True, cache=True, nogil=True)
+def _replay_kernel(
+    plan, edges, lanes, lane_min, lane_offset, lane_members,
+    fever_fill_denominator, real_fever_time, replayed, check_combo_order,
+):
     """One GIL-free pass over a plan: judge, order, lane-check and fever-replay it, and check its combo order.
 
     Returns ``(status, arg_a, arg_b)``; on success ``event_order`` and ``replay_fever`` are filled.
@@ -149,28 +208,9 @@ def _replay_kernel(plan, edges, lanes, fever_fill_denominator, real_fever_time, 
     for i in range(n):
         event_order[input_order[i]] = i
 
-    # Lane-cursor scan: within each lane the event order must consume notes in ascending index
-    # order. Lanes are offset to a dense [0, span) id space.
+    # Lane-cursor scan: within each lane the event order must consume notes in ascending index order.
     if n > 0:
-        lane_min = lanes[0]
-        lane_max = lanes[0]
-        for i in range(1, n):
-            if lanes[i] < lane_min:
-                lane_min = lanes[i]
-            if lanes[i] > lane_max:
-                lane_max = lanes[i]
-        span = lane_max - lane_min + 1
-        lane_offset = np.zeros(span + 1, dtype=np.int64)
-        for i in range(n):
-            lane_offset[lanes[i] - lane_min + 1] += 1
-        for s in range(span):
-            lane_offset[s + 1] += lane_offset[s]
-        lane_members = np.empty(n, dtype=np.int64)
-        fill_cursor = lane_offset[:span].copy()
-        for i in range(n):
-            li = lanes[i] - lane_min
-            lane_members[fill_cursor[li]] = i
-            fill_cursor[li] += 1
+        span = lane_offset.shape[0] - 1
         lane_next = lane_offset[:span].copy()
         for pos in range(n):
             idx = event_order[pos]
@@ -211,6 +251,7 @@ def _replay_plan(
     perfect_time: int,
     *,
     check_combo_order: bool,
+    geometry: SongReplayGeometry | None = None,
 ) -> PhysicalReplay:
     """Replay a plan through the kernel; returns its event order and fever, or raises what it found."""
     n = len(plan)
@@ -218,11 +259,18 @@ def _replay_plan(
     expected_fever = plan.fever.astype(np.int8)
     expected_code = np.where(plan.great, _GREAT_CODE, _PERFECT_CODE).astype(np.int8)
     is_tail = (note_types == HELD_TAIL_TYPE) if plan.is_tail is None else plan.is_tail
+    if geometry is not None:
+        lane_min, lane_offset, lane_members = geometry.lane_min, geometry.lane_offset, geometry.lane_members
+    else:
+        lane_min, lane_offset, lane_members = _build_lane_csr(lanes)
     event_order, replay_fever = np.empty(n, dtype=np.int64), np.empty(n, dtype=np.int8)
     status, arg_a, arg_b = _replay_kernel(
         (delta_ms, plan.hit_ms, plan.input_order, expected_code, expected_fever, is_tail),
         _tap_tail_edges(perfect_time),
         lanes,
+        lane_min,
+        lane_offset,
+        lane_members,
         float(fever_fill_denominator),
         float(fever_seconds),
         (event_order, replay_fever),
@@ -306,10 +354,18 @@ def validate_force_greats_physical_replay(
     real_fever_time: float,
     timing_mode: str,
     perfect_time: int,
+    geometry: SongReplayGeometry | None = None,
 ) -> PhysicalReplay:
     """Fail loudly unless the mode's persisted witness replays to its exact score-bearing surface, at the build's windows."""
-    nt, lane_arr = np.asarray(note_types, dtype=np.int32).reshape(-1), np.asarray(lanes, dtype=np.int32).reshape(-1)
-    n = int(nt.shape[0])
+    if geometry is not None:
+        nt = np.empty(0, dtype=np.int32)
+        lane_arr = geometry.lanes_i32
+        n = int(geometry.hit_ms.shape[0])
+        precomputed = (geometry.hit_ms, geometry.is_tail, geometry.lanes_i64)
+    else:
+        nt, lane_arr = np.asarray(note_types, dtype=np.int32).reshape(-1), np.asarray(lanes, dtype=np.int32).reshape(-1)
+        n = int(nt.shape[0])
+        precomputed = None
     plan = force_greats_plan(
         frontier_trace=frontier_trace,
         total_notes=n,
@@ -318,6 +374,7 @@ def validate_force_greats_physical_replay(
         lanes=lane_arr,
         timing_mode=timing_mode,
         perfect_time=perfect_time,
+        precomputed=precomputed,
     )
     reconcile_force_greats_plan(
         plan,
@@ -328,5 +385,6 @@ def validate_force_greats_physical_replay(
         body_fever_great=surface.body_fever_great,
     )
     return _replay_plan(
-        "FG", plan, nt, lane_arr, fever_fill_denominator, real_fever_time, perfect_time, check_combo_order=True
+        "FG", plan, nt, lane_arr, fever_fill_denominator, real_fever_time, perfect_time,
+        check_combo_order=True, geometry=geometry,
     )

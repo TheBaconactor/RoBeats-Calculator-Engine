@@ -13,11 +13,11 @@ from .runtime import ti
 
 
 @ti.func
-def _expand_centers_1swap(c_start: ti.i32, c_end: ti.i32):
+def _expand_centers_1swap(slot: ti.i32, c_start: ti.i32, c_end: ti.i32):
     """Append all valid 1-swap neighbors of swap_centers[c_start..c_end] into population_indices[swap_count..MAX_GENOMES]."""
     for c in range(c_start, c_end):
         for s in range(6):
-            st, cnt = fields.slot_start[s], fields.slot_count[s]
+            st, cnt = fields.slot_start[slot, s], fields.slot_count[slot, s]
             cur = fields.swap_centers[c, s]
             for k in range(cnt):
                 item_id = st + k
@@ -28,7 +28,7 @@ def _expand_centers_1swap(c_start: ti.i32, c_end: ti.i32):
                             fields.population_indices[row, j] = item_id if j == s else fields.swap_centers[c, j]
                         ms = _sort3_i32(fields.swap_centers[c, 6], fields.swap_centers[c, 7], fields.swap_centers[c, 8])
                         fields.population_indices[row, 6], fields.population_indices[row, 7], fields.population_indices[row, 8] = ms[0], ms[1], ms[2]
-        m_st, m_cnt = fields.slot_start[6], fields.slot_count[6]
+        m_st, m_cnt = fields.slot_start[slot, 6], fields.slot_count[slot, 6]
         m0, m1, m2 = fields.swap_centers[c, 6], fields.swap_centers[c, 7], fields.swap_centers[c, 8]
         for k in range(m_cnt):
             item_id = m_st + k
@@ -79,16 +79,15 @@ def _pick_distinct_centers(g_lo: ti.i32, g_hi: ti.i32, dst_start: ti.i32, n_pick
 
 @ti.kernel
 def seed_init_expand_kernel(
+    slot: ti.i32,
     centers: ti.types.ndarray(dtype=ti.i32, ndim=2),
     n_centers: ti.i32,
     n_expand: ti.i32,
     n1_bound: ti.i32,
     n_max_bound: ti.i32,
 ):
-    """Wave 1 setup: pad `0..n_max_bound` with `centers[0]`, load `centers`, and append 1-swap neighbors of the last
-    `n_expand` centers into `population_indices[0..n1_bound]`."""
-    for g, s in ti.ndrange(n_max_bound, ti.static(MAX_SLOTS)):
-        fields.population_indices[g, s] = centers[0, s]
+    """Wave 1 setup: load `centers` and append 1-swap neighbors of the last `n_expand` centers into
+    `population_indices[0..n1_bound]`."""
     for _ in range(1):
         fields.swap_count[0] = 0
         fields.swap_count[1] = 0
@@ -103,16 +102,16 @@ def seed_init_expand_kernel(
     for c in range(eff_expand):
         for s in ti.static(range(MAX_SLOTS)):
             fields.swap_centers[c, s] = centers[start_c + c, s]
-    _expand_centers_1swap(0, eff_expand)
+    _expand_centers_1swap(slot, 0, eff_expand)
     for _ in range(1):
         if fields.swap_count[0] > n1_bound:
             fields.swap_count[0] = n1_bound
 
 
 @ti.kernel
-def seed_pick_expand_kernel(n_pick: ti.i32, n_bound: ti.i32):
+def seed_pick_expand_kernel(slot: ti.i32, n_pick: ti.i32, n_bound: ti.i32):
     """Wave 2/3 setup: pick up to `n_pick` highest-scoring newly evaluated rows with distinct 7-stat profiles and
-    append their 1-swap neighbors into `population_indices[..n_bound]` (queued async before `evaluate_kernel`)."""
+    append their 1-swap neighbors into `population_indices[..n_bound]` (queued async before `evaluate_swap_wave_kernel`)."""
     for _ in range(1):
         g_lo = fields.swap_count[1]
         g_hi = fields.swap_count[0]
@@ -121,7 +120,7 @@ def seed_pick_expand_kernel(n_pick: ti.i32, n_bound: ti.i32):
         fields.swap_count[1] = g_hi
         fields.swap_count[2] = dst + picked
         fields.swap_count[3] = dst
-    _expand_centers_1swap(fields.swap_count[3], fields.swap_count[2])
+    _expand_centers_1swap(slot, fields.swap_count[3], fields.swap_count[2])
     for _ in range(1):
         if fields.swap_count[0] > n_bound:
             fields.swap_count[0] = n_bound
@@ -134,10 +133,10 @@ def read_seed_polish_kernel(
     eval_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     count_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
 ):
-    """Read back evaluated rows and the actual populated count from `seed_and_polish_kernel`."""
+    """Read back only the populated evaluated rows `[0, swap_count[0])`."""
     for _ in range(1):
-        count_out[0] = fields.swap_count[0]
-    for g in range(n_out):
+        count_out[0] = ti.min(n_out, fields.swap_count[0])
+    for g in range(ti.min(n_out, fields.swap_count[0])):
         for s in ti.static(range(MAX_SLOTS)):
             genomes_out[g, s] = fields.population_indices[g, s]
         result = _result_row(g)

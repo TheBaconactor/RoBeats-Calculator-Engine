@@ -77,8 +77,12 @@ def solve_base_exact(
 ) -> ExactBaseSolve:
     """Find provably optimal `#1..#limit` Base loadouts via capless GPU Voronoi Branch-and-Cut."""
     gear_rank, mini_sig = effective
-    space, orig_ids, min_s, max_s, max_pre_pp = _build_priced_space(inputs)
-    nn = _reduce_dual_space(space, orig_ids, signed=False)
+    if inputs.cached_dual is not None:
+        space, orig_ids, min_s, max_s, max_pre_pp, nn, signed = inputs.cached_dual
+    else:
+        space, orig_ids, min_s, max_s, max_pre_pp = _build_priced_space(inputs)
+        nn = _reduce_dual_space(space, orig_ids, signed=False)
+        signed = None
     mn, mx = min_s.tolist(), max_s.tolist()
     used_n = int(payload.frontier_pool_used)
     pool_arrays = (
@@ -127,6 +131,7 @@ def solve_base_exact(
     if proof is not None:
         prices, pieces, max_phi = proof
         _walk_pieces(space, (orig_ids, mini_sig), prices, pieces, False, stream_chunk, eval_fresh)
-    signed = _reduce_dual_space(space, orig_ids, signed=True)
+    if signed is None:
+        signed = _reduce_dual_space(space, orig_ids, signed=True)
     dual = DualState(space, orig_ids, signed, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs, (all_g, all_r, all_s))
     return ExactBaseSolve(sel, dual, n_eval)
