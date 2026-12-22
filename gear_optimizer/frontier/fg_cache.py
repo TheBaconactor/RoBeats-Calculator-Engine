@@ -43,8 +43,17 @@ from .producer_batch import build_frontiers, song_arrays
 from .producer_kernels import HEAD_DOM_B, HEAD_DOM_C, HEAD_DOM_F
 from gear_optimizer.domain.frontier_types import SurfacePool
 
-# Decoded scoring bundles, keyed like the files (a few MB each, up to ~100 MB on the longest charts).
-_scoring_bundle_memory: MemoryLru[FgResponseFrontierScoringBundle] = MemoryLru(8)
+
+def _bundle_bytes(bundle: FgResponseFrontierScoringBundle) -> int:
+    pool = bundle.pool
+    return sum(array.nbytes for array in (
+        bundle.frontier_idx_by_stat, bundle.raw_fill_by_ff, bundle.non_fever_base_by_ff, bundle.real_time_by_ft,
+        pool.frontier_offsets, pool.frontier_lengths, pool.pattern_ids, pool.pattern_words, pool.counts,
+        pool.head_coeffs, pool.head_greats,
+    ))
+
+
+_scoring_bundle_memory = MemoryLru[FgResponseFrontierScoringBundle](64 << 20, _bundle_bytes)
 _response_bundle_build_slot = threading.Lock()
 _fg_io_prefetch_pool: ThreadPoolExecutor | None = None
 _fg_io_prefetch_lock = threading.Lock()
@@ -102,8 +111,7 @@ def scoring_bundle_from_payload(
 
 
 def release_fg_response_song_memory(bundle_key: tuple) -> None:
-    """Drop a song's decoded bundle once its FG scoring is done (the entry-count LRU alone would let them trip the memory
-    guard after a few dozen songs). Lossless: a later access reads the file again."""
+    """Release the decoded arrays as soon as scoring finishes."""
     _scoring_bundle_memory.pop(bundle_key)
 
 

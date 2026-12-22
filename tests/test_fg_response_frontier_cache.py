@@ -496,6 +496,10 @@ def test_a_loaded_scoring_bundle_maps_every_stat_key_its_file_holds(tmp_path: Pa
 
     bundle = load_scoring_bundle(_song(), _varying_ref_arrays(), stat_keys=((0, 0),))
 
+    from dataclasses import fields
+
+    arrays = (getattr(obj, f.name) for obj in (bundle, bundle.pool) for f in fields(obj))
+    assert fg_cache._bundle_bytes(bundle) == sum(a.nbytes for a in arrays if isinstance(a, np.ndarray))
     assert _loaded_stat_keys(bundle) == {(0, 0), (1, 0), (2, 0)}
     # A later request for another held key is served by the same bundle, without reading the file again.
     assert load_scoring_bundle(

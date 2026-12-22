@@ -48,7 +48,7 @@ _TIMELINE_FRONTIER_CACHE_ARRAY_NAMES = frozenset(
 
 # The compressed .npz bytes (~20-90KB, the exact disk form) of recently used payloads, not the ~1.1MB decoded
 # payloads: a song prepared ahead of its GA turn is decoded (<1ms) from here instead of re-read from disk.
-_frontier_payload_memory: MemoryLru[bytes] = MemoryLru(40)
+_frontier_payload_memory: MemoryLru[bytes] = MemoryLru(40, lambda _: 1)
 # The last payload served, as (its memory-tier bytes, payload): a solve reads one song's payload once per scored
 # loadout (~50 times), every reader only reads it, so it is decoded once.
 _last_served_payload: tuple[bytes, TimelineFrontierGridPayload] | None = None

@@ -23,10 +23,13 @@ notes and r candidates: on the M4 5 to 50 ms for most plays (numba: 20 ms to 4 s
 """
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import numpy as np
 
-from gear_optimizer.domain.reverse import CLASS_COLUMNS
+from gear_optimizer.core.jit_setup import jit
+from numba.cpython.unsafe.numbers import leading_zeros, trailing_zeros
+from gear_optimizer.domain.reverse import CLASS_COLUMNS, ROW_COLUMNS
 from gear_optimizer.gpu.runtime import finalize_taichi as finalize_taichi
 from gear_optimizer.gpu.executor import assert_lookup_owner
 from gear_optimizer.gpu.runtime import init_taichi, register_reset_hook, ti
@@ -77,7 +80,6 @@ _ROWS_BLOCK = 32
 _COUNTERS = 4
 _LIVE, _PAIRS, _BASES, _ROWS = range(_COUNTERS)
 _ONE_BITS = (0, 0x3FF00000)  # 1.0 as float64 words
-READ_COLUMNS = 6
 
 _Search = ti.types.struct(
     score=ti.i32,
@@ -101,6 +103,8 @@ _Vec4i = ti.types.vector(4, ti.i32)
 _Vec7i = ti.types.vector(7, ti.i32)
 _Vec9i = ti.types.vector(CLASS_COLUMNS, ti.i32)
 _I32_ARRAY = ti.types.ndarray(dtype=ti.i32)
+_Pairs = ti.types.ndarray(dtype=_Vec2i, ndim=1)
+_Rows = ti.types.ndarray(dtype=_Vec4i, ndim=1)
 
 # Name: (type, shape), or (type, shape, vector size). Shapes are baked into the compiled kernels, as in gpu.fields.
 _FIELDS = {
@@ -132,22 +136,23 @@ _FIELDS = {
     # The lists.
     "counters": (ti.i32, _COUNTERS),
     "live": (ti.i32, _MAX_TILES),
-    "pairs": (ti.i32, _MAX_PAIRS, 2),  # ((span - 1) << 25 | surface << 16 | CM << 8 | FM, first base)
-    "rows": (ti.i32, MAX_ROWS, 4),  # (surface, (stat + 1) << 16 | CM << 8 | FM, (great << 16) | base, klass)
 }
 
 
-class _Tables:
-    """The fields of _FIELDS, by name."""
+tables = SimpleNamespace(song=None, pairs=None, rows=None)
 
 
-tables = _Tables()
-
-
-def _allocate() -> None:
+def _start() -> None:
+    assert_lookup_owner()
+    if tables.rows is not None:
+        return
+    init_taichi()
     for name, (dtype, shape, *vector) in _FIELDS.items():
         field = ti.Vector.field(vector[0], dtype=dtype, shape=shape) if vector else ti.field(dtype=dtype, shape=shape)
         setattr(tables, name, field)
+    # Stay within the Vulkan allocator's existing pool for ordinary searches.
+    tables.pairs = ti.Vector.ndarray(2, dtype=ti.i32, shape=1 << 22)
+    tables.rows = ti.Vector.ndarray(4, dtype=ti.i32, shape=1 << 18)
 
 
 @ti.func
@@ -202,11 +207,13 @@ def _highest_base(q: _Search, bound: ti.f32, shape: ti.f32, combo: ti.f32, fever
 
 
 @ti.kernel
-def _find_pairs(offset: ti.i32, surfaces: ti.i32, q: _Search, terms: ti.types.ndarray(), bits: ti.types.ndarray(), counts: ti.types.ndarray(), relief: ti.types.ndarray()) -> _Vec2i:
+def _find_pairs(pairs: _Pairs, offset: ti.i32, surfaces: ti.i32, q: _Search, terms: ti.types.ndarray(), bits: ti.types.ndarray(), counts: ti.types.ndarray(), relief: ti.types.ndarray()) -> _Vec2i:
     """A chunk of `surfaces` surfaces from surface `offset` on, in one launch: its tables, its live tiles, and their pairs as
     entries of base values; returns how many entries and base values. Its lists start anew, and the rows of the chunks before
     it stay. Per surface: terms (shape, head), bits (head mask, FT + FF sums), counts (body fever, lowest and highest FT + FF)
     and relief at each vertex."""
+    if offset == 0:
+        tables.counters[_ROWS] = 0
     tables.counters[_LIVE] = 0
     tables.counters[_PAIRS] = 0
     tables.counters[_BASES] = 0
@@ -265,12 +272,12 @@ def _find_pairs(offset: ti.i32, surfaces: ti.i32, q: _Search, terms: ti.types.nd
                     ti.atomic_add(tables.counters[_BASES], bases)
                     entries: ti.i32 = (bases + _ENTRY_BASES - 1) >> _BASE_BITS
                     slot = ti.atomic_add(tables.counters[_PAIRS], entries)
-                    if slot + entries <= _MAX_PAIRS:
+                    if slot + entries <= pairs.shape[0]:
                         packed: ti.i32 = (u << 16) | (cm << 8) | fm
                         for entry in range(entries):
                             start = first + (entry << _BASE_BITS)
                             span_minus_1 = ti.min(_ENTRY_BASES - 1, last - start)
-                            tables.pairs[slot + entry] = ti.Vector([(span_minus_1 << 25) | packed, start])
+                            pairs[slot + entry] = ti.Vector([(span_minus_1 << 25) | packed, start])
     return ti.Vector([tables.counters[_PAIRS], tables.counters[_BASES]])
 
 
@@ -336,10 +343,10 @@ def _clean_score(q: _Search, pair: _Vec3i, base: ti.i32) -> ti.i32:
 
 
 @ti.func
-def _row(pair: _Vec3i, base: ti.i32, klass: ti.i32, great: ti.i32, stat: ti.i32):
+def _row(rows: ti.template(), pair: _Vec3i, base: ti.i32, klass: ti.i32, great: ti.i32, stat: ti.i32):
     slot = ti.atomic_add(tables.counters[_ROWS], 1)
-    if slot < MAX_ROWS:
-        tables.rows[slot] = ti.Vector([
+    if slot < rows.shape[0]:
+        rows[slot] = ti.Vector([
             tables.surface_id[pair[0]],
             ((stat + 1) << 16) | (pair[1] << 8) | pair[2],
             (great << 16) | base,
@@ -393,7 +400,7 @@ def _first_past(values: ti.template(), first: ti.i32, last: ti.i32, bound: ti.i3
 
 
 @ti.func
-def _narrow_rows(q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multipliers: _Vec2f):
+def _narrow_rows(rows: ti.template(), q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multipliers: _Vec2f):
     """The rows of a base value's classes with few body Greats (from q.narrow_from on), class by class and count of them in
     fever: a Great point's drop then costs a known rate, so the deficit leaves a drop range, a Great points range and through
     the elements a Perfect Points range, whose stats stats_under holds. The stats there that Gear Power ties to an FT + FF the
@@ -441,12 +448,12 @@ def _narrow_rows(q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multiplie
                                         low, high = clean - q.score, clean - q.score
                                         fevered = _fevered(q, pair, row, ti.Vector([base, great]), ti.Vector([low, high]), multipliers)
                                     if fevered[0] <= f and f <= fevered[1] and low > 0 and _keeps(pair, base, (k << 16) | f, great, low) != 0:
-                                        _row(pair, base, (k << 16) | f, great, stat)
+                                        _row(rows, pair, base, (k << 16) | f, great, stat)
             f += 1
 
 
 @ti.func
-def _class_rows(q: _Search, pair: _Vec3i, line: _Vec4i, need: _Vec2i, multipliers: _Vec2f) -> ti.i32:
+def _class_rows(rows: ti.template(), q: _Search, pair: _Vec3i, line: _Vec4i, need: _Vec2i, multipliers: _Vec2f) -> ti.i32:
     """The rows of the classes with many body Greats (up to q.narrow_from) a line's deficit can give: the float32 range of body
     Greats in fever (_fevered), then the exact deficit. The first class past float32 sums the head, a thread's slow path: the
     rest test the exact deficit. line: (base, Great points, stat, its clean score or -1). Returns the clean score."""
@@ -464,7 +471,7 @@ def _class_rows(q: _Search, pair: _Vec3i, line: _Vec4i, need: _Vec2i, multiplier
         f = fevered[0]
         while f <= fevered[1]:
             if low > 0 and _keeps(pair, base, (k << 16) | f, great, low) != 0:
-                _row(pair, base, (k << 16) | f, great, stat)
+                _row(rows, pair, base, (k << 16) | f, great, stat)
             f += 1
     return clean
 
@@ -496,7 +503,7 @@ def _stat_range(residue: ti.i32, low: ti.i32, high: ti.i32) -> _Vec2i:
 
 
 @ti.func
-def _stat_rows(q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multipliers: _Vec2f):
+def _stat_rows(rows: ti.template(), q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multipliers: _Vec2f):
     """A base value's Perfect Points stats: Gear Power ties each to an FT + FF, and the surface must have it. A clean play's
     clean score is summed once, for the first that needs it; a play with Greats tests its classes with many body Greats there
     (_class_rows), and _find_narrow_rows the rest."""
@@ -515,23 +522,23 @@ def _stat_rows(q: _Search, pair: _Vec3i, base: ti.i32, need: _Vec2i, multipliers
                     clean = _clean_score(q, pair, base)
                 # The base includes twice the primary stat plus the secondary, three times one stat on a single color.
                 if clean == q.score and elements >= 0 and (q.single_color == 0 or elements % 3 == 0):
-                    _row(pair, base, 0, 0, stat)
+                    _row(rows, pair, base, 0, 0, stat)
             elif elements > 0 and q.narrow_from > 0:
                 previous = -1
                 for option in range(3):
                     great = _great_points(elements, q.single_color, option)
                     if great != previous and great != 0 and great < base:
                         previous = great
-                        clean = _class_rows(q, pair, ti.Vector([base, great, stat, clean]), need, multipliers)
+                        clean = _class_rows(rows, q, pair, ti.Vector([base, great, stat, clean]), need, multipliers)
 
 
 @ti.func
-def _thread(q: _Search, i: ti.i32) -> _Vec7i:
+def _thread(pairs: ti.template(), q: _Search, i: ti.i32) -> _Vec7i:
     """A rows thread's base value and pair, and the deficit range its float32 bounds leave: (live, surface, CM, FM, base,
     lowest, highest). Threads take every entry's first base value, then every entry's second, and so on: the threads of a GPU
     work group then mostly all work or all idle, where an entry's 16 places side by side left most of a group waiting."""
-    entries: ti.i32 = ti.min(tables.counters[_PAIRS], _MAX_PAIRS)
-    entry = tables.pairs[i % entries]
+    entries: ti.i32 = tables.counters[_PAIRS]
+    entry = pairs[i % entries]
     offset: ti.i32 = i // entries
     base: ti.i32 = entry[1] + offset
     span_minus_1: ti.i32 = (entry[0] >> 25) & 15
@@ -559,58 +566,55 @@ def _thread(q: _Search, i: ti.i32) -> _Vec7i:
 
 
 @ti.func
-def _find_rows_pass(q: _Search):
+def _find_rows_pass(pairs: ti.template(), rows: ti.template(), q: _Search):
     ti.loop_config(block_dim=_ROWS_BLOCK)
-    for i in range(ti.min(tables.counters[_PAIRS], _MAX_PAIRS) * _ENTRY_BASES):
-        t = _thread(q, i)
+    for i in range(tables.counters[_PAIRS] * _ENTRY_BASES):
+        t = _thread(pairs, q, i)
         if t[0] != 0:
             pair = ti.Vector([t[1], t[2], t[3]])
             if q.power < 0:
                 if _clean_score(q, pair, t[4]) == q.score:
-                    _row(pair, t[4], 0, 0, -1)
+                    _row(rows, pair, t[4], 0, 0, -1)
             else:
-                _stat_rows(q, pair, t[4], ti.Vector([t[5], t[6]]), ti.Vector([tables.combo[t[2]], tables.fever[t[3]]]))
+                _stat_rows(rows, q, pair, t[4], ti.Vector([t[5], t[6]]), ti.Vector([tables.combo[t[2]], tables.fever[t[3]]]))
 
 
 @ti.kernel
-def _find_rows(q: _Search) -> ti.i32:
+def _find_rows(pairs: _Pairs, rows: _Rows, q: _Search) -> ti.i32:
     """The rows of a chunk's pairs, a thread per base value of their entries; returns the rows of the search so far."""
-    _find_rows_pass(q)
+    _find_rows_pass(pairs, rows, q)
     return tables.counters[_ROWS]
 
 
 @ti.kernel
-def _find_rows_no_sync(q: _Search):
-    _find_rows_pass(q)
+def _find_rows_no_sync(pairs: _Pairs, rows: _Rows, q: _Search):
+    _find_rows_pass(pairs, rows, q)
 
 
 @ti.kernel
-def _find_narrow_rows(q: _Search) -> ti.i32:
+def _find_narrow_rows(pairs: _Pairs, rows: _Rows, q: _Search) -> ti.i32:
     """_find_rows for a play's classes with few body Greats, a kernel of its own so that the common one keeps its registers
     (the two as loops of one kernel do not compile for Vulkan: Taichi 1.7.4, 'Value does not yet exist')."""
     ti.loop_config(block_dim=_ROWS_BLOCK)
-    for i in range(ti.min(tables.counters[_PAIRS], _MAX_PAIRS) * _ENTRY_BASES):
-        t = _thread(q, i)
+    for i in range(tables.counters[_PAIRS] * _ENTRY_BASES):
+        t = _thread(pairs, q, i)
         if t[0] != 0 and q.power >= 0:
-            _narrow_rows(q, ti.Vector([t[1], t[2], t[3]]), t[4], ti.Vector([t[5], t[6]]), ti.Vector([tables.combo[t[2]], tables.fever[t[3]]]))
+            _narrow_rows(rows, q, ti.Vector([t[1], t[2], t[3]]), t[4], ti.Vector([t[5], t[6]]), ti.Vector([tables.combo[t[2]], tables.fever[t[3]]]))
     return tables.counters[_ROWS]
 
 
 @ti.kernel
-def _forget_rows():
-    tables.counters[_ROWS] = 0
-
-
-@ti.kernel
-def _read_rows(count: ti.i32, out: _I32_ARRAY):
+def _read_rows(rows: _Rows, count: ti.i32, out: _I32_ARRAY):
     for i in range(count):
-        row = tables.rows[i]
+        row = rows[i]
         out[i, 0] = row[0]
-        out[i, 1] = row[1] & 65535
-        out[i, 2] = row[2] & 65535
-        out[i, 3] = row[3]
-        out[i, 4] = (row[2] >> 16) & 32767
-        out[i, 5] = (row[1] >> 16) - 1
+        out[i, 1] = (row[1] >> 8) & 255
+        out[i, 2] = row[1] & 255
+        out[i, 3] = row[2] & 65535
+        out[i, 4] = row[3] >> 16
+        out[i, 5] = (row[2] >> 16) & 32767
+        out[i, 6] = (row[1] >> 16) - 1
+        out[i, 7] = row[3] & 65535
 
 
 @ti.kernel
@@ -639,24 +643,34 @@ class SongTables:
 class SurfaceTables:
     """The surfaces a search walks, in that order: a row names a surface by its place."""
 
-    words: np.ndarray  # per surface its head mask
-    head_terms: np.ndarray
-    shape_terms: np.ndarray
-    body_fever: np.ndarray
-    sums: np.ndarray  # per surface, FT + FF as 32-bit words of bits
     relief: np.ndarray
-    terms: np.ndarray
-    bits: np.ndarray
-    counts: np.ndarray
+    terms: np.ndarray  # shape and head coefficients
+    bits: np.ndarray  # head mask and attainable FT + FF sums
+    counts: np.ndarray  # body fever and the span of the sums
+
+    @property
+    def words(self) -> np.ndarray:
+        return self.bits[:, :_MASK_WORDS]
+
+    @property
+    def body_fever(self) -> np.ndarray:
+        return self.counts[:, 0]
 
 
-def _sum_spans(bits: np.ndarray) -> np.ndarray:
-    """Per surface the lowest and highest FT + FF of its bits."""
-    if bits.shape[0] == 0:
-        return np.empty((0, 2), dtype=np.int32)
-    unpacked = np.unpackbits(bits.view(np.uint8), axis=1, bitorder="little").astype(bool)
-    last = unpacked.shape[1] - 1 - unpacked[:, ::-1].argmax(axis=1)
-    return np.column_stack((unpacked.argmax(axis=1), last)).astype(np.int32)
+@jit(nopython=True, cache=True)
+def _surface_counts(bodies, bits):
+    """Every retained surface has at least one cell, hence a first and last set bit."""
+    counts = np.empty((len(bodies), 3), np.int32)
+    for i in range(len(bodies)):
+        low, high = 0, bits.shape[1] - 1
+        while not bits[i, low]:
+            low += 1
+        while not bits[i, high]:
+            high -= 1
+        counts[i, 0] = bodies[i]
+        counts[i, 1] = 32 * low + trailing_zeros(bits[i, low])
+        counts[i, 2] = 32 * high + 31 - leading_zeros(bits[i, high])
+    return counts
 
 
 def surface_tables(patterns: tuple[np.ndarray, np.ndarray], surfaces: tuple[np.ndarray, np.ndarray], sums: np.ndarray, relief: np.ndarray, body_total: int) -> SurfaceTables:
@@ -671,20 +685,12 @@ def surface_tables(patterns: tuple[np.ndarray, np.ndarray], surfaces: tuple[np.n
     shape = head.copy()
     shape[:, 0] += bodies
     shape[:, 1] += body_total - bodies
-    head_words = np.ascontiguousarray(words[pattern, :_MASK_WORDS], dtype=np.uint32)
     sum_words = np.ascontiguousarray(sums).view(np.uint32).reshape(pattern.shape[0], _SUM_WORDS)
-    body_i32 = np.ascontiguousarray(bodies, dtype=np.int32)
-    relief_f32 = np.ascontiguousarray(relief, dtype=np.float32)
     return SurfaceTables(
-        head_words,
-        head,
-        shape,
-        body_i32,
-        sum_words,
-        relief_f32,
-        np.ascontiguousarray(np.hstack((shape, head)), dtype=np.float32),
-        np.ascontiguousarray(np.hstack((head_words, sum_words)), dtype=np.uint32),
-        np.ascontiguousarray(np.column_stack((body_i32, _sum_spans(sum_words))), dtype=np.int32),
+        relief,
+        np.hstack((shape, head)),
+        np.hstack((words[pattern, :_MASK_WORDS], sum_words), dtype=np.uint32),
+        _surface_counts(bodies, sum_words),
     )
 
 
@@ -696,33 +702,17 @@ def _stats_by_term(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarr
     return order.astype(np.int32), terms[order].astype(np.int32), np.searchsorted(residues[order], np.arange(6)).astype(np.int32)
 
 
-_ready = False
-_loaded_song = None
-
-
 def _clear_gpu_lines_state() -> None:
-    global _ready, _loaded_song
-    _ready = False
-    _loaded_song = None
+    tables.song = tables.pairs = tables.rows = None
 
 
 register_reset_hook(_clear_gpu_lines_state)
 
 
-def _start() -> None:
-    """The fields, once per process; on macOS on the main thread, as gpu.runtime asks."""
-    global _ready
-    assert_lookup_owner()
-    if not _ready:
-        init_taichi()
-        _allocate()
-        _ready = True
-
-
 def _load_song(song: SongTables) -> None:
-    global _loaded_song
-    if song is _loaded_song:
+    if song is tables.song:
         return
+    _start()
     vertices, most = song.vertex_values.shape[0], int(song.points.max())
     if vertices > _MAX_VERTICES or most >= _POINTS:
         raise ValueError(f"reverse lookup: {vertices} vertices and Perfect Points up to {most}, the GPU tables hold {_MAX_VERTICES} and under {_POINTS}")
@@ -742,22 +732,7 @@ def _load_song(song: SongTables) -> None:
     tables.stat_terms.from_numpy(terms)
     tables.stats_by_term.from_numpy(by_term)
     tables.residue_start.from_numpy(starts)
-    _loaded_song = song
-
-
-def _chunk_pairs(surfaces: SurfaceTables, first: int, last: int, search) -> tuple[int, int]:
-    """_find_pairs on surfaces first..last: the chunk's pair entries and base values."""
-    span = slice(first, last)
-    found = _find_pairs(
-        first,
-        last - first,
-        search,
-        surfaces.terms[span],
-        surfaces.bits[span],
-        surfaces.counts[span],
-        surfaces.relief[span],
-    )
-    return int(found[0]), int(found[1])
+    tables.song = song
 
 
 @dataclass(frozen=True, slots=True)
@@ -776,63 +751,86 @@ def _narrow_from(classes: np.ndarray) -> int:
     return narrow_from if classes.shape[0] - narrow_from >= _NARROW_CLASSES else classes.shape[0]
 
 
-def scan_order(rows: np.ndarray, threads: np.ndarray, classes: np.ndarray, points: np.ndarray) -> np.ndarray:
-    """The order of line_rows' rows (threads: a key per row that orders their threads) that every later step reads: by
-    thread, and in a thread as its scan of stats by Gear Power term, each stat's Great points down, then classes and body
-    Greats in fever. A thread writes its rows so, but those of a pass of narrow classes (_narrow_rows) after the rest."""
-    if _narrow_from(classes) == classes.shape[0]:
+def _scan_order(rows: np.ndarray, search, points: np.ndarray) -> np.ndarray:
+    """Order by GPU thread, merging the narrow pass in stat, descending Great points and class order."""
+    threads = (rows[:, 0].astype(np.int64) << 32) | (rows[:, 1].astype(np.int64) << 24) | (rows[:, 2] << 16) | rows[:, 3]
+    if search.narrow_from == search.class_count:
         return np.argsort(threads, kind="stable")
     at = np.empty(points.shape[0], dtype=np.int64)
     at[_stats_by_term(points.astype(np.int64))[0]] = np.arange(points.shape[0])
-    stat = rows[:, 5].astype(np.int64)
-    within = (np.where(stat >= 0, at[stat], 0) << 41) | ((4095 - rows[:, 4].astype(np.int64)) << 29) | rows[:, 3].astype(np.int64)
+    stat = rows[:, 6]
+    within = (np.where(stat >= 0, at[stat], 0) << 41) | ((4095 - rows[:, 5].astype(np.int64)) << 29) | (rows[:, 4] << 16) | rows[:, 7]
     return np.lexsort((within, threads))
 
 
 def line_rows(song: SongTables, surfaces: SurfaceTables, query: LineQuery) -> tuple[np.ndarray, bool]:
-    """Every row (surface, CM << 8 | FM, base, class << 16 | body Greats in fever, Great points, Perfect Points stat) of a
-    score, in no order, and whether they are all: the search stops before a chunk that would pass `bases`, or at MAX_ROWS rows."""
-    _start()
+    """Rows in scan order and whether the search completed within its base and row budgets."""
     _load_song(song)
     if query.classes.shape[0]:
         _load_classes(query.classes.shape[0], query.classes.astype(np.int32))
     terms = 5.0 * np.arange(song.points.shape[0]) - 2.0 * song.points
-    vertices = song.vertex_values.shape[0]
-    narrow_from = _narrow_from(query.classes)
     search = _Search(
-        score=query.score, wanted=float(query.score), vertices=vertices, greats=query.greats, power=query.power, head_len=song.head_len,
+        score=query.score, wanted=float(query.score), vertices=song.vertex_values.shape[0], greats=query.greats, power=query.power, head_len=song.head_len,
         body_total=song.body_total, single_color=int(song.single_color), class_count=query.classes.shape[0],
-        narrow_from=narrow_from, term_low=float(terms.min()), term_high=float(terms.max()),
+        narrow_from=_narrow_from(query.classes), term_low=float(terms.min()), term_high=float(terms.max()),
     )
-    _forget_rows()
-    walked = kept = first = 0
-    size = CHUNK_SURFACES
-    complete = True
-    per_base = 1 + query.classes.shape[0] // _CLASSES_PER_BASE
-    while first < surfaces.body_fever.shape[0]:
-        last = min(first + size, surfaces.body_fever.shape[0])
-        pairs, bases = _chunk_pairs(surfaces, first, last, search)
-        work = bases * per_base
-        if pairs > _MAX_PAIRS or walked + work > query.bases:
-            # Past the budget the search keeps what it has: a chunk that passes it alone gives way to a part of itself.
-            complete = False
-            if kept or size == 1:
-                break
-            size = max(size >> 2, 1)
-            continue
-        if narrow_from < query.classes.shape[0]:
-            _find_rows_no_sync(search)
-            rows_so_far = int(_find_narrow_rows(search))
-        else:
-            rows_so_far = int(_find_rows(search))
-        # A list that overflowed holds what the threads' race left: the chunk goes, so a run repeats.
-        if rows_so_far > MAX_ROWS:
-            complete = False
-            break
-        walked += work
-        kept = rows_so_far
-        first = last
-    rows = np.empty((kept, READ_COLUMNS), dtype=np.int32)
+    rows = tables.rows
+    kept, complete = _scan(surfaces, search, query.bases, rows)
+    if kept > rows.shape[0]:
+        # The counter covers the entire accepted prefix even when only the first rows fit.
+        rows = ti.Vector.ndarray(4, dtype=ti.i32, shape=kept)
+        if _scan(surfaces, search, query.bases, rows) != (kept, complete):
+            raise RuntimeError("reverse lookup row count changed between passes")
+    out = np.empty((kept, ROW_COLUMNS), dtype=np.int32)
     if kept:
-        _read_rows(kept, rows)
-    return rows, complete
+        _read_rows(rows, kept, out)
+        out = out[_scan_order(out, search, song.points)]
+    return out, complete
+
+
+def _emit(chunk, search, rows, first, last, pairs, kept):
+    # Split only after the whole chunk clears the budget. Both halves append to the same row counter.
+    entries = tables.pairs
+    if pairs > entries.shape[0]:
+        if last - first > 1:
+            mid = (first + last) // 2
+            for a, b in ((first, mid), (mid, last)):
+                count, _ = _find_pairs(entries, *chunk(a, b))
+                if count:
+                    kept = _emit(chunk, search, rows, a, b, count, kept)
+                if kept > MAX_ROWS:
+                    break
+            return kept
+        entries = ti.Vector.ndarray(2, dtype=ti.i32, shape=int(pairs))
+        _find_pairs(entries, *chunk(first, last))
+    if search.narrow_from < search.class_count:
+        _find_rows_no_sync(entries, rows, search)
+        return int(_find_narrow_rows(entries, rows, search))
+    return int(_find_rows(entries, rows, search))
+
+
+def _scan(surfaces: SurfaceTables, search, budget: int, rows) -> tuple[int, bool]:
+    def chunk(first, last):
+        span = slice(first, last)
+        return first, last - first, search, surfaces.terms[span], surfaces.bits[span], surfaces.counts[span], surfaces.relief[span]
+
+    kept = first = 0
+    size, complete = CHUNK_SURFACES, True
+    per_base = 1 + int(search.class_count) // _CLASSES_PER_BASE
+    while first < len(surfaces.counts):
+        last = min(first + size, len(surfaces.counts))
+        pairs, bases = _find_pairs(tables.pairs, *chunk(first, last))
+        work = int(bases) * per_base
+        if pairs > _MAX_PAIRS or work > budget:
+            if kept or size == 1:
+                return kept, False
+            size, complete = max(size >> 2, 1), False
+            continue
+        if pairs:
+            count = _emit(chunk, search, rows, first, last, pairs, kept)
+            if count > MAX_ROWS:
+                return kept, False
+            kept = count
+        budget -= work
+        first = last
+    return kept, complete

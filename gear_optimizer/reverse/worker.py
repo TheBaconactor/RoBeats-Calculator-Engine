@@ -15,8 +15,8 @@ import orjson
 import os
 from pathlib import Path
 import sys
-from collections import OrderedDict
 from dataclasses import replace
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -34,23 +34,12 @@ from .song_prep import ReverseSong, prepare_song
 from .lookup import Reverse, reverse_score
 from .partial_sets import guess_set
 
-_SONGS_KEPT = 8
 # The share of a song's top the start-up lookup asks about: a bare score there was some released set's on 24 of 24 charts
 # spread over the catalog's sizes (21 at 0.97, 12 at 0.98, 1 at 0.99).
 _WARM_HEIGHT = 0.95
 
 
-def _song(path: str, songs: OrderedDict[str, ReverseSong], catalog: Catalog, curves: StatCurves) -> ReverseSong:
-    if path not in songs:
-        songs[path] = prepare_song(load_chart(Path(path)), catalog, curves)
-        while len(songs) > _SONGS_KEPT:
-            songs.popitem(last=False)
-    songs.move_to_end(path)
-    return songs[path]
-
-
-def answer(request: dict[str, Any], songs: OrderedDict[str, ReverseSong], catalog: Catalog, curves: StatCurves) -> Reverse | dict[str, bool]:
-    song = _song(request["chartPath"], songs, catalog, curves)
+def answer(request: dict[str, Any], song: ReverseSong) -> Reverse | dict[str, bool]:
     if request.get("prepare"):
         warm_song(song, request.get("accuracy"))
         return {"prepared": True}
@@ -95,13 +84,17 @@ def main() -> int:
         catalog, curves = load_catalog(paths().game_export), stat_curves()
         _compile_kernels(catalog, curves)
         set_memory_watchdog_limit(compute_memory_guard_limit(read_run_settings()))
-        songs: OrderedDict[str, ReverseSong] = OrderedDict()
+
+        @lru_cache(maxsize=3)
+        def song(path: str) -> ReverseSong:
+            return prepare_song(load_chart(Path(path)), catalog, curves)
+
         for line in sys.stdin.buffer:
             request = orjson.loads(line)
             data = b""
             try:
                 # Surface named tuples are JSON arrays. Hit offsets use integer note indices.
-                data = orjson.dumps(answer(request, songs, catalog, curves), default=list,
+                data = orjson.dumps(answer(request, song(request["chartPath"])), default=list,
                                     option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY)
                 reply = {"ok": True}
             except Exception as exc:

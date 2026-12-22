@@ -12,7 +12,7 @@ openings in order of item shortfall and verifies gem spending and distinct minis
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, ValuesView
 from dataclasses import dataclass
 from math import prod
 from typing import NamedTuple, cast
@@ -22,8 +22,7 @@ from gear_optimizer.core.jit_setup import jit
 from numba.cpython.unsafe.numbers import trailing_zeros as _trailing_zeros
 
 from gear_optimizer.core.team_buff import TEAM_BUFF_TIER_EFFECTS
-from gear_optimizer.data.game_export import Catalog
-from gear_optimizer.gamedata import ELEMENTS, GEAR_SLOTS, Gear, song_minis
+from gear_optimizer.gamedata import ELEMENTS, GEAR_SLOTS, Gear, SongMini
 from gear_optimizer.rules import (
     ELEMENT_GEM_GAIN,
     GEM_BUDGET,
@@ -94,7 +93,7 @@ def _gem_table(primary: str, secondary: str) -> np.ndarray:
     return gems
 
 
-def loadout_space(catalog: Catalog, song_name: str, primary: str, secondary: str) -> LoadoutSpace:
+def loadout_space(gears: ValuesView[Gear], minis: Sequence[SongMini], primary: str, secondary: str) -> LoadoutSpace:
     rows: list[np.ndarray] = []
     names: list[str] = []
     starts = [0]
@@ -110,10 +109,9 @@ def loadout_space(catalog: Catalog, song_name: str, primary: str, secondary: str
         names.extend(items[index][0] for index in order.tolist())
         starts.append(starts[-1] + len(items))
 
-    gears: Sequence[Gear] = list(catalog.gears.values())
     for slot in GEAR_SLOTS:
         add([(gear.name, gear.stats) for gear in gears if gear.slot == slot])
-    add([(mini.name, mini.stats) for mini in song_minis(catalog.minis.values(), song_name, primary, secondary)])
+    add([(mini.name, mini.stats) for mini in minis])
     return LoadoutSpace(
         np.concatenate(rows), np.asarray(starts, dtype=np.int64), tuple(names), np.log1p(np.concatenate(ranks)),
         _gem_table(primary, secondary), primary, secondary,

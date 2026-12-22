@@ -5,7 +5,7 @@ points in the body, 51 to 300 at a head note. So a Casual score tells how many G
 where: a class. The rest runs backwards from the score on the GPU (gpu_lines). FT + FF follow from Gear Power, a diagonal of
 cells instead of all of them.
 
-Cost: O(r w log c) from r rows to lines, for w walked surfaces in a row's band and c cells of a surface.
+For R rows, G cell walks, C cells per surface and V vertices, candidate work is O(R + G (log C + C V)) for a single surface.
 """
 
 from __future__ import annotations
@@ -24,28 +24,33 @@ _LISTED_SETS = 1 << 12
 _HEAD_SPANNED = 16
 from gear_optimizer.domain.reverse import CLASS_COLUMNS
 _SUM_WORDS = (2 * MAX_STAT + 1 + 63) // 64
-ROW_COLUMNS = 8
 NOTE_COST = 1.0
 FAR_COST = 6.0
 
 
 @jit(nopython=True, cache=True)
 def _listed_head(losses, count, target, out):
-    """Every set of `count` <= 3 head notes whose losses sum into target (lowest, highest), into out as rows of notes, -1
-    past them; returns the rows, out's rows + 1 when more exist."""
+    """List up to three distinct notes in loss order. Both ends of the last note's window
+    move only left as the middle loss rises. Return capacity + 1 if the set is too large."""
+    order = np.argsort(losses)
+    costs = losses[order]
     low, high = target
-    head = losses.shape[0]
-    found = 0
-    # Notes a < b < c; a place a set does not use is -1 and loses nothing.
-    for a in range(0 if count > 0 else -1, head if count > 0 else 0):
-        for b in range(a + 1 if count > 1 else -1, head if count > 1 else 0):
-            for c in range(b + 1 if count > 2 else -1, head if count > 2 else 0):
-                total = (losses[a] if a >= 0 else 0) + (losses[b] if b >= 0 else 0) + (losses[c] if c >= 0 else 0)
-                if low <= total <= high:
-                    if found == out.shape[0]:
-                        return found + 1
-                    out[found, 0], out[found, 1], out[found, 2] = a, b, c
-                    found += 1
+    n, found = len(costs), 0
+    for a in range(0 if count == 3 else -1, n if count == 3 else 0):
+        left = right = n
+        for b in range(a + 1 if count >= 2 else -1, n if count >= 2 else 0):
+            paid = (costs[a] if a >= 0 else 0) + (costs[b] if b >= 0 else 0)
+            while right > b + 1 and costs[right - 1] + paid > high:
+                right -= 1
+            if right <= b + 1:
+                break
+            while left > b + 1 and costs[left - 1] + paid >= low:
+                left -= 1
+            for c in range(max(left, b + 1), right):
+                if found == len(out):
+                    return found + 1
+                out[found] = (order[c], order[b] if b >= 0 else -1, order[a] if a >= 0 else -1)
+                found += 1
     return found
 
 
@@ -56,10 +61,10 @@ def _position_spans(losses, count, top):
     fewest = np.full((count + 1, top + 1), 1 << 30, dtype=np.int64)
     most = np.full((count + 1, top + 1), -1, dtype=np.int64)
     fewest[0, 0], most[0, 0] = 0, 0
-    for k in range(losses.shape[0]):
-        loss = int(losses[k])
-        for used in range(count - 1, -1, -1):
-            for total in range(top - loss, -1, -1):
+    low, high = int(losses.min()), int(losses.max())
+    for k, loss in enumerate(losses):
+        for used in range(min(k, count - 1), -1, -1):
+            for total in range(min(top - loss, used * high), used * low - 1, -1):
                 if most[used, total] >= 0:
                     fewest[used + 1, total + loss] = min(fewest[used + 1, total + loss], fewest[used, total] + k + 1)
                     most[used + 1, total + loss] = max(most[used + 1, total + loss], most[used, total] + k + 1)
@@ -77,54 +82,40 @@ def casual_classes(casual: tuple[float, float], timelines: list[tuple[int, np.nd
         return np.empty((0, CLASS_COLUMNS), dtype=np.int64)
     rows: set[tuple[int, ...]] = set()
     listed = np.empty((_LISTED_SETS, 3), dtype=np.int64)
-    listed_memo: dict[tuple[bytes, int, int, int], list[list[int]] | None] = {}
+    seen: set[tuple[bytes, int, int, int]] = set()
     spans: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
     wider: dict[tuple[int, int], list[int]] = {}
     for clean, losses in timelines:
         max_loss = int(losses.max()) if losses.shape[0] else 0
-        max_total_loss = greats * max(300, max_loss)
-        score_low = max(casual_low, float(clean - max_total_loss))
-        score_high = min(casual_high, float(clean))
-        if score_low > score_high:
+        lower, upper = max(casual_low, clean - greats * max(300, max_loss)), min(clean, casual_high)
+        if lower > upper:
             continue
-        lost_low = max(0, int(np.ceil(clean - score_high)))
-        lost_high = min(max_total_loss, int(np.floor(clean - score_low)))
-        if lost_low > lost_high:
-            continue
-        key: bytes | None = None
-        for head in range(min(greats, _HEAD_SPANNED) + 1):
+        lost_low, lost_high = int(np.ceil(clean - upper)), int(np.floor(clean - lower))
+        key = losses.tobytes()
+        limit = min(greats, _HEAD_SPANNED, len(losses))
+        for head in range(limit + 1):
             body = greats - head
-            head_cap = head * max_loss
-            for inside in range(body + 1):
-                low = lost_low - 100 * (body - inside) - 300 * inside
-                high = lost_high - 100 * (body - inside) - 300 * inside
-                if high < 0:
-                    break  # more of them inside leave the head less still
-                if head == 0:
-                    if low <= 0:
-                        rows.add((0, body, 0, 0, -1, -1, -1, 0, 0))
+            for paid in range(100 * body, min(lost_high, 300 * body) + 1, 200):
+                low, high = max(lost_low - paid, 0), min(lost_high - paid, head * max_loss)
+                if low > high or (key, head, low, high) in seen:
                     continue
+                seen.add((key, head, low, high))
+                if head == 0:
+                    rows.add((0, body, 0, 0, -1, -1, -1, 0, 0))
+                    break
                 if head <= listed_up_to:
-                    clamped_low, clamped_high = max(low, 0), min(high, head_cap)
-                    if clamped_low > clamped_high:
+                    found = _listed_head(losses, head, (low, high), listed)
+                    if found <= len(listed):
+                        listed[:found, :head].sort(axis=1)
+                        for a, b, c in listed[:found].tolist():
+                            total = a + b + c + 3
+                            rows.add((head, body, total, total, a, b, c, 0, 0))
                         continue
-                    key = key or losses.tobytes()
-                    lkey = (key, head, clamped_low, clamped_high)
-                    if lkey not in listed_memo:
-                        found = _listed_head(losses, head, (clamped_low, clamped_high), listed)
-                        listed_memo[lkey] = listed[:found].tolist() if found <= listed.shape[0] else None
-                    cached_rows = listed_memo[lkey]
-                    if cached_rows is not None:
-                        for row in cached_rows:
-                            total = sum(note + 1 for note in row if note >= 0)
-                            rows.add((head, body, total, total, *row, 0, 0))
-                        continue
-                key = key or losses.tobytes()
                 if key not in spans:
-                    spans[key] = _position_spans(losses, _HEAD_SPANNED, int(_HEAD_SPANNED * max_loss))
+                    spans[key] = _position_spans(losses, limit, limit * max_loss)
                 fewest, most = spans[key][0][head], spans[key][1][head]
-                hits = [total for total in range(max(low, 0), min(high, most.shape[0] - 1) + 1) if most[total] >= 0]
-                if hits:
+                hits = np.flatnonzero(most[low:high + 1] >= 0) + low
+                if hits.size:
                     wide = wider.setdefault((head, body), [1 << 30, -1, 1 << 30, -1])
                     wide[0], wide[1] = min(wide[0], int(fewest[hits].min())), max(wide[1], int(most[hits].max()))
                     wide[2], wide[3] = min(wide[2], hits[0]), max(wide[3], hits[-1])
@@ -163,18 +154,21 @@ def _first_of_sum(cells, first, last, total):
 
 @jit(nopython=True, cache=True)
 def cell_lines(rows, power, points, cells_of, ceiling, max_rows):
-    """The cells of rows (surface, CM, FM, base, class, Great points, Perfect Points stat, body Greats in fever) whose surface
-    reaches them under the vertices; Gear Power leaves their FT + FF, and a row with no stat takes all of them. Returns
-    (lines (row, CM, FM, FT, FF, base, vertex, stat), how many: max_rows + 1 when more exist). cells_of: (per surface
-    the first and last walked surface of its band, cell_start, cells sorted by FT + FF within a surface); ceiling:
-    (vertex values, prices)."""
+    """One key and (first row, stop row, vertex) per cell of a consecutive run.
+    The budget counts the original row-major hits, including every repeated row."""
     bands, cell_start, cells = cells_of
     values, prices = ceiling
-    cap = min(max(rows.shape[0] * 2, 1024), max_rows) if max_rows > 0 else 0
-    out = np.empty((cap, 8), dtype=np.int64)
-    found = 0
-    for r in range(rows.shape[0]):
+    capacity = min(max(1024, 2 * len(rows)), max_rows)
+    keys, refs = np.empty(capacity, dtype=np.int64), np.empty((capacity, 3), dtype=np.int32)
+    r = found = used = 0
+    while r < len(rows):
+        start, first = found, r
         u, cm, fm, base, stat = rows[r, 0], rows[r, 1], rows[r, 2], rows[r, 3], rows[r, 6]
+        r += 1
+        # A cell is unique within a surface but can repeat across a band. Keep those ties in row order.
+        if bands[u, 1] == bands[u, 0] + 1:
+            while r < len(rows) and (rows[r, 0], rows[r, 1], rows[r, 2], rows[r, 3], rows[r, 6]) == (u, cm, fm, base, stat):
+                r += 1
         total = -1
         if stat >= 0:
             left = power - 5 * (cm + fm + stat) - 2 * (base - int(points[stat]))
@@ -194,17 +188,27 @@ def cell_lines(rows, power, points, cells_of, ceiling, max_rows):
                         if lowest < base:
                             break
                 if lowest >= base:
-                    if found == max_rows:
-                        return out, found + 1
-                    if found == out.shape[0]:
-                        next_cap = min(out.shape[0] * 2, max_rows)
-                        grown = np.empty((next_cap, 8), dtype=np.int64)
-                        grown[:found] = out
-                        out = grown
-                    line = out[found]
-                    line[0], line[1], line[2], line[3], line[4], line[5], line[6], line[7] = r, cm, fm, ft, ff, base, vertex, stat
+                    if used + found - start == max_rows:
+                        return keys[:found], refs[:found], max_rows, False
+                    if found == capacity:
+                        capacity = min(2 * capacity, max_rows)
+                        larger, spans = np.empty(capacity, dtype=np.int64), np.empty((capacity, 3), dtype=np.int32)
+                        larger[:found], spans[:found] = keys, refs
+                        keys, refs = larger, spans
+                    cell = cells[k - 1]
+                    keys[found] = ((((cm * _AXIS + fm) * _AXIS**2 + cell) * (_AXIS + 1) + stat + 1) << 16) + base
+                    refs[found, 0], refs[found, 1], refs[found, 2] = first, first + 1, vertex
                     found += 1
-    return out[:found], found
+        width = found - start
+        if width and r > first + 1:
+            full, extra = divmod(max_rows - used, width)
+            if full < r - first:
+                refs[start:found, 1] = first + full
+                refs[start:start + extra, 1] += 1
+                return keys[:found], refs[:found], max_rows, False
+            refs[start:found, 1] = r
+        used += width * (r - first)
+    return keys[:found], refs[:found], used, True
 
 
 @jit(nopython=True, cache=True)
@@ -216,36 +220,49 @@ def _log_binomial(picked, total, chance, log_factorial):
 
 
 @jit(nopython=True, cache=True)
-def explanation_costs(held, rows, classes, tables, spans, out):
-    """Into out, per line of `spans` (first and last + 1 of its held rows), how far-fetched the likeliest play behind it is, in
-    nats. A timeline sits on the chart-time timeline of its cell, or a note off: hits land near their notes and a fever window ends
-    on one of few notes. Each note off costs NOTE_COST up to FAR_COST, what a play that moves its fever on purpose costs (a Force
-    Great plan). Each Great falls in a song's head or fever by the share of notes there. held: cell_lines rows; rows: their rows;
-    tables: (per cell its chart-time body fever, per surface its body fever, body notes, head notes, log factorials)."""
+def group_lines(keys, refs, order, rows, classes, tables, count):
+    """Expand only supporting row IDs in stable scan order. Evaluate each explanation at its actual chart cell."""
     chart_fever, body_fever, body_total, head_len, log_factorial = tables
-    notes = max(body_total + head_len, 1)
-    for t in range(spans.shape[0]):
-        best = 1.0e18
-        for k in range(spans[t, 0], spans[t, 1]):
-            row = rows[held[k, 0]]
-            bf = body_fever[row[0]]
-            cost = min(NOTE_COST * abs(bf - chart_fever[held[k, 3] * _AXIS + held[k, 4]]), FAR_COST)
-            if classes.shape[0]:
-                head, body = classes[row[4], 0], classes[row[4], 1]
-                cost -= _log_binomial(row[7], body, min(max(bf / max(body_total, 1), 1.0e-3), 0.999), log_factorial)
-                cost -= _log_binomial(head, head + body, min(max(head_len / notes, 1.0e-3), 0.999), log_factorial)
-            best = min(best, cost)
-        out[t] = best
+    head_share = min(max(head_len / max(body_total + head_len, 1), 1.0e-3), 0.999)
+    unique = min(len(order), 1)
+    for k in range(1, len(order)):
+        unique += keys[order[k]] != keys[order[k - 1]]
+    targets = np.empty((unique, 8), dtype=np.int32)
+    spans = np.empty((unique, 2), dtype=np.int32)
+    plays = np.full(unique, 1.0e18)
+    ids = np.empty(count, dtype=np.int32)
+    t, at = -1, 0
+    for k, i in enumerate(order):
+        first, stop, vertex = refs[i]
+        cell = (keys[i] >> 16) // (_AXIS + 1) % (_AXIS**2)
+        if k == 0 or keys[i] != keys[order[k - 1]]:
+            t += 1
+            row = rows[first]
+            targets[t] = (row[0], row[1], row[2], np.int32(cell // _AXIS), np.int32(cell % _AXIS), row[3], vertex, row[6])
+            spans[t, 0] = at
+        bf = body_fever[rows[first, 0]]
+        distance = min(NOTE_COST * abs(bf - chart_fever[cell]), FAR_COST)
+        for r in range(first, stop):
+            ids[at] = r
+            at += 1
+            cost = distance
+            if len(classes):
+                head, body = classes[rows[r, 4], 0], classes[rows[r, 4], 1]
+                cost -= _log_binomial(rows[r, 7], body, min(max(bf / max(body_total, 1), 1.0e-3), 0.999), log_factorial)
+                cost -= _log_binomial(head, head + body, head_share, log_factorial)
+            plays[t] = min(plays[t], cost)
+        spans[t, 1] = at
+    return targets, plays, ids, spans
 
 
 @jit(nopython=True, cache=True)
-def great_points_fit(found, greats, held, rows, spans, out):
+def great_points_fit(found, greats, row_ids, rows, spans, out):
     """Into out, per found loadout (its target at column 16), whether a row of its line has its Great points."""
     for r in range(found.shape[0]):
         first, last = spans[found[r, 16], 0], spans[found[r, 16], 1]
         out[r] = False
         for k in range(first, last):
-            if rows[held[k, 0], 5] == greats[r]:
+            if rows[row_ids[k], 5] == greats[r]:
                 out[r] = True
                 break
 
@@ -259,31 +276,23 @@ def band_surfaces(surfaces, relief, sums, band, body_total):
     pattern, body_fever, cell_start, cells, chart_fever = surfaces
     walked = pattern.shape[0]
     if band == 0:
-        strictly_ordered = True
-        for u in range(1, walked):
-            if pattern[u] == pattern[u - 1] and body_fever[u] <= body_fever[u - 1]:
-                strictly_ordered = False
-                break
-        if strictly_ordered:
-            bands = np.empty((walked, 2), dtype=np.int64)
-            off = np.full(walked, body_total + 1, dtype=np.int64)
-            for u in range(walked):
-                bands[u, 0], bands[u, 1] = u, u + 1
-                bf = body_fever[u]
-                for k in range(cell_start[u], cell_start[u + 1]):
-                    off[u] = min(off[u], abs(bf - chart_fever[cells[k]]))
-            return pattern.copy(), body_fever.copy(), relief.copy(), sums.copy(), bands, off
+        bands = np.empty((walked, 2), dtype=np.int64)
+        off = np.full(walked, body_total + 1, dtype=np.int64)
+        for u in range(walked):
+            bands[u, 0], bands[u, 1] = u, u + 1
+            for k in range(cell_start[u], cell_start[u + 1]):
+                off[u] = min(off[u], abs(body_fever[u] - chart_fever[cells[k]]))
+        return pattern, body_fever, relief, sums, bands, off
+    # Count the union of the sorted intervals without allocating the gaps between them.
     total = 0
-    first = 0
-    while first < walked:
-        last = first
-        while last + 1 < walked and pattern[last + 1] == pattern[first]:
-            last += 1
-        total += min(body_fever[last] + band, body_total) - max(body_fever[first] - band, 0) + 1
-        first = last + 1
+    for u in range(walked):
+        start = max(body_fever[u] - band, 0)
+        if u and pattern[u] == pattern[u - 1]:
+            start = max(start, body_fever[u - 1] + band + 1)
+        total += max(0, min(body_total, body_fever[u] + band) - start + 1)
     out_pattern = np.empty(total, dtype=np.int32)
     out_body = np.empty(total, dtype=np.int32)
-    out_relief = np.full((total, relief.shape[1]), -1.0e18)
+    out_relief = np.full((total, relief.shape[1]), -np.inf, dtype=np.float32)
     out_sums = np.zeros((total, sums.shape[1]), dtype=np.int64)
     bands = np.empty((total, 2), dtype=np.int64)
     off = np.full(total, body_total + 1, dtype=np.int64)
@@ -298,17 +307,19 @@ def band_surfaces(surfaces, relief, sums, band, body_total):
                 low += 1
             while high <= last and body_fever[high] <= body + band:
                 high += 1
+            if low == high:
+                continue
             out_pattern[at], out_body[at] = pattern[first], body
             bands[at, 0], bands[at, 1] = low, high
             for u in range(low, high):
-                out_relief[at] = np.maximum(out_relief[at], relief[u])
+                for j in range(relief.shape[1]):
+                    out_relief[at, j] = max(out_relief[at, j], relief[u, j])
                 out_sums[at] |= sums[u]
             for k in range(cell_start[low], cell_start[high]):
                 off[at] = min(off[at], abs(body - chart_fever[cells[k]]))
             at += 1
         first = last + 1
-    kept = bands[:, 1] > bands[:, 0]
-    return out_pattern[kept], out_body[kept], out_relief[kept], out_sums[kept], bands[kept], off[kept]
+    return out_pattern, out_body, out_relief, out_sums, bands, off
 
 
 @jit(nopython=True, cache=True)
@@ -319,23 +330,13 @@ def head_witness(gear, casual, count, targets, out):
     wanted, casual_low, casual_high = targets
     head = gear.shape[0]
     stack = np.zeros(count + 1, dtype=np.int64)
-    depth = 0
-    steps = 0
-    position = 0
-    gear_sum, casual_sum = 0, 0
-    while steps < 1 << 20:
-        steps += 1
-        if depth == count:
-            if gear_sum == wanted and casual_low <= casual_sum <= casual_high:
-                out[:count] = stack[:count]
-                return True
-            depth -= 1
-            position = stack[depth] + 1
-            gear_sum -= gear[stack[depth]]
-            casual_sum -= casual[stack[depth]]
-            continue
+    depth = position = gear_sum = casual_sum = 0
+    for _ in range(1 << 20):
         left = count - depth
-        if position + left > head or casual_sum + left * casual[position] > casual_high:
+        if not left and gear_sum == wanted and casual_low <= casual_sum <= casual_high:
+            out[:count] = stack[:count]
+            return True
+        if not left or position + left > head or casual_sum + left * casual[position] > casual_high:
             if depth == 0:
                 return False
             depth -= 1

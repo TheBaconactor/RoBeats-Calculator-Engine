@@ -16,7 +16,7 @@ from .fever_reach import event_times, fever_span
 from .greats import casual_classes
 from .invert import score_ceiling
 from .replay import play_offsets
-from .sets import _LINE_BASES, FoundSet, StatLine, _sets_of, _stat_lines, stat_keys
+from .sets import _LINE_BASES, FoundSet, StatLine, _sets_of, _stat_lines, _line_hits
 from .song_prep import _AXIS, _TIME_GEM_COUNTS, _WIDEST_PERFECT_TIME, ReverseSong
 from .timelines import (
     _GREATS_SEARCHED,
@@ -65,10 +65,7 @@ def _honest_time(play: PlayInfo, song: ReverseSong) -> int:
     """The most Perfect Time a build can wear that reaches this score: the strongest gear of each slot, and the gems the
     ceiling leaves room for. A gem spent on it gives up a color gem, so near a song's top there is none."""
     gems = next((count - 1 for count, top in zip(_TIME_GEM_COUNTS, song.widest[2]) if play.score > top), GEM_BUDGET)
-    strongest: dict[str, int] = {}
-    for gear in song.gears.values():
-        strongest[gear.slot] = max(strongest.get(gear.slot, 0), gear.perfect_time)
-    return min(sum(strongest.values()) + _TIME_PER_GEM * gems, _WIDEST_PERFECT_TIME)
+    return min(song.gear_time + _TIME_PER_GEM * gems, _WIDEST_PERFECT_TIME)
 
 
 def _casual_highest(song: ReverseSong, quarters: int) -> float:
@@ -205,9 +202,10 @@ def _row_keys(play: PlayInfo, song: ReverseSong) -> tuple[np.ndarray, bool]:
         if classes is None or classes.shape[0] > MAX_CLASSES:
             every_line = False
         elif greats == 0 or classes.shape[0]:
-            lines = _stat_lines(song, _timelines_of(song, greats, False), LineQuery(int(play.score), play.gear_power, greats, classes, _SHARED_BASES))
-            every_line = every_line and lines.complete
-            keys.append(stat_keys(lines.targets))
+            query = LineQuery(play.score, play.gear_power, greats, classes, _SHARED_BASES)
+            _, packed, _, _, complete = _line_hits(song, _timelines_of(song, greats, False), query)
+            every_line = every_line and complete
+            keys.append(packed >> 16)
     return (np.unique(np.concatenate(keys)) if keys else np.empty(0, dtype=np.int64)), every_line
 
 
@@ -222,4 +220,6 @@ def shared_lines(rows: list[tuple[PlayInfo, ReverseSong]]) -> np.ndarray:
         if every_line:
             shared = keys if shared is None else np.intersect1d(shared, keys)
     shared = np.empty(0, dtype=np.int64) if shared is None else shared
-    return np.column_stack(((shared // _AXIS**4), (shared // _AXIS**3) % _AXIS, (shared // _AXIS**2) % _AXIS, (shared // _AXIS) % _AXIS, shared % _AXIS))
+    digits = np.column_stack(np.unravel_index(shared, (_AXIS,) * 4 + (_AXIS + 1,)))
+    digits[:, 4] -= 1
+    return digits

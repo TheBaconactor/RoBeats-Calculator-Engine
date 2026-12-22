@@ -62,7 +62,7 @@ def _timelines_of(song: ReverseSong, greats: int, near: bool, perfect_time: int 
         surfaces = _walked(song, perfect_time, walked_for)
         if near:
             surfaces = _near_chart_time(song, surfaces, not past)
-        relief = _cell_relief(surfaces.cell_start, surfaces.cells, song.vertex_prices)
+        relief = _cell_relief(surfaces.cell_start, surfaces.cells, song.vertex_prices).astype(np.float32)
         sums = cell_sums(surfaces.cell_start, surfaces.cells)
         walk = surfaces.pattern, surfaces.body_fever, surfaces.cell_start, surfaces.cells, song.chart_fever
         pattern, body, wide_relief, wide_sums, bands, off = band_surfaces(walk, relief, sums, _BAND_NOTES if past and not near else 0, song.notes[1])

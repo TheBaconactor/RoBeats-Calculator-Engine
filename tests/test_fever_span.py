@@ -158,3 +158,19 @@ def test_fever_surfaces_matches_single_threaded_reference_with_greats() -> None:
             assert np.array_equal(got.cells, (pairs % CELLS).astype(np.int32))
             assert got.coeffs.shape == (ref_words.shape[0], 4)
             assert min(chart.total_notes, HEAD_NOTES) == 100
+
+
+@pytest.mark.parametrize("budget", [0, 2])
+def test_equal_thresholds_preserve_each_cells_walk(budget):
+    from gear_optimizer.reverse.fever_reach import _walk_grid
+
+    notes = np.arange(135, dtype=np.int64) * 120
+    times, greats = (notes - 15, notes + 15), (notes - 60, notes + 60)
+    fills = np.array([24.5, 24.5, 24.5, 24.0, 24.0, 23.5])
+    durations = np.array([975.0, 1650.0])
+    rows = _walk_grid(times, greats, fills, durations, budget, (0, 2))
+    for ft in range(len(durations)):
+        for ff, fill in enumerate(fills):
+            single = _walk_grid(times, greats, np.array([fill]), durations, budget, (ft, ft + 1))
+            cell = rows[rows[:, 3] == ft * len(fills) + ff]
+            np.testing.assert_array_equal(cell[:, :3], single[:, :3])

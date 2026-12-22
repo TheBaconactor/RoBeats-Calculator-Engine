@@ -17,22 +17,20 @@ from gear_optimizer.gpu.reverse_lines import (
     MAX_ROWS,
     LineQuery,
     line_rows,
-    scan_order,
 )
 from gear_optimizer.score import Factors, factors, fg_surface_score
 from gear_optimizer.stats import GEM_KINDS, apply_gems, named_loadout_stats, total
 
 from . import loadouts, partial_sets
 from .greats import (
-    ROW_COLUMNS,
     cell_lines,
-    explanation_costs,
+    group_lines,
     great_points_fit,
     head_witness,
 )
 from .partial_sets import guess_set
 from .ranking import gap_cost, line_costs, select_lines
-from .song_prep import _AXIS, _ITEMS_PER_TARGET, ReverseSong, Timelines
+from .song_prep import _ITEMS_PER_TARGET, ReverseSong, Timelines
 from .timelines import _GREATS_SEARCHED, PlayInfo, _classes_of, _great_losses, _timelines_of
 
 # Budgets in (surface, CM, FM, base) tuples. Planned fever timings can occur late near the ceiling.
@@ -64,7 +62,7 @@ _PLAN_SEARCH_ITEMS = 80_000_000  # at a song's top few lines have a loadout, and
 
 @dataclass(frozen=True, slots=True, eq=False)
 class FoundLines:
-    """Lines in item search order. The span of each line indexes its supporting rows in held."""
+    """Lines in item search order. The span of each line indexes its supporting rows in row_ids."""
 
     timelines: Timelines
     query: LineQuery
@@ -74,48 +72,29 @@ class FoundLines:
     offsets: np.ndarray
     max_level_weight: float  # how strongly a full loadout predicts this score
     rows: np.ndarray
-    held: np.ndarray
+    row_ids: np.ndarray
     spans: np.ndarray
     complete: bool
     surfaces: dict = field(default_factory=dict)
 
 
-def stat_keys(rows: np.ndarray) -> np.ndarray:
-    """Encode CM, FM, FT, FF and PP in their shared sort and intersection order."""
-    return rows[:, 1] * _AXIS**4 + rows[:, 2] * _AXIS**3 + rows[:, 3] * _AXIS**2 + rows[:, 4] * _AXIS + rows[:, 7]
+def _line_hits(song: ReverseSong, timelines: Timelines, query: LineQuery):
+    points = song.curves.f64["Perfect Points"]
+    rows, complete = line_rows(song.gpu, timelines.tables, query)
+    cells = timelines.bands, timelines.cell_start, timelines.cells
+    keys, refs, count, within_budget = cell_lines(rows, query.power, points, cells, (song.vertex_values, song.vertex_prices), MAX_ROWS)
+    return rows, keys, refs, count, complete and within_budget
 
 
 def _stat_lines(song: ReverseSong, timelines: Timelines, query: LineQuery) -> FoundLines:
-    """The lines of a query, the plausible first: a play near chart time, gems a player would leave alone."""
-    points = song.curves.f64["Perfect Points"]
-    packed, complete = line_rows(song.gpu, timelines.tables, query)
-    # Restore deterministic order by (surface, CM, FM, base) and the scan within each GPU thread.
-    thread = (packed[:, 0].astype(np.int64) << 36) | (packed[:, 1].astype(np.int64) << 20) | packed[:, 2]
-    packed = packed[scan_order(packed, thread, query.classes, points)]
-    rows = np.empty((packed.shape[0], ROW_COLUMNS), dtype=np.int64)
-    rows[:, 0], rows[:, 1], rows[:, 2], rows[:, 3] = packed[:, 0], packed[:, 1] >> 8, packed[:, 1] & 255, packed[:, 2]
-    rows[:, 4], rows[:, 5], rows[:, 6], rows[:, 7] = packed[:, 3] >> 16, packed[:, 4], packed[:, 5], packed[:, 3] & 65535
-    held, written = cell_lines(
-        rows,
-        query.power,
-        points,
-        (timelines.bands, timelines.cell_start, timelines.cells),
-        (song.vertex_values, song.vertex_prices),
-        MAX_ROWS,
-    )
-    complete = complete and written <= MAX_ROWS
-    keys = (stat_keys(held) + 1) * (1 << 16) + held[:, 5]
-    ordered = np.argsort(keys, kind="stable")
-    held, keys = held[ordered], keys[ordered]
-    first = np.flatnonzero(np.concatenate(([True], keys[1:] != keys[:-1])))[: None if keys.shape[0] else 0]
-    targets = np.column_stack((rows[held[first, 0], 0], held[first, 1:8]))
-    spans = np.column_stack((first, np.concatenate((first[1:], [keys.shape[0]]))[: first.shape[0]]))
-    plays = np.empty(targets.shape[0])
-    explanation_costs(held, rows, query.classes, (song.chart_fever, timelines.tables.body_fever, *song.notes[::-1], _LOG_FACTORIAL), spans, plays)
+    rows, keys, refs, count, complete = _line_hits(song, timelines, query)
+    tables = song.chart_fever, timelines.tables.body_fever, *song.notes[::-1], _LOG_FACTORIAL
+    targets, plays, row_ids, spans = group_lines(keys, refs, np.argsort(keys, kind="stable"), rows, query.classes, tables, count)
+    del keys, refs
     costs, offsets, weight = line_costs(targets, song.space.gems, song.score_tables, plays, query.greats, query.power, query.score / song.top)
     shuffled = np.random.default_rng(0).permutation(costs.shape[0])
     plausible = shuffled[np.argsort(costs[shuffled], kind="stable")]
-    return FoundLines(timelines, query, targets[plausible], plays[plausible], costs[plausible], offsets[plausible], weight, rows, held, spans[plausible], complete)
+    return FoundLines(timelines, query, targets.take(plausible, axis=0), plays[plausible], costs[plausible], offsets[plausible], weight, rows, row_ids, spans.take(plausible, axis=0), complete)
 
 
 # --- the sets that reach a line ------------------------------------------------------
@@ -194,9 +173,10 @@ def _matching_surface(song: ReverseSong, stats: dict[str, int], lines: FoundLine
     """Find the surface reproducing this score before constructing a released set."""
     chart = song.chart
     scored = factors(stats, song.curves, chart.primary, chart.secondary)
-    rows = lines.rows[lines.held[lines.spans[t, 0] : lines.spans[t, 1], 0]]
-    fitting = rows if lines.query.classes.shape[0] == 0 else rows[rows[:, 5] == scored.great_base]
-    for row in fitting[:_ROWS_PER_SET]:
+    ids = lines.row_ids[slice(*lines.spans[t])]
+    if len(lines.query.classes):
+        ids = ids[lines.rows[ids, 5] == scored.great_base]
+    for row in lines.rows[ids[:_ROWS_PER_SET]]:
         key = (*row.tolist(), scored.great_base)
         if key not in lines.surfaces:
             lines.surfaces[key] = _played_surface(song, scored, row, lines)
@@ -301,7 +281,7 @@ def _sets_of(play: PlayInfo, song: ReverseSong, greats: int, limit: int) -> tupl
     gaps, great_points = song.loadout_gaps(found)
     if greats:
         fits = np.empty(found.shape[0], dtype=bool)
-        great_points_fit(found, great_points, lines.held, lines.rows, lines.spans, fits)
+        great_points_fit(found, great_points, lines.row_ids, lines.rows, lines.spans, fits)
         found, gaps = found[fits], gaps[fits]
     tries = np.lexsort((gaps, found[:, 16]))
     named: dict[int, list[FoundSet]] = {}

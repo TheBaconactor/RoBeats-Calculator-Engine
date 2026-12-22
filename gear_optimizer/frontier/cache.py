@@ -329,19 +329,22 @@ class MemoryLru(Generic[V]):
     """A process-local least-recently-used map of cache entries. Inside a temporary cache scope it neither serves nor
     keeps anything, so a scoped (uploaded) chart leaves no entry behind."""
 
-    def __init__(self, max_entries: int) -> None:
-        self._max_entries = int(max_entries)
-        self._entries: OrderedDict[tuple, V] = OrderedDict()
+    def __init__(self, budget: int, weight: Callable[[V], int]) -> None:
+        self._budget = budget
+        self._weight = weight
+        self._used = 0
+        self._entries: OrderedDict[tuple, tuple[V, int]] = OrderedDict()
         self._lock = threading.Lock()
 
     def get(self, key: tuple) -> V | None:
         if frontier_cache_is_ephemeral():
             return None
         with self._lock:
-            value = self._entries.get(key)
-            if value is not None:
-                self._entries.move_to_end(key)
-            return value
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            return entry[0]
 
     def __contains__(self, key: object) -> bool:
         """Membership; unlike `get` it leaves the entry's recency as it is."""
@@ -353,27 +356,38 @@ class MemoryLru(Generic[V]):
     def put(self, key: tuple, value: V) -> None:
         if frontier_cache_is_ephemeral():
             return
+        size = self._weight(value)
         with self._lock:
-            self._entries[key] = value
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            self._discard(key)
+            if size > self._budget:
+                return
+            self._entries[key] = value, size
+            self._used += size
+            while self._used > self._budget:
+                _, (_, removed) = self._entries.popitem(last=False)
+                self._used -= removed
+
+    def _discard(self, key: tuple) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is not None:
+            self._used -= entry[1]
 
     def pop(self, key: tuple) -> None:
         with self._lock:
-            self._entries.pop(key, None)
+            self._discard(key)
 
     def pop_prefix(self, prefix: tuple) -> int:
         """Drop every entry whose key starts with `prefix`; returns how many."""
         with self._lock:
             stale = [key for key in self._entries if key[: len(prefix)] == prefix]
             for key in stale:
-                del self._entries[key]
+                self._discard(key)
             return len(stale)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._used = 0
 
 
 # --- the startup prebuild ---------------------------------------------------------------------------------------
