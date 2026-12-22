@@ -14,13 +14,13 @@ import traceback
 import numpy as np
 import pytest
 
-from gear_optimizer.core.timing_modes import PRECISE
+from gear_optimizer.core.timing_modes import NON_PRECISE, PRECISE
 from gear_optimizer.domain.jobs import SharedRunContext, SongTask
 from gear_optimizer.gpu.executor import GpuFatalError, is_fatal_gpu_error, is_stop_abort_exception
 from gear_optimizer.pipeline import gpu_ipc, workers
 
 
-def _scripted_worker(worker, workers_total, pending, events, stop, memory_limit_bytes, server_addrs, slot_pool, authkey):
+def _scripted_worker(worker, workers_total, events, stop, memory_limit_bytes, server_addrs, slot_pool, authkey):
     """A worker main that plays each task's script instead of solving it."""
     if stop.is_set():
         return
@@ -32,11 +32,11 @@ def _scripted_worker(worker, workers_total, pending, events, stop, memory_limit_
         raise
     try:
         while not stop.is_set():
-            item = pending.get()
+            events.send(("ready",))
+            item = events.recv()
             if item is None:
                 return
-            index, (_file_path, script, *_rest) = item
-            events.send(("start", index))
+            _file_path, script, *_rest = item
             kind, _, value = script.partition(":")
             if kind == "ok":
                 events.send(("done", 0, int(value)))
@@ -64,7 +64,7 @@ def _scripted_worker(worker, workers_total, pending, events, stop, memory_limit_
         client.close()
 
 
-def _broken_worker(worker, workers_total, pending, events, stop, memory_limit_bytes, server_addrs, slot_pool, authkey):
+def _broken_worker(worker, workers_total, events, stop, memory_limit_bytes, server_addrs, slot_pool, authkey):
     raise RuntimeError("cannot start")
 
 
@@ -133,6 +133,23 @@ def _run(monkeypatch, scripts, *, workers_count=2, stop_after=None, main=_script
         on_done=on_done, on_failed=failed.append,
     )
     return stored, sorted(done), sorted(failed)
+
+
+def test_repeats_prefer_the_warm_worker_but_remain_available_after_a_crash():
+    context = SharedRunContext(curves={}, gears={}, minis={})
+    tasks = [SongTask("a.txt", "A", mode, context, repeat, 3)
+             for mode in (PRECISE, NON_PRECISE) for repeat in range(1, 4)]
+    pending = workers._PendingTasks(tasks, 2)
+    assert pending.take(None) == 0
+    assert pending.take(None) == 3
+    assert pending.take(3) == 4
+    assert pending.take(None) == 1  # replacement for worker zero
+    assert pending.take(4) == 5
+    assert pending.take(5) == 2  # idle worker takes the last repeat
+    assert pending.take(1) is None
+
+    single = workers._PendingTasks(tasks[::2] + tasks[1::2], 1)
+    assert [single.take(i - 1) for i in range(6)] == list(range(6))
 
 
 def test_every_task_is_solved_and_reported_with_its_boards_best(monkeypatch):

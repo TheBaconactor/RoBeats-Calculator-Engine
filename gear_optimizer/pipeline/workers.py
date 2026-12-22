@@ -15,6 +15,7 @@ import os
 import signal
 import sys
 import traceback
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from multiprocessing.connection import wait
 if sys.platform == "win32":
@@ -100,6 +101,37 @@ def _wait_gpu_servers_ready(
     return addrs, slots
 
 
+class _PendingTasks:
+    """Keep repeats on a warm worker when possible. Unclaimed tasks stay available to every worker."""
+
+    def __init__(self, tasks: list[SongTask], workers: int):
+        self.first: deque[int] = deque()
+        self.repeats: OrderedDict[int, None] = OrderedDict()
+        self.next_repeat: dict[int, int] = {}
+        last = {}
+        for i, task in enumerate(tasks):
+            key = task.file_path, task.song_name, task.mode
+            if workers > 1 and task.repeat_total > 1:
+                if key in last:
+                    self.next_repeat[last[key]] = i
+                    self.repeats[i] = None
+                else:
+                    self.first.append(i)
+                last[key] = i
+            else:
+                self.first.append(i)
+
+    def take(self, previous: int | None) -> int | None:
+        preferred = self.next_repeat.get(previous) if previous is not None else None
+        if preferred is not None and preferred in self.repeats:
+            del self.repeats[preferred]
+            return preferred
+        # Start a distinct solve before duplicating another worker's preparation.
+        if self.first:
+            return self.first.popleft()
+        return self.repeats.popitem(last=False)[0] if self.repeats else None
+
+
 def solve_queue(
     tasks: list[SongTask],
     *,
@@ -119,13 +151,8 @@ def solve_queue(
     others."""
     workers, leases = _pool_sizes(workers, gpu_leases, memory_limit_bytes)
     ctx = multiprocessing.get_context("spawn")
-    pending, stop = ctx.Queue(), ctx.Event()
-    pending.cancel_join_thread()  # a stopped run leaves tasks unread; exiting must not wait for them
-    for index, task in enumerate(tasks):
-        pending.put((index, (task.file_path, task.song_name, task.mode, task.repeat_index,
-                             task.repeat_total)))
-    for _ in range(workers):
-        pending.put(None)
+    stop = ctx.Event()
+    pending = _PendingTasks(tasks, workers)
     # The run's processes call no BLAS: one OpenBLAS thread, where one per core commits ~0.7 GiB per process on import.
     from gear_optimizer import settings
     settings.configure_worker_blas()
@@ -148,30 +175,40 @@ def solve_queue(
 
     running: dict[int, tuple[BaseProcess, WorkerConnection]] = {}  # worker -> (process, its pipe)
     working: dict[int, int] = {}  # worker -> the task it is solving
+    completed: dict[int, int] = {}
     finished = stored = 0
     error: Exception | None = None
     server_addrs: list[Any] = []
 
     def spawn(worker: int) -> None:
-        reader, writer = ctx.Pipe(duplex=False)
+        reader, writer = ctx.Pipe()
         process = ctx.Process(
             target=_worker_main,
-            args=(worker, workers, pending, writer, stop, memory_limit_bytes // workers,
+            args=(worker, workers, writer, stop, memory_limit_bytes // workers,
                   tuple(server_addrs), slot_pool, authkey),
             name=f"SolveWorker-{worker}",
             daemon=True,
         )
         process.start()
-        writer.close()  # the worker holds the only writer: its exit ends the pipe
+        writer.close()
         running[worker] = (process, reader)
 
-    def receive(worker: int, event: tuple) -> None:
+    def receive(worker: int, reader, event: tuple) -> None:
         nonlocal finished, stored, error
         kind = event[0]
-        if kind == "start":
-            working[worker] = event[1]
+        if kind == "ready":
+            if not stop.is_set() and stop_requested():
+                stop.set()
+            index = None if stop.is_set() else pending.take(completed.pop(worker, None))
+            if index is None:
+                reader.send(None)
+            else:
+                working[worker] = index
+                task = tasks[index]
+                reader.send((task.file_path, task.song_name, task.mode, task.repeat_index, task.repeat_total))
         elif kind == "done":
-            on_done(tasks[working.pop(worker)].label, event[1], event[2])
+            completed[worker] = working.pop(worker)
+            on_done(tasks[completed[worker]].label, event[1], event[2])
             finished += 1
             stored += 1
         elif kind == "failed":
@@ -187,7 +224,7 @@ def solve_queue(
     def drain(worker: int, reader) -> None:
         try:
             while reader.poll():
-                receive(worker, reader.recv())
+                receive(worker, reader, reader.recv())
         except (EOFError, BrokenPipeError):
             pass  # the worker exited (POSIX: EOF, Windows: a broken pipe) and its events are all read
 
@@ -195,6 +232,7 @@ def solve_queue(
         nonlocal finished, error
         process, reader = running.pop(worker)
         drain(worker, reader)
+        completed.pop(worker, None)
         reader.close()
         process.join()
         if process.exitcode not in (0, _EXIT_FOR_MEMORY):
@@ -270,7 +308,6 @@ def solve_queue(
 def _worker_main(
     worker: int,
     workers: int,
-    pending: Any,
     events: Any,
     stop: Any,
     memory_limit_bytes: int,
@@ -324,11 +361,11 @@ def _worker_main(
     conn = schema.connect(paths.database, write=True)
     try:
         while not stop.is_set():
-            item = pending.get()
+            events.send(("ready",))
+            item = events.recv()
             if item is None:
                 return
-            index, (file_path, song_name, mode, repeat_index, repeat_total) = item
-            events.send(("start", index))
+            file_path, song_name, mode, repeat_index, repeat_total = item
             try:
                 task = SongTask(file_path, song_name, mode, context, repeat_index, repeat_total)
                 song = prepare_native_song(task, prefetch_fg=True)
