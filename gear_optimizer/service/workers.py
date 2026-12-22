@@ -15,7 +15,7 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
-import orjson
+import msgspec
 
 from gear_optimizer.settings import paths, service_child_env, service_settings
 
@@ -91,8 +91,8 @@ class _SolveWorker:
                 for line in proc.stdout:
                     header, _, data = line.rstrip(b"\r\n").partition(b"\t")
                     try:
-                        answer = orjson.loads(header)
-                    except orjson.JSONDecodeError:
+                        answer = msgspec.json.decode(header)
+                    except msgspec.DecodeError:
                         logger.warning("worker emitted non-JSON output: %s", header[:256])
                         continue
                     if "promotionId" in answer:
@@ -164,7 +164,7 @@ class _SolveWorker:
             token = next(self._ids)
             if promotion is not None:
                 payload = {**payload, "promotionId": token}
-            frame = orjson.dumps({**payload, "id": token}, option=orjson.OPT_APPEND_NEWLINE)
+            frame = msgspec.json.encode({**payload, "id": token}) + b"\n"
             response: Future = Future()
             with self._pending_lock:
                 if self._closed.is_set():

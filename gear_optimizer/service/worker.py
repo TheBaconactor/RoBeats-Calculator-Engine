@@ -13,7 +13,7 @@ import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
-import orjson
+import msgspec
 
 from gear_optimizer.core.macos_background import make_process_background_only, reassert_process_background_only
 
@@ -153,7 +153,7 @@ def main() -> int:
 
     def send(answer: dict[str, Any], data: bytes = b"") -> None:
         with answer_lock:
-            answers.write(orjson.dumps(answer) + b"\t" + data + b"\n")
+            answers.write(msgspec.json.encode(answer) + b"\t" + data + b"\n")
             answers.flush()
 
     def acknowledge(promotion_id: int, future: Future) -> None:
@@ -181,7 +181,7 @@ def main() -> int:
                 result, job = solve(request, executor, search_lock=search_lock)
                 if "promotionId" in request and job is None:
                     raise ValueError("promotion acknowledgment requested without a catalog target")
-                data = orjson.dumps(result)
+                data = msgspec.json.encode(result)
                 if job is not None:
                     future = promoter.enqueue(*job)
                     if "promotionId" in request:
@@ -206,7 +206,7 @@ def main() -> int:
                 for line in sys.stdin.buffer:
                     if stopping.is_set():
                         break
-                    request = orjson.loads(line)
+                    request = msgspec.json.decode(line)
                     if executor is None:
                         # The Windows loader can deadlock when Vulkan and SciPy load
                         # from different threads. Finish native startup before CPU prep.

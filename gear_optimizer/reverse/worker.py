@@ -11,7 +11,7 @@ sends it while the player types the row. The process compiles its kernels on loo
 from __future__ import annotations
 
 import contextlib
-import orjson
+import msgspec
 import os
 from pathlib import Path
 import sys
@@ -37,6 +37,12 @@ from .partial_sets import guess_set
 # The share of a song's top the start-up lookup asks about: a bare score there was some released set's on 24 of 24 charts
 # spread over the catalog's sizes (21 at 0.97, 12 at 0.98, 1 at 0.99).
 _WARM_HEIGHT = 0.95
+
+
+def _numpy_value(value: Any) -> Any:
+    if isinstance(value, (np.generic, np.ndarray)):
+        return value.tolist()
+    raise TypeError(f"Unsupported lookup result type: {type(value).__name__}")
 
 
 def answer(request: dict[str, Any], song: ReverseSong) -> Reverse | dict[str, bool]:
@@ -90,12 +96,11 @@ def main() -> int:
             return prepare_song(load_chart(Path(path)), catalog, curves)
 
         for line in sys.stdin.buffer:
-            request = orjson.loads(line)
+            request = msgspec.json.decode(line)
             data = b""
             try:
                 # Surface named tuples are JSON arrays. Hit offsets use integer note indices.
-                data = orjson.dumps(answer(request, song(request["chartPath"])), default=list,
-                                    option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY)
+                data = msgspec.json.encode(answer(request, song(request["chartPath"])), enc_hook=_numpy_value)
                 reply = {"ok": True}
             except Exception as exc:
                 # A failed request leaves nothing behind; the process keeps serving unless its GPU is gone.
@@ -105,7 +110,7 @@ def main() -> int:
             reply["id"] = request["id"]
             if memory_release_requested():
                 reply["restart"] = True
-            answers.write(orjson.dumps(reply) + b"\t" + data + b"\n")
+            answers.write(msgspec.json.encode(reply) + b"\t" + data + b"\n")
             answers.flush()
             if reply.get("restart") or memory_release_requested():
                 break

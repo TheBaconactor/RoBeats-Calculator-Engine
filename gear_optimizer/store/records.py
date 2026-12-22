@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from functools import lru_cache
 from typing import Any
 
-import orjson
+import msgspec
 
 from ..core.team_buff import CANONICAL_TEAM_BUFF_TIERS
 from ..core.timing_modes import TIMING_MODES
@@ -113,7 +113,7 @@ def encode_meta(result: MetaResult) -> str:
 
 
 def decode_meta(text: str, updated: int, seq: int) -> MetaResult:
-    obj = orjson.loads(text)
+    obj = msgspec.json.decode(text)
     return MetaResult(obj["element"], tuple(obj["gems"]), tuple(obj["stats"]), int(updated), int(seq))
 
 
@@ -122,7 +122,7 @@ def encode_fg(result: FgResult) -> str:
 
 
 def decode_fg(text: str, updated: int, seq: int) -> FgResult:
-    obj = orjson.loads(text)
+    obj = msgspec.json.decode(text)
     return FgResult(
         obj["element"], tuple(obj["gems"]), tuple(obj["stats"]), tuple(obj["surface"]), int(updated), int(seq)
     )
@@ -139,11 +139,11 @@ def trace_hash(blob: bytes) -> bytes:
 
 
 def encode_trace(trace: dict[str, Any] | None) -> bytes | None:
-    return None if trace is None else _compressed(orjson.dumps(trace))
+    return None if trace is None else _compressed(msgspec.json.encode(trace))
 
 
 def decode_trace(blob: bytes | None) -> dict[str, Any] | None:
-    return None if blob is None else orjson.loads(zlib.decompress(blob))
+    return None if blob is None else msgspec.json.decode(zlib.decompress(blob))
 
 
 def encode_names(gear: tuple[str, ...]) -> str:
@@ -155,15 +155,15 @@ def encode_groups(minis: tuple[tuple[str, ...], ...]) -> str:
 
 
 def decode_names(text: str) -> tuple[str, ...]:
-    return tuple(orjson.loads(text))
+    return tuple(msgspec.json.decode(text))
 
 
 def decode_groups(text: str) -> tuple[tuple[str, ...], ...]:
-    return tuple(tuple(group) for group in orjson.loads(text))
+    return tuple(tuple(group) for group in msgspec.json.decode(text))
 
 
 def _dumps(value: Any) -> str:
-    return orjson.dumps(value).decode()
+    return msgspec.json.encode(value).decode()
 
 
 @dataclass(frozen=True, slots=True)

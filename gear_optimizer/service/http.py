@@ -16,7 +16,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-import orjson
+import msgspec
 
 from gear_optimizer.service.updater import ServiceUpdater
 from gear_optimizer.settings import inherited_listener, pass_listener, paths, service_settings
@@ -95,15 +95,15 @@ class RoBeatsMetaServiceHandler(BaseHTTPRequestHandler):
         if int(length) > limit:
             raise RequestTooLarge(f"request body exceeds {limit} bytes")
         try:
-            request = orjson.loads(self.rfile.read(int(length)))
-        except (UnicodeDecodeError, orjson.JSONDecodeError) as exc:
+            request = msgspec.json.decode(self.rfile.read(int(length)))
+        except (UnicodeDecodeError, msgspec.DecodeError) as exc:
             raise RequestError(f"invalid JSON body: {exc}") from exc
         if not isinstance(request, dict):
             raise RequestError("request body must be a JSON object")
         return request
 
     def _send(self, status: HTTPStatus, payload: dict[str, Any] | bytes) -> None:
-        body = payload if isinstance(payload, bytes) else orjson.dumps(payload)
+        body = payload if isinstance(payload, bytes) else msgspec.json.encode(payload)
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

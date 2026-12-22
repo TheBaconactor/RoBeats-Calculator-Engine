@@ -6,7 +6,7 @@ stats x4. Song targets (Mini Ascension) name songs by the game's `title by artis
 
 from __future__ import annotations
 
-import orjson
+import msgspec
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -102,7 +102,7 @@ def _mini(raw: Mapping[str, Any], song_names: Mapping[int, str]) -> Mini:
 
 
 def read_catalog(path: Path) -> Catalog:
-    payload = orjson.loads(Path(path).read_bytes())
+    payload = msgspec.json.decode(Path(path).read_bytes())
     song_names = _song_names(payload)
     gears = [_gear(raw) for raw in _items(payload["gears"], "gears")]
     minis = [_mini(raw, song_names) for raw in _items(payload["minis"], "minis")]

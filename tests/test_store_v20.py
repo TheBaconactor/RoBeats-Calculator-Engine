@@ -1,16 +1,23 @@
 """Inline-to-reference migration, transaction boundaries and shared witnesses."""
 
 import sqlite3
+import zlib
 from contextlib import closing
 from dataclasses import replace
 
-import orjson
+import msgspec
 import pytest
 
 from gear_optimizer.core.timing_modes import PRECISE, NON_PRECISE
 from gear_optimizer.store import db, schema, tables
 from gear_optimizer.store.records import Row, encode_trace, leaderboard_payload, trace_hash
 from tests.store_support import fg_row, result
+
+
+def test_trace_encoding_preserves_compact_utf8_and_hash():
+    trace = {"chart": "音楽", "notes": [(1, 0.125), (2, None)]}
+    original = zlib.compress('{"chart":"音楽","notes":[[1,0.125],[2,null]]}'.encode(), 6)
+    assert encode_trace(trace) == original
 
 
 def _v20(path, *, broken=False):
@@ -86,7 +93,7 @@ def test_native_http_payload_shares_one_witness_across_all_references():
     rows = [Row(fg_row(name, 10, 11).loadout, blob, blob) for name in ("a", "b")]
     payload = leaderboard_payload(rows, {blob: trace})
     assert payload == leaderboard_payload(rows)
-    body = orjson.loads(orjson.dumps(payload))
+    body = msgspec.json.decode(msgspec.json.encode(payload))
     key = trace_hash(encode_trace(trace)).hex()
     assert body["traces"] == {key: trace}
     assert len(body["loadouts"]) == 2

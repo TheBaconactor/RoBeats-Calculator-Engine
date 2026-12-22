@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-import orjson
+import msgspec
 from gear_optimizer.gamedata import GEAR_SLOTS
 
 from gear_optimizer.core.timing_modes import TIMING_MODES
@@ -44,8 +44,8 @@ class SolveRequest:
 
     def key(self) -> str:
         """Two requests join only with the same job and the same inputs: job ids can slug alike."""
-        inputs = orjson.dumps([self.job_id, self.timing_mode, self.custom_pool, self.chart_text, self.uploaded,
-                               self.promotes, self.wait_for_promotion], option=orjson.OPT_SORT_KEYS)
+        inputs = msgspec.json.encode([self.job_id, self.timing_mode, self.custom_pool, self.chart_text, self.uploaded,
+                               self.promotes, self.wait_for_promotion], order="sorted")
         return f"{self.job}:{hashlib.sha256(inputs).hexdigest()[:16]}"
 
     def worker_payload(self) -> dict[str, Any]:

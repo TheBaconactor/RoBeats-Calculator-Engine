@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import orjson
+import msgspec
 import logging
 import os
 import threading
@@ -197,8 +197,8 @@ class FrontierCache:
         """(The version the manifest was written for, its entries); ("", {}) unless that version is the current one or
         one of its ratified predecessors."""
         try:
-            payload = orjson.loads(self.manifest_path().read_bytes())
-        except (OSError, orjson.JSONDecodeError):
+            payload = msgspec.json.decode(self.manifest_path().read_bytes())
+        except (OSError, msgspec.DecodeError):
             return "", {}
         written_for = payload.get(self.manifest_version_field)
         if payload.get("schema") != _MANIFEST_SCHEMA or written_for not in self.compatible_versions():
@@ -213,7 +213,7 @@ class FrontierCache:
     def _save_manifest(self, entries: dict[str, dict]) -> None:
         # An entry stays useful while its (content-addressed) file exists, whichever directory its chart lies in.
         kept = {key: entry for key, entry in entries.items() if os.path.exists(entry["cache_file"])}
-        text = orjson.dumps({"schema": _MANIFEST_SCHEMA, self.manifest_version_field: self.version(), "entries": kept})
+        text = msgspec.json.encode({"schema": _MANIFEST_SCHEMA, self.manifest_version_field: self.version(), "entries": kept})
         write_atomically(self.manifest_path(), lambda tmp: tmp.write_bytes(text))
 
     def _manifest_key(self, version: str, timing_mode: str, axes_signature: str, chart_digest: str) -> str:

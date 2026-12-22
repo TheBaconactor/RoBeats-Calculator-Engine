@@ -7,7 +7,7 @@ from concurrent.futures import Future
 from dataclasses import replace
 from typing import Any
 
-import orjson
+import msgspec
 
 from .catalog import _official_charts
 from .runtime import runtime
@@ -59,7 +59,7 @@ def solve_bytes(raw_request: dict[str, Any], *, wait_for_promotion: bool = False
 
 def solve(raw_request: dict[str, Any], *, wait_for_promotion: bool = False) -> dict[str, Any]:
     """Decoded result for Python callers. HTTP and catalog builds consume the bytes directly."""
-    return orjson.loads(solve_bytes(raw_request, wait_for_promotion=wait_for_promotion))
+    return msgspec.json.decode(solve_bytes(raw_request, wait_for_promotion=wait_for_promotion))
 
 
 def warm_lookups() -> None:
