@@ -1000,7 +1000,8 @@ def test_fused_base_fg_matches_separate_dispatch_with_split_batches(tmp_path, mo
             assert fg == expected
 
 
-def test_multislot_isolation_and_gpu_resident_pincer_compaction(tmp_path):
+@pytest.mark.parametrize("chunked", [False, True])
+def test_multislot_isolation_and_gpu_resident_pincer_compaction(tmp_path, monkeypatch, chunked):
     """Interleaving two distinct songs across GPU slots 0 and 1 (and compacting GPU-resident pincer surfaces
     and row spans across cut rounds) must produce bit-identical Base and FG outputs to isolated slot-0 runs."""
     from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
@@ -1075,6 +1076,9 @@ def test_multislot_isolation_and_gpu_resident_pincer_compaction(tmp_path):
         dual = PincerDual(prices, mus, v_elem, v_free, cost, cost)
 
         # Round 1 & 2 via GPU-resident surfaces + GPU-resident row_spans (passing surfaces=None on round 2!).
+        if chunked:
+            assert len(eff) > 1
+            monkeypatch.setattr(exact_search, "MAX_PINCER_SURFACES", len(eff) // 2)
         sid1, sid2 = next_surface_id(), next_surface_id()
         r1_gpu = exact_search.voronoi_pincer_scan(
             PincerScanRequest(
@@ -1094,7 +1098,8 @@ def test_multislot_isolation_and_gpu_resident_pincer_compaction(tmp_path):
             lambda: False,
             slot=1,
         )
-        # Compare against legacy host-uploaded scans with explicit host spans on slot 0.
+        # Always compare against a single host-uploaded scan with explicit spans.
+        monkeypatch.setattr(exact_search, "MAX_PINCER_SURFACES", len(eff))
         spans = np.full((len(eff), (box[1] - box[0]) // 4 + 1), (box[2] << 8) | box[3], dtype=np.int32)
         r1_host = exact_search.voronoi_pincer_scan(
             PincerScanRequest(

@@ -1,12 +1,11 @@
 """Voronoi scans, common witnesses and sub-boxes."""
 
-from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER
+from gear_optimizer.rules import MAX_STAT, STAT_GEM_GAIN_FEVER
 
 from . import fields
 from .fields import (
     GRID_SIZE,
     VORONOI_NEG_INF,
-    VORONOI_PINCER_COST_ROWS,
     VORONOI_PINCER_K,
     VORONOI_SLACK_SCALE,
     VORONOI_SUB_BINS,
@@ -196,48 +195,6 @@ def _reset_voronoi_subboxes(n_j: ti.i32, do_sub: ti.i32, pincer: ti.template()):
         if ti.static(pincer):
             fields.vor_b_pmn[b, 0] = MAX_STAT
             fields.vor_b_pmn[b, 1] = MAX_STAT
-
-
-@ti.kernel
-def pincer_prep_kernel(
-    meta: ti.types.vector(3, ti.i32),
-    lams: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    mus: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    v_elem: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    v_free: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    cost_e: ti.types.ndarray(dtype=ti.f32, ndim=2),
-    cost_f: ti.types.ndarray(dtype=ti.f32, ndim=2),
-):
-    """Reset Voronoi output tables and upload FG Pincer 10-price dual tables in one GPU launch."""
-    n_j, do_sub, do_timing = meta[0], meta[1], meta[2]
-    for m in range(n_j):
-        fields.vor_v_wsl[m] = VORONOI_NEG_INF
-        fields.vor_v_wpt[m] = ti.Vector([0, 0, 0])
-        fields.vor_v_wpre[m] = ti.Vector([0, 0])
-        fields.vor_v_wk[m] = ti.Vector([GEM_BUDGET, GEM_BUDGET])
-        fields.vor_p1[m] = lams[m, 1]
-        fields.vor_p2[m] = lams[m, 2]
-        fields.vor_p3[m] = lams[m, 3]
-        fields.vor_p4[m] = lams[m, 4]
-        fields.vor_m3[m] = mus[m, 3]
-        fields.vor_m4[m] = mus[m, 4]
-    _reset_voronoi_subboxes(n_j, do_sub, True)
-    # Keep this loop at kernel scope so the device clears timing cells in parallel.
-    for cell in range(GRID_SIZE * GRID_SIZE * do_timing):
-        for d in ti.static(range(6)):
-            fields.vor_timing_cells[cell, d] = MAX_STAT + 1 if d < 4 else 0
-    for j, k in ti.ndrange(n_j, GEM_BUDGET + 1):
-        fields.vor_v_elem[j, k] = v_elem[j, k]
-        fields.vor_v_free[j, k] = v_free[j, k]
-    for ax, k in ti.ndrange(VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1):
-        fields.vor_cost_e[ax, k] = cost_e[ax, k]
-        fields.vor_cost_f[ax, k] = cost_f[ax, k]
-    for k in range(VORONOI_PINCER_K + 1):
-        mn_c = ti.f32(1.0e18)
-        for a in range(k + 1):
-            b = k - a
-            mn_c = ti.min(mn_c, ti.min(cost_e[a, b], cost_f[a, b]))
-        fields.vor_min_cost_e[k] = mn_c
 
 
 @ti.func

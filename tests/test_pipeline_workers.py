@@ -1,7 +1,7 @@
 """The run's worker pool (pipeline.workers.solve_queue) with stand-in workers and host-side GPU IPC tests:
 a task's song name scripts what its worker does ("ok:<best after>", "gpu:<best after>", "fail", "crash",
 "crash_in_slot", "memory:<best after>", "fatal", "wait"); plus the shared-memory GPU server loop (`serve_gpu_loop`,
-`GpuPoolClient`, orphan-slot recovery, overflow shared memory, slot-affinity scheduling, and epoch rehydration)."""
+`GpuPoolClient`, orphan-slot recovery, inline overflow, slot-affinity scheduling, and epoch rehydration)."""
 
 from __future__ import annotations
 
@@ -9,14 +9,13 @@ import multiprocessing
 from multiprocessing.connection import Listener
 import os
 import threading
-import traceback
 
 import numpy as np
 import pytest
 
 from gear_optimizer.core.timing_modes import NON_PRECISE, PRECISE
 from gear_optimizer.domain.jobs import SharedRunContext, SongTask
-from gear_optimizer.gpu.executor import GpuFatalError, is_fatal_gpu_error, is_stop_abort_exception
+from gear_optimizer.gpu.executor import GpuFatalError, is_stop_abort_exception
 from gear_optimizer.pipeline import gpu_ipc, workers
 
 
@@ -48,8 +47,8 @@ def _scripted_worker(worker, workers_total, events, stop, memory_limit_bytes, se
                 events.send(("done", 0, int(value)))
             elif kind == "gpu":  # the best after, squared on the GPU server via SharedMemory
                 with client.lease_slot() as proxy:
-                    meta, out = proxy._call_op("square", int(value), (np.array([int(value)], dtype=np.int32),))
-                    events.send(("done", 0, int(out[0][0])))
+                    out = proxy._call_op("square", np.array([int(value)], dtype=np.int32))
+                    events.send(("done", 0, int(out[0])))
             elif kind == "fail":
                 events.send(("failed", "ValueError: bad chart", "Traceback"))
             elif kind == "crash":
@@ -74,40 +73,26 @@ def _broken_worker(worker, workers_total, events, stop, memory_limit_bytes, serv
     raise RuntimeError("cannot start")
 
 
-def _host_dispatch(conn, req, shm, slot_owner, reply_overflows):
-    op, slot = req[0], req[1]
+def _host_dispatch(conn, req, shm, slot_owner):
+    op, slot = req[:2]
     if op == "acquire":
         slot_owner[slot] = conn
-        return ("ok", (0, None, None, None, None), [], None)
+        return ("ok", (0, None, None, None, None))
     if op == "release":
-        if slot_owner[slot] is conn:
-            slot_owner[slot] = None
-        return ("ok", None, [], None)
-    _epoch, meta, in_specs, in_ov_name = req[2], req[3], req[4], req[5]
-    in_arrs, in_ov = gpu_ipc._view_arrays(shm, in_specs, in_ov_name, copy=False) if in_specs else ([], None)
-    try:
-        if op == "square":
-            out = (in_arrs[0] * in_arrs[0]).astype(np.int32)
-            out_specs, out_ov = gpu_ipc._pack_arrays(shm, (out,))
-            if out_ov is not None:
-                reply_overflows[conn] = out_ov
-            return ("ok", None, out_specs, out_ov.name if out_ov is not None else None)
-        if op == "echo":
-            out_specs, out_ov = gpu_ipc._pack_arrays(shm, (in_arrs[0].copy(),))
-            if out_ov is not None:
-                reply_overflows[conn] = out_ov
-            return ("ok", meta, out_specs, out_ov.name if out_ov is not None else None)
-        if op == "fail":
-            raise ValueError(meta)
-        if op == "lost":
-            raise RuntimeError("Vulkan device lost")
-        if op == "rehydrate":
-            return ("rehydrate", int(meta))
-        raise ValueError(f"unknown op {op}")
-    except Exception as exc:
-        return ("err", (is_fatal_gpu_error(exc), str(exc), traceback.format_exc()))
-    finally:
-        gpu_ipc._safe_close_shm(in_ov, unlink=False)
+        slot_owner[slot] = None
+        return ("ok", None)
+    _, args = gpu_ipc._decode(req[3], shm, copy=False)
+    if op == "square":
+        return ("ok", gpu_ipc._encode(args * args, shm))
+    if op == "echo":
+        return ("ok", gpu_ipc._encode(args, shm))
+    if op == "fail":
+        raise ValueError(args)
+    if op == "lost":
+        raise RuntimeError("Vulkan device lost")
+    if op == "rehydrate":
+        return ("rehydrate", int(args))
+    raise ValueError(f"unknown op {op}")
 
 
 def _host_gpu(server_idx, ready_conn, slot_pool, stop, authkey):
@@ -147,27 +132,16 @@ def test_write_grant_survives_worker_death(monkeypatch):
     assert stored == 2 and [after for _, _, after in done] == [2, 3]
 
 
-def test_repeats_prefer_the_warm_worker_but_remain_available_after_a_crash():
-    context = SharedRunContext(curves={}, gears={}, minis={})
-    tasks = [SongTask("a.txt", "A", mode, context, repeat, 3)
-             for mode in (PRECISE, NON_PRECISE) for repeat in range(1, 4)]
-    pending = workers._PendingTasks(tasks, 2)
-    assert pending.take(None) == 0
-    assert pending.take(None) == 3
-    assert pending.take(3) == 4
-    assert pending.take(None) == 1  # replacement for worker zero
-    assert pending.take(4) == 5
-    assert pending.take(5) == 2  # idle worker takes the last repeat
-    assert pending.take(1) is None
-
-    single = workers._PendingTasks(tasks[::2] + tasks[1::2], 1)
-    assert [single.take(i - 1) for i in range(6)] == list(range(6))
-
-
 def test_every_task_is_solved_and_reported_with_its_boards_best(monkeypatch):
     stored, done, failed = _run(monkeypatch, ["ok:1", "ok:2", "ok:3", "ok:4", "ok:5"])
     assert stored == 5 and failed == []
     assert done == [(f"ok:{n} ({PRECISE})", 0, n) for n in range(1, 6)]
+
+
+def test_identical_tasks_each_execute_on_the_gpu_server(monkeypatch):
+    stored, done, failed = _run(monkeypatch, ["gpu:7"] * 3)
+    assert stored == 3 and not failed
+    assert done == [(f"gpu:7 ({PRECISE})", 0, 49)] * 3
 
 
 def test_a_failed_task_is_reported_and_the_queue_goes_on(monkeypatch):
@@ -244,22 +218,20 @@ def ipc_server():
     server.join(5)
 
 
-def test_gpu_ipc_routes_results_errors_and_overflow_shared_memory(ipc_server, monkeypatch):
+def test_gpu_ipc_routes_results_errors_and_mixed_buffers(ipc_server):
     first, second, _stop = ipc_server
     with first.lease_slot() as p0, second.lease_slot() as p1:
-        _, out0 = p0._call_op("square", None, (np.array([3, 7], dtype=np.int32),))
-        _, out1 = p1._call_op("square", None, (np.array([5], dtype=np.int32),))
-        np.testing.assert_array_equal(out0[0], [9, 49])
-        np.testing.assert_array_equal(out1[0], [25])
+        np.testing.assert_array_equal(p0._call_op("square", np.array([3, 7])), [9, 49])
+        np.testing.assert_array_equal(p1._call_op("square", np.array([5])), [25])
 
-        # Exercise one-shot overflow SharedMemory in both request and reply directions (> _ARENA_BYTES).
+        # Mix a shared buffer, a strided input, and an oversized inline buffer.
         big = np.arange(gpu_ipc._ARENA_BYTES // 4 + 256, dtype=np.int32)
-        meta, echoed = p0._call_op("echo", "overflow-ok", (big,))
-        assert meta == "overflow-ok"
-        np.testing.assert_array_equal(echoed[0], big)
-        # Subsequent normal call must release the server's reply overflow cleanly and succeed.
-        _, out2 = p0._call_op("square", None, (np.array([6], dtype=np.int32),))
-        np.testing.assert_array_equal(out2[0], [36])
+        data = (big[:4096], big[:20:2], big)
+        echoed = p0._call_op("echo", data)
+        squared = p0._call_op("square", np.arange(4096, dtype=np.int32))
+        np.testing.assert_array_equal(squared, np.arange(4096) ** 2)
+        for original, actual in zip(data, echoed, strict=True):
+            np.testing.assert_array_equal(actual, original)
 
         with pytest.raises(RuntimeError, match=r"bad chart\nGPU process Traceback[\s\S]*ValueError: bad chart"):
             p0._call_op("fail", "bad chart")
@@ -295,11 +267,11 @@ def test_slot_affinity_picker_prefers_control_then_hot_pincer_slot_with_starvati
 def test_pincer_rejects_a_mismatched_or_lost_resident_timeline(monkeypatch):
     from gear_optimizer.gpu import device
 
-    monkeypatch.setattr(device, "_timeline_key", ("other",))
+    monkeypatch.setattr(device.slot_state(0), "timeline_key", ("other",))
     monkeypatch.setattr(device, "_pincer_dp_key", ("requested",))
     with pytest.raises(RuntimeError, match="resident"):
         device.ensure_pincer_base_dp(("requested",), None)
-    monkeypatch.setattr(device, "_timeline_key", None)
+    monkeypatch.setattr(device.slot_state(0), "timeline_key", None)
     with pytest.raises(RuntimeError, match="resident"):
         device.ensure_pincer_base_dp(("requested",), None)
     with pytest.raises(RuntimeError, match="key"):

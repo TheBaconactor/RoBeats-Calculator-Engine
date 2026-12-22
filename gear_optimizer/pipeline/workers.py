@@ -15,7 +15,7 @@ import os
 import signal
 import sys
 import traceback
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable
 from multiprocessing.connection import wait
 if sys.platform == "win32":
@@ -101,37 +101,6 @@ def _wait_gpu_servers_ready(
     return addrs, slots
 
 
-class _PendingTasks:
-    """Keep repeats on a warm worker when possible. Unclaimed tasks stay available to every worker."""
-
-    def __init__(self, tasks: list[SongTask], workers: int):
-        self.first: deque[int] = deque()
-        self.repeats: OrderedDict[int, None] = OrderedDict()
-        self.next_repeat: dict[int, int] = {}
-        last = {}
-        for i, task in enumerate(tasks):
-            key = task.file_path, task.song_name, task.mode
-            if workers > 1 and task.repeat_total > 1:
-                if key in last:
-                    self.next_repeat[last[key]] = i
-                    self.repeats[i] = None
-                else:
-                    self.first.append(i)
-                last[key] = i
-            else:
-                self.first.append(i)
-
-    def take(self, previous: int | None) -> int | None:
-        preferred = self.next_repeat.get(previous) if previous is not None else None
-        if preferred is not None and preferred in self.repeats:
-            del self.repeats[preferred]
-            return preferred
-        # Start a distinct solve before duplicating another worker's preparation.
-        if self.first:
-            return self.first.popleft()
-        return self.repeats.popitem(last=False)[0] if self.repeats else None
-
-
 def solve_queue(
     tasks: list[SongTask],
     *,
@@ -152,7 +121,7 @@ def solve_queue(
     workers, leases = _pool_sizes(workers, gpu_leases, memory_limit_bytes)
     ctx = multiprocessing.get_context("spawn")
     stop = ctx.Event()
-    pending = _PendingTasks(tasks, workers)
+    pending = iter(range(len(tasks)))
     # The run's processes call no BLAS: one OpenBLAS thread, where one per core commits ~0.7 GiB per process on import.
     from gear_optimizer import settings
     settings.configure_worker_blas()
@@ -175,7 +144,6 @@ def solve_queue(
 
     running: dict[int, tuple[BaseProcess, WorkerConnection]] = {}  # worker -> (process, its pipe)
     working: dict[int, int] = {}  # worker -> the task it is solving
-    completed: dict[int, int] = {}
     writers: deque[int] = deque()
     finished = stored = 0
     error: Exception | None = None
@@ -223,7 +191,7 @@ def solve_queue(
         if kind == "ready":
             if not stop.is_set() and stop_requested():
                 stop.set()
-            index = None if stop.is_set() else pending.take(completed.pop(worker, None))
+            index = None if stop.is_set() else next(pending, None)
             if index is None:
                 reader.send(None)
             else:
@@ -231,8 +199,7 @@ def solve_queue(
                 task = tasks[index]
                 reader.send((task.file_path, task.song_name, task.mode, task.repeat_index, task.repeat_total))
         elif kind == "done":
-            completed[worker] = working.pop(worker)
-            on_done(tasks[completed[worker]].label, event[1], event[2])
+            on_done(tasks[working.pop(worker)].label, event[1], event[2])
             finished += 1
             stored += 1
         elif kind == "failed":
@@ -258,7 +225,6 @@ def solve_queue(
         drain(worker, reader)
         release_write(worker)
         del running[worker]
-        completed.pop(worker, None)
         reader.close()
         process.join()
         if process.exitcode not in (0, _EXIT_FOR_MEMORY):
@@ -433,10 +399,13 @@ def _gpu_main(server_idx: int, ready_conn: Any, slot_pool: Any, stop: Any, authk
     from gear_optimizer.core.logging_config import configure_default_logging
     from gear_optimizer.core.output import suppress_stderr, suppress_stdout
     from gear_optimizer.pipeline.gpu_ipc import serve_gpu_process
+    from gear_optimizer.core.cpu_affinity import pin_to_performance_cores
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     if not settings.output_enabled():
         suppress_stdout(True)
         suppress_stderr(True)
     configure_default_logging()
+    # Direct queue callers do not necessarily inherit the CLI affinity mask.
+    pin_to_performance_cores()
     serve_gpu_process(server_idx, ready_conn, slot_pool, stop, authkey)

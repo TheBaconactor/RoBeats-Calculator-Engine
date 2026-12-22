@@ -52,10 +52,37 @@ def upload_fg_bundle_kernel(
     f_idx: _I32_2D,
     f_off: _I32_1D,
     f_len: _I32_1D,
-    surf_in: _I32_2D,
-    pat_meta_in: _I32_2D,
+    n_pat: ti.i32,
+    pat_ids_src: _I32_1D, counts_src: _I32_2D, surf_dst: _I32_2D,
+    pw_src: _U32_2D, pw_dst: _U32_2D,
+    hc_src: _I32_2D, hg_src: _I32_2D, pm_dst: _I32_2D,
 ):
-    """Upload the song's FG frontier index into `slot` and compute per-frontier upper-bound shapes directly on GPU."""
+    """Pack pattern columns and build slot bounds in one submission."""
+    n_surf, h = meta[3], ti.min(meta[0], 100)
+    for r in range(n_surf):
+        surf_dst[r, 0] = pat_ids_src[r]
+        surf_dst[r, 1] = counts_src[r, 0]
+        surf_dst[r, 2] = counts_src[r, 1]
+        surf_dst[r, 3] = counts_src[r, 2]
+    for p in range(n_pat):
+        for w in ti.static(range(8)):
+            pw_dst[p, w] = pw_src[p, w]
+        for d in ti.static(range(4)):
+            pm_dst[p, d] = hc_src[p, d]
+        pm_dst[p, 4] = hg_src[p, 0]
+        pm_dst[p, 5] = hg_src[p, 1]
+        n_gn, n_gf, s_gn, s_gf = ti.i32(0), ti.i32(0), ti.i32(0), ti.i32(0)
+        if (pw_src[p, 4] | pw_src[p, 5] | pw_src[p, 6] | pw_src[p, 7]) != ti.u32(0):
+            for bi in range(h):
+                w_idx, bit = bi >> 5, bi & 31
+                if ((pw_src[p, 4 + w_idx] >> ti.u32(bit)) & ti.u32(1)) != ti.u32(0):
+                    if ((pw_src[p, w_idx] >> ti.u32(bit)) & ti.u32(1)) != ti.u32(0):
+                        n_gf += 1
+                        s_gf += bi + 1
+                    else:
+                        n_gn += 1
+                        s_gn += bi + 1
+        pm_dst[p, 6], pm_dst[p, 7], pm_dst[p, 8], pm_dst[p, 9] = n_gn, n_gf, s_gn, s_gf
     for d in ti.static(range(4)):
         fields.fg_meta[slot, d] = meta[d]
     for ft, ff in ti.ndrange(GRID_SIZE, GRID_SIZE):
@@ -68,14 +95,14 @@ def upload_fg_bundle_kernel(
         max_bf = ti.i32(0)
         off, length = f_off[f], f_len[f]
         for r in range(off, off + length):
-            pid = surf_in[r, 0]
-            bf_i = surf_in[r, 1]
+            pid = surf_dst[r, 0]
+            bf_i = surf_dst[r, 1]
             if bf_i > max_bf:
                 max_bf = bf_i
             bf = ti.cast(bf_i, ti.f32)
             bn = body_total - bf
-            n_hn, n_hf = ti.cast(pat_meta_in[pid, 0], ti.f32), ti.cast(pat_meta_in[pid, 1], ti.f32)
-            rn, rf = ti.cast(pat_meta_in[pid, 2], ti.f32) * 0.01, ti.cast(pat_meta_in[pid, 3], ti.f32) * 0.01
+            n_hn, n_hf = ti.cast(pm_dst[pid, 0], ti.f32), ti.cast(pm_dst[pid, 1], ti.f32)
+            rn, rf = ti.cast(pm_dst[pid, 2], ti.f32) * 0.01, ti.cast(pm_dst[pid, 3], ti.f32) * 0.01
             a, e, fv, gv = bf + rf, bn + rn, n_hf - rf, n_hn - rn
             max_a = ti.max(max_a, a)
             max_f = ti.max(max_f, fv)
@@ -84,10 +111,7 @@ def upload_fg_bundle_kernel(
         fields.fg_f_max_bf[slot, f] = max_bf
         fields.fg_f_shape[slot, f] = ti.Vector([max_a, tot_ae - max_a, max_f, tot_fg - max_f])
 
-
-@ti.kernel
-def upload_fg_grid_bounds_kernel(slot: ti.i32):
-    """Populate per-cell `(a, f)`, song totals `(s_ae, s_fg)`, and 2D prefix maxima `(pref_a, pref_f)` for `slot`."""
+    # Per-cell shapes and 2D prefix maxima.
     for x in range(GRID_SIZE):
         row_ae, row_fg = ti.f32(0.0), ti.f32(0.0)
         pa, pf = ti.f32(0.0), ti.f32(0.0)
@@ -122,51 +146,6 @@ def upload_fg_grid_bounds_kernel(slot: ti.i32):
             s_fg = ti.max(s_fg, fields.fg_row_totals[x, 1])
         fields.fg_song_totals[slot, 0] = s_ae
         fields.fg_song_totals[slot, 1] = s_fg
-
-
-@ti.kernel
-def copy_fg_arrays_kernel(
-    meta: ti.types.vector(3, ti.i32),  # [n_surf, n_pat, head_len]
-    pat_ids_src: _I32_1D,
-    counts_src: _I32_2D,
-    surf_dst: _I32_2D,
-    pw_src: _U32_2D,
-    pw_dst: _U32_2D,
-    hc_src: _I32_2D,
-    hg_src: _I32_2D,
-    pm_dst: _I32_2D,
-):
-    """Pack separate host surface/pattern columns directly into device buffers (zero host `column_stack` copies)."""
-    n_surf, n_pat, h = meta[0], meta[1], ti.min(meta[2], 100)
-    for r in range(n_surf):
-        surf_dst[r, 0] = pat_ids_src[r]
-        surf_dst[r, 1] = counts_src[r, 0]
-        surf_dst[r, 2] = counts_src[r, 1]
-        surf_dst[r, 3] = counts_src[r, 2]
-    for p in range(n_pat):
-        for w in ti.static(range(8)):
-            pw_dst[p, w] = pw_src[p, w]
-        for d in ti.static(range(4)):
-            pm_dst[p, d] = hc_src[p, d]
-        pm_dst[p, 4] = hg_src[p, 0]
-        pm_dst[p, 5] = hg_src[p, 1]
-        n_gn, n_gf, s_gn, s_gf = ti.i32(0), ti.i32(0), ti.i32(0), ti.i32(0)
-        if (pw_src[p, 4] | pw_src[p, 5] | pw_src[p, 6] | pw_src[p, 7]) != ti.u32(0):
-            for bi in range(h):
-                w_idx, bit = bi >> 5, bi & 31
-                if ((pw_src[p, 4 + w_idx] >> ti.u32(bit)) & ti.u32(1)) != ti.u32(0):
-                    if ((pw_src[p, w_idx] >> ti.u32(bit)) & ti.u32(1)) != ti.u32(0):
-                        n_gf += 1
-                        s_gf += bi + 1
-                    else:
-                        n_gn += 1
-                        s_gn += bi + 1
-        pm_dst[p, 6], pm_dst[p, 7], pm_dst[p, 8], pm_dst[p, 9] = n_gn, n_gf, s_gn, s_gf
-
-
-def has_fg_bundle(cache_key: tuple, head_len: int, body_total: int, *, slot: int = 0) -> bool:
-    st = _fg_slots[slot]
-    return st.bundle_key == (cache_key, head_len, body_total) and st.surf_buf is not None
 
 
 def fg_bundle_key(slot: int = 0) -> tuple | None:
@@ -219,20 +198,11 @@ def upload_fg_bundle_arrays(
     hg_src = np.ascontiguousarray(head_greats, dtype=np.int32) if n_pat > 0 else _EMPTY_HG
     f_off_src = np.ascontiguousarray(f_off, dtype=np.int32) if n_frontiers > 0 else _EMPTY_I32_1D
     f_len_src = np.ascontiguousarray(f_len, dtype=np.int32) if n_frontiers > 0 else _EMPTY_I32_1D
-    copy_fg_arrays_kernel(
-        ti.Vector([n_surf, n_pat, head_len]),
+    upload_fg_bundle_kernel(
+        slot, ti.Vector([head_len, body_total, n_frontiers, n_surf]),
+        np.ascontiguousarray(f_idx, dtype=np.int32), f_off_src, f_len_src, n_pat,
         pat_ids_src, counts_src, st.surf_buf, pw_src, st.pw_buf, hc_src, hg_src, st.pm_buf,
     )
-    upload_fg_bundle_kernel(
-        slot,
-        ti.Vector([head_len, body_total, n_frontiers, n_surf]),
-        np.ascontiguousarray(f_idx, dtype=np.int32),
-        f_off_src,
-        f_len_src,
-        st.surf_buf,
-        st.pm_buf,
-    )
-    upload_fg_grid_bounds_kernel(slot)
     st.bundle_key = key
     return st.surf_buf, st.pw_buf, st.pm_buf
 

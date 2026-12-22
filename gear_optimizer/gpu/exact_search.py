@@ -45,7 +45,7 @@ from .fields import (
     VORONOI_SUB_BINS,
     VORONOI_SUB_SIDE,
 )
-from .runtime import register_reset_hook, ti
+from .runtime import ti
 from .scoring import gpu_color_flags
 
 _BATCH_GENOMES = MAX_GENOMES
@@ -53,158 +53,61 @@ _DUMMY_I32_1D = np.zeros(1, dtype=np.int32)
 _DUMMY_I32_2D = np.zeros((1, 1), dtype=np.int32)
 _NO_TIMING_CELLS = np.empty((0, 8), dtype=np.int32)
 
-# Single-copy process-wide compaction scratch swapped with a slot's resident pincer buffers on compaction.
-_pincer_eff_tmp = None
-_pincer_grt_tmp = None
-_pincer_mm_tmp = None
-_pincer_spans_tmp = None
-_dummy_dev_i32_2d = None
-
 
 class ResidentSurfaceMissError(RuntimeError):
     """Raised when a remote caller omitted surface arrays expecting a resident surface handle that was reset."""
 
 
-def _clear_pincer_tmp() -> None:
-    global _pincer_eff_tmp, _pincer_grt_tmp, _pincer_mm_tmp, _pincer_spans_tmp, _dummy_dev_i32_2d
-    _pincer_eff_tmp = _pincer_grt_tmp = _pincer_mm_tmp = _pincer_spans_tmp = _dummy_dev_i32_2d = None
-
-
-def _get_dummy_dev_i32_2d() -> Any:
-    global _dummy_dev_i32_2d
-    if _dummy_dev_i32_2d is None:
-        _dummy_dev_i32_2d = ti.ndarray(dtype=ti.i32, shape=(1, 1))
-    return _dummy_dev_i32_2d
-
-
-register_reset_hook(_clear_pincer_tmp)
-
-
 def _as_c_f32(arr: np.ndarray) -> np.ndarray:
-    return arr if (arr.dtype == np.float32 and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=np.float32)
+    return np.ascontiguousarray(arr, dtype=np.float32)
 
 
 def _as_c_i32(arr: np.ndarray) -> np.ndarray:
-    return arr if (arr.dtype == np.int32 and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=np.int32)
+    return np.ascontiguousarray(arr, dtype=np.int32)
 
 
-def _ensure_pincer_tmp_surfaces(n_u: int) -> tuple[Any, Any, Any]:
-    global _pincer_eff_tmp, _pincer_grt_tmp, _pincer_mm_tmp
-    need = max(1, n_u)
-    if _pincer_eff_tmp is None or _pincer_eff_tmp.shape[0] < need:
-        cap = max(need, 4096 if _pincer_eff_tmp is None else (_pincer_eff_tmp.shape[0] * 3) // 2)
-        _pincer_eff_tmp = ti.ndarray(dtype=ti.f32, shape=(cap, 4))
-        _pincer_grt_tmp = ti.ndarray(dtype=ti.f32, shape=(cap, 4))
-        _pincer_mm_tmp = ti.ndarray(dtype=ti.i32, shape=(cap, 4))
-    return _pincer_eff_tmp, _pincer_grt_tmp, _pincer_mm_tmp
-
-
-def _ensure_pincer_tmp_spans(n_u: int, n_cm: int) -> Any:
-    global _pincer_spans_tmp
-    need_u = max(1, n_u)
-    need_c = max(41, n_cm)
-    if _pincer_spans_tmp is None or _pincer_spans_tmp.shape[0] < need_u or _pincer_spans_tmp.shape[1] < need_c:
-        cap_u = max(need_u, 4096 if _pincer_spans_tmp is None else (_pincer_spans_tmp.shape[0] * 3) // 2)
-        cap_c = max(need_c, _pincer_spans_tmp.shape[1] if _pincer_spans_tmp is not None else 41)
-        _pincer_spans_tmp = ti.ndarray(dtype=ti.i32, shape=(cap_u, cap_c))
-    return _pincer_spans_tmp
-
-
-def _prepare_eval_device(
-    inputs: SearchInputs, payload: Any, *, slot: int = 0
-) -> tuple[Any, Any, tuple[Any], tuple[Any, Any, Any]]:
+def _prepare_eval_device(inputs: SearchInputs, payload: Any, slot: int) -> None:
     device.ensure_ready()
     if payload is not None:
-        tl_bufs = device.upload_timeline(inputs.timed_song.timeline_key, payload, slot=slot)
-    else:
-        tl_bufs = device.timeline_buffers(slot)
-    items_buf = device.upload_items(
-        inputs.item_stats,
-        inputs.slot_start,
-        inputs.slot_count,
-        inputs.base_fixed_stats_arr,
-        token=inputs.pool_token,
-        slot=slot,
-    )
-    shortlist = device.upload_shortlist(inputs.ftff_shortlist, token=inputs.shortlist_token, slot=slot)
-    return gpu_color_flags(inputs.color_flags), items_buf, shortlist, tl_bufs
+        device.upload_timeline(inputs.timed_song.timeline_key, payload, slot=slot)
+    device.upload_items(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr,
+                        token=inputs.pool_token, slot=slot)
+    device.upload_shortlist(inputs.ftff_shortlist, token=inputs.shortlist_token, slot=slot)
 
 
-def _eval_genomes_on_slot(
-    slot: int,
-    flags: Any,
-    items_buf: Any,
-    shortlist: tuple[Any],
-    tl_bufs: tuple[Any, Any, Any],
-    genomes: np.ndarray,
-    check: Callable[[str], None],
-    min_floor: int,
-    on_submitted: Callable[[], None] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+def _resident_args(slot: int, color_flags: dict[str, int]) -> tuple:
+    return (gpu_color_flags(color_flags), device.items_buffer(slot), *device.shortlist_buffers(slot),
+            *device.timeline_buffers(slot))
+
+
+def eval_genomes_resident(slot, color_flags, genomes, min_floor, abort_requested, on_submitted=None):
+    if abort_requested():
+        raise RuntimeError("GpuExecutor aborted: before genome evaluation")
+    args = _resident_args(slot, color_flags)
     n = genomes.shape[0]
     out = np.empty((n, 14), dtype=np.int32)
     for off in range(0, n, _BATCH_GENOMES):
-        check(f"before genome batch {off}")
+        if off and abort_requested():
+            raise RuntimeError(f"GpuExecutor aborted: before genome batch {off}")
         m = min(_BATCH_GENOMES, n - off)
         sub = _as_c_i32(genomes[off : off + m])
         if on_submitted is None or off > 0:
             base_eval_kernels.evaluate_kernel(
-                slot, m, flags, items_buf, *shortlist, *tl_bufs, min_floor, transfer=(sub, out[off : off + m]),
+                slot, m, *args, min_floor, transfer=(sub, out[off : off + m]),
             )
         else:
             upload_kernels.load_population_kernel(sub, m)
-            base_eval_kernels.evaluate_kernel(slot, m, flags, items_buf, *shortlist, *tl_bufs, min_floor)
+            base_eval_kernels.evaluate_kernel(slot, m, *args, min_floor)
             on_submitted()
             base_eval_kernels.read_evaluated_kernel(m, out[off : off + m])
-    return out[:, :7], out[:, 7:14]
+    # Keep the readback contiguous for protocol 5 until it reaches the caller.
+    return out
 
 
-def _eval_genomes(
-    inputs: SearchInputs,
-    genomes: np.ndarray,
-    payload: Any,
-    check: Callable[[str], None],
-    min_floor: int,
-    on_submitted: Callable[[], None] | None = None,
-    *,
-    slot: int = 0,
-) -> tuple[np.ndarray, np.ndarray]:
-    flags, items_buf, shortlist, tl_bufs = _prepare_eval_device(inputs, payload, slot=slot)
-    return _eval_genomes_on_slot(slot, flags, items_buf, shortlist, tl_bufs, genomes, check, min_floor, on_submitted)
-
-
-def eval_genomes_resident(
-    slot: int,
-    color_flags: dict[str, int],
-    genomes: np.ndarray,
-    min_floor: int,
-    abort_requested: Callable[[], bool],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate `(N, 9)` genomes using `slot`'s already-uploaded timeline, item stats, and shortlist."""
-    def check(where: str) -> None:
-        if abort_requested():
-            raise RuntimeError(f"GpuExecutor aborted: {where}")
-
-    flags = gpu_color_flags(color_flags)
-    return _eval_genomes_on_slot(
-        slot, flags, device.items_buffer(slot), device.shortlist_buffers(slot),
-        device.timeline_buffers(slot), genomes, check, min_floor,
-    )
-
-
-def _eval_seed_and_polish_on_slot(
-    slot: int,
-    flags: Any,
-    items_buf: Any,
-    shortlist: tuple[Any],
-    tl_bufs: tuple[Any, Any, Any],
-    slot_count: np.ndarray,
-    centers: np.ndarray,
-    check: Callable[[str], None],
-    waves: tuple[int, int, int],
-    on_submitted: Callable[[], None] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    check("before seed_and_polish")
+def eval_seed_and_polish_resident(slot, color_flags, slot_count, centers, waves, abort_requested, on_submitted=None):
+    if abort_requested():
+        raise RuntimeError("GpuExecutor aborted: before seed_and_polish")
+    args = _resident_args(slot, color_flags)
     n_expand, n_pol2, n_pol3 = waves
     c_arr = _as_c_i32(centers[:MAX_SWAP_CENTERS])
     n_c = c_arr.shape[0]
@@ -219,13 +122,13 @@ def _eval_seed_and_polish_on_slot(
     n3_bound = min(MAX_GENOMES, n2_bound + eff_pol3 * hood_per)
     # Queue all 3 waves asynchronously on device; each wave evaluates only its newly expanded range (`n_genomes = -1`).
     polish_kernels.seed_init_expand_kernel(slot, c_arr, n_c, eff_exp, n1_bound, n3_bound)
-    base_eval_kernels.evaluate_kernel(slot, -1, flags, items_buf, *shortlist, *tl_bufs, 0)
+    base_eval_kernels.evaluate_kernel(slot, -1, *args, 0)
     if eff_pol2 > 0:
         polish_kernels.seed_pick_expand_kernel(slot, eff_pol2, n2_bound)
-        base_eval_kernels.evaluate_kernel(slot, -1, flags, items_buf, *shortlist, *tl_bufs, 0)
+        base_eval_kernels.evaluate_kernel(slot, -1, *args, 0)
     if eff_pol3 > 0:
         polish_kernels.seed_pick_expand_kernel(slot, eff_pol3, n3_bound)
-        base_eval_kernels.evaluate_kernel(slot, -1, flags, items_buf, *shortlist, *tl_bufs, 0)
+        base_eval_kernels.evaluate_kernel(slot, -1, *args, 0)
     if on_submitted is not None:
         on_submitted()
     g_out = np.empty((n3_bound, MAX_SLOTS), dtype=np.int32)
@@ -233,64 +136,17 @@ def _eval_seed_and_polish_on_slot(
     cnt_out = np.empty(1, dtype=np.int32)
     polish_kernels.read_seed_polish_kernel(n3_bound, g_out, e_out, cnt_out)
     used = min(n3_bound, int(cnt_out[0]))
-    return g_out[:used], e_out[:used, :7], e_out[:used, 7:14]
+    return g_out[:used], e_out[:used]
 
 
-def _eval_seed_and_polish(
-    inputs: SearchInputs,
-    centers: np.ndarray,
-    payload: Any,
-    check: Callable[[str], None],
-    waves: tuple[int, int, int],
-    on_submitted: Callable[[], None] | None = None,
-    *,
-    slot: int = 0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    flags, items_buf, shortlist, tl_bufs = _prepare_eval_device(inputs, payload, slot=slot)
-    return _eval_seed_and_polish_on_slot(
-        slot, flags, items_buf, shortlist, tl_bufs, inputs.slot_count, centers, check, waves, on_submitted,
-    )
-
-
-def eval_seed_and_polish_resident(
-    slot: int,
-    color_flags: dict[str, int],
-    slot_count: np.ndarray,
-    centers: np.ndarray,
-    waves: tuple[int, int, int],
-    abort_requested: Callable[[], bool],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Fused 3-wave primal seeding using `slot`'s already-uploaded song tables."""
-    def check(where: str) -> None:
-        if abort_requested():
-            raise RuntimeError(f"GpuExecutor aborted: {where}")
-
-    flags = gpu_color_flags(color_flags)
-    return _eval_seed_and_polish_on_slot(
-        slot, flags, device.items_buffer(slot), device.shortlist_buffers(slot),
-        device.timeline_buffers(slot), slot_count, centers, check, waves,
-    )
-
-
-def _run_with_timeline(
-    inputs: SearchInputs,
-    abort_requested: Callable[[], bool],
-    run_fn: Callable[[Any, Callable[[str], None]], Any],
-    *,
-    slot: int = 0,
-    payload: Any = None,
-) -> Any:
-    def check(where: str) -> None:
-        if abort_requested():
-            raise RuntimeError(f"GpuExecutor aborted: {where}")
-
-    timeline_key = None if inputs.timed_song is None else inputs.timed_song.timeline_key
-
+def _run_with_timeline(inputs, slot, payload, run_fn):
+    """Re-establish all resident inputs after a device reset, before retrying the operation."""
     def run():
-        nonlocal payload
-        if timeline_key is None or not device.has_timeline(timeline_key, slot=slot):
-            payload = payload or build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
-        return run_fn(payload, check)
+        current = payload
+        if current is None and not device.has_timeline(inputs.timed_song.timeline_key, slot=slot):
+            current = build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload
+        _prepare_eval_device(inputs, current, slot)
+        return run_fn()
 
     return device.with_vulkan_retry(run)
 
@@ -310,10 +166,7 @@ def eval_base_then_fg_raw(
         if abort_requested():
             raise RuntimeError(f"GpuExecutor aborted: {where}")
 
-    flags = gpu_color_flags(color_flags)
-    items_buf = device.items_buffer(slot)
-    shortlist = device.shortlist_buffers(slot)
-    tl_bufs = device.timeline_buffers(slot)
+    args = _resident_args(slot, color_flags)
     buffers = fg_slot_buffers(slot)
     step = min(_BATCH_GENOMES, fields.FG_MAX_BATCH)
     packed = np.empty((len(genomes), 22), dtype=np.int32)
@@ -321,7 +174,7 @@ def eval_base_then_fg_raw(
         check("before fused Base and FG")
         batch = _as_c_i32(genomes[offset : offset + step])
         upload_kernels.load_population_kernel(batch, len(batch))
-        base_eval_kernels.evaluate_kernel(slot, len(batch), flags, items_buf, *shortlist, *tl_bufs, 0)
+        base_eval_kernels.evaluate_kernel(slot, len(batch), *args, 0)
         check("before fg_score_chunk")
         fg_scoring.score_into(
             packed[offset : offset + step], fields.GEM_BUDGET, color_flags,
@@ -343,28 +196,18 @@ def eval_base_then_fg(
     """Keep Base stats and floors on the device through FG and download both sets of winners together."""
     from .fg_upload import upload_fg_bundle
 
-    def run(tl_payload, check):
-        flags, items_buf, shortlist, tl_bufs = _prepare_eval_device(inputs, tl_payload, slot=slot)
-        n_notes = inputs.timed_song.chart.total_notes
-        buffers = upload_fg_bundle(bundle, min(n_notes, 100), max(0, n_notes - 100), slot=slot)
+    def run():
         chart = inputs.timed_song.chart
-        step = min(_BATCH_GENOMES, fields.FG_MAX_BATCH)
-        packed = np.empty((len(genomes), 22), dtype=np.int32)
-        for offset in range(0, len(genomes), step):
-            check("before fused Base and FG")
-            batch = _as_c_i32(genomes[offset : offset + step])
-            upload_kernels.load_population_kernel(batch, len(batch))
-            base_eval_kernels.evaluate_kernel(slot, len(batch), flags, items_buf, *shortlist, *tl_bufs, 0)
-            check("before fg_score_chunk")
-            fg_scoring.score_into(
-                packed[offset : offset + step], fields.GEM_BUDGET, inputs.color_flags,
-                int(chart.primary == chart.secondary), buffers, min_floor=min_floor, slot=slot,
-            )
+        n_notes = chart.total_notes
+        upload_fg_bundle(bundle, min(n_notes, 100), max(0, n_notes - 100), slot=slot)
+        packed = eval_base_then_fg_raw(
+            slot, inputs.color_flags, int(chart.primary == chart.secondary), genomes, min_floor, abort_requested,
+        )
         base, stats = packed[:, 8:15], packed[:, 15:]
         floors = np.maximum(min_floor, base[:, 0] + 1)
         return base, stats, fg_scoring.decode_winners(bundle, packed[:, :8], stats, floors)
 
-    return _run_with_timeline(inputs, abort_requested, run, slot=slot, payload=payload)
+    return _run_with_timeline(inputs, slot, payload, run)
 
 
 def eval_genomes(
@@ -378,17 +221,11 @@ def eval_genomes(
     payload: Any = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact GPU evaluation of arbitrary `(N, 9)` genomes; returns `(results (N, 7), base_stats (N, 7))`."""
-    if slot == 0:
-        return _run_with_timeline(
-            inputs, abort_requested,
-            lambda tl_payload, check: _eval_genomes(inputs, genomes, tl_payload, check, min_floor, on_submitted),
-            slot=0, payload=payload,
-        )
-    return _run_with_timeline(
-        inputs, abort_requested,
-        lambda tl_payload, check: _eval_genomes(inputs, genomes, tl_payload, check, min_floor, on_submitted, slot=slot),
-        slot=slot, payload=payload,
+    packed = _run_with_timeline(
+        inputs, slot, payload,
+        lambda: eval_genomes_resident(slot, inputs.color_flags, genomes, min_floor, abort_requested, on_submitted),
     )
+    return packed[:, :7], packed[:, 7:]
 
 
 def eval_seed_and_polish(
@@ -405,36 +242,19 @@ def eval_seed_and_polish(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fused GPU 3-wave primal seeding: evaluates `centers` + 1-swap neighbors, then 1-swap polishes top distinct-stat
     winners across waves 2 and 3 in one device submission; returns `(genomes, results, base_stats)`."""
-    return _run_with_timeline(
-        inputs, abort_requested,
-        lambda tl_payload, check: _eval_seed_and_polish(
-            inputs, centers, tl_payload, check, (n_expand, n_polish, n_polish3), on_submitted, slot=slot,
+    genomes, packed = _run_with_timeline(
+        inputs, slot, payload,
+        lambda: eval_seed_and_polish_resident(
+            slot, inputs.color_flags, inputs.slot_count, centers, (n_expand, n_polish, n_polish3),
+            abort_requested, on_submitted,
         ),
-        slot=slot, payload=payload,
     )
+    return genomes, packed[:, :7], packed[:, 7:]
 
 
 def _decode_voronoi_slacks(arr: np.ndarray) -> np.ndarray:
     out = np.where(arr > VORONOI_NEG_INF // 2, arr.astype(np.float64) / VORONOI_SLACK_SCALE, -1.0e18)
     return np.where(arr >= VORONOI_POS_INF - 1_000_000, 1.0e18, out)
-
-
-def _read_voronoi_tables(n_j: int, do_sub: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int], tuple | None]:
-    sl_i = np.empty((n_j, n_j), dtype=np.int32)
-    wpt = np.empty((n_j, 3), dtype=np.int32)
-    cp = np.empty((n_j, 5), dtype=np.int32)
-    bx = np.empty(4, dtype=np.int32)
-    if do_sub:
-        tot_b = n_j * VORONOI_SUB_BINS
-        b_sl_i = np.empty((tot_b, n_j), dtype=np.int32)
-        b_cp = np.empty((tot_b, 5), dtype=np.int32)
-        b_mn = np.empty((tot_b, 4), dtype=np.int32)
-        voronoi_kernels.read_voronoi_kernel(ti.Vector([n_j, 1]), sl_i, wpt, cp, bx, b_sl_i, b_cp, b_mn)
-        subs = (_decode_voronoi_slacks(b_sl_i), b_cp, b_mn)
-    else:
-        voronoi_kernels.read_voronoi_kernel(ti.Vector([n_j, 0]), sl_i, wpt, cp, bx, _DUMMY_I32_2D, _DUMMY_I32_2D, _DUMMY_I32_2D)
-        subs = None
-    return _decode_voronoi_slacks(sl_i), wpt, cp, (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3])), subs
 
 
 def voronoi_scan(
@@ -463,52 +283,38 @@ def voronoi_scan(
 
     def run():
         device.ensure_ready()
-        assert surfaces is not None
-        if 0 < n_u <= MAX_VORONOI_SURFACES:
-            rel_c = _as_c_f32(relief[:n_u])
-            eff_c = _as_c_f32(surfaces[0][:n_u])
-            mm_c = _as_c_i32(surfaces[1][:n_u])
-            spec = voronoi_kernels.VoronoiScanSpec(
-                n_u=n_u, u_offset=0, surf_offset=0, n_j=n_j,
-                min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
-                threshold=float(threshold), do_sub=do_sub_i,
-                cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
-            )
-            sl_i = np.empty((n_j, n_j), dtype=np.int32)
-            wpt = np.empty((n_j, 3), dtype=np.int32)
-            cp = np.empty((n_j, 5), dtype=np.int32)
-            bx = np.empty(4, dtype=np.int32)
-            if do_sub:
-                tot_b = n_j * VORONOI_SUB_BINS
-                b_sl_i = np.empty((tot_b, n_j), dtype=np.int32)
-                b_cp = np.empty((tot_b, 5), dtype=np.int32)
-                b_mn = np.empty((tot_b, 4), dtype=np.int32)
-                voronoi_kernels.voronoi_scan_fused_kernel(
-                    spec, vertex_rows, eff_c, mm_c, rel_c, sl_i, wpt, cp, bx, b_sl_i, b_cp, b_mn,
-                )
-                subs = (_decode_voronoi_slacks(b_sl_i), b_cp, b_mn)
-            else:
-                voronoi_kernels.voronoi_scan_fused_kernel(
-                    spec, vertex_rows, eff_c, mm_c, rel_c, sl_i, wpt, cp, bx, _DUMMY_I32_2D, _DUMMY_I32_2D, _DUMMY_I32_2D,
-                )
-                subs = None
-            return _decode_voronoi_slacks(sl_i), wpt, cp, (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3])), subs
-        voronoi_kernels.voronoi_reset_kernel(n_j, do_sub_i, vertex_rows)
+        sl_i = np.empty((n_j, n_j), dtype=np.int32)
+        wpt = np.empty((n_j, 3), dtype=np.int32)
+        cp = np.empty((n_j, 5), dtype=np.int32)
+        bx = np.empty(4, dtype=np.int32)
+        bins = n_j * VORONOI_SUB_BINS
+        b_sl, b_cp, b_mn = (
+            np.empty((bins, cols), dtype=np.int32) if do_sub else _DUMMY_I32_2D for cols in (n_j, 5, 4)
+        )
+        outputs = sl_i, wpt, cp, bx, b_sl, b_cp, b_mn
+        fused = 0 < n_u <= MAX_VORONOI_SURFACES
+        if not fused:
+            voronoi_kernels.voronoi_reset_kernel(n_j, do_sub_i, vertex_rows)
         for off in range(0, n_u, MAX_VORONOI_SURFACES):
-            if abort_requested():
+            if not fused and abort_requested():
                 raise RuntimeError(f"GpuExecutor aborted: voronoi_scan chunk {off}")
             cnt = min(MAX_VORONOI_SURFACES, n_u - off)
-            rel_c = _as_c_f32(relief[off : off + cnt])
-            eff_c = _as_c_f32(surfaces[0][off : off + cnt])
-            mm_c = _as_c_i32(surfaces[1][off : off + cnt])
+            chunk = slice(off, off + cnt)
+            data = _as_c_f32(surfaces[0][chunk]), _as_c_i32(surfaces[1][chunk]), _as_c_f32(relief[chunk])
             spec = voronoi_kernels.VoronoiScanSpec(
                 n_u=cnt, u_offset=off, surf_offset=0, n_j=n_j,
                 min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
                 threshold=float(threshold), do_sub=do_sub_i,
                 cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
             )
-            voronoi_kernels.voronoi_scan_chunk_kernel(spec, eff_c, mm_c, rel_c)
-        return _read_voronoi_tables(n_j, do_sub)
+            if fused:
+                voronoi_kernels.voronoi_scan_fused_kernel(spec, vertex_rows, *data, *outputs)
+            else:
+                voronoi_kernels.voronoi_scan_chunk_kernel(spec, *data)
+        if not fused:
+            voronoi_kernels.read_voronoi_kernel(ti.Vector([n_j, do_sub_i]), *outputs)
+        subs = (_decode_voronoi_slacks(b_sl), b_cp, b_mn) if do_sub else None
+        return _decode_voronoi_slacks(sl_i), wpt, cp, tuple(map(int, bx)), subs
 
     return device.with_vulkan_retry(run)
 
@@ -525,8 +331,6 @@ def voronoi_pincer_scan(
     surfaces = request.surfaces
     dual = request.dual
     lams, mus = dual.lams, dual.mus
-    v_elem, v_free = dual.element_caps, dual.free_caps
-    cost_e, cost_f = dual.element_cost, dual.free_cost
     min_cm, max_cm, min_fm, max_fm = request.box
     threshold, c_pp, margin = request.threshold, request.c_pp, request.margin
     min_ft, min_ff = request.min_ft, request.min_ff
@@ -554,27 +358,24 @@ def voronoi_pincer_scan(
             raise ValueError("Pincer row spans require a matching coarse cut grid")
     cm_step = max(1, (max_cm - min_cm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
     fm_step = max(1, (max_fm - min_fm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
-    lams32 = _as_c_f32(lams)
-    mus32 = _as_c_f32(mus)
-    ve32 = _as_c_f32(v_elem)
-    vf32 = _as_c_f32(v_free)
-    ce32 = _as_c_f32(cost_e)
-    cf32 = _as_c_f32(cost_f)
+    dual_flat = np.concatenate([a.ravel() for a in (
+        lams, mus, dual.element_caps, dual.free_caps, dual.element_cost, dual.free_cost,
+    )], dtype=np.float32)
 
     def run():
-        global _pincer_eff_tmp, _pincer_grt_tmp, _pincer_mm_tmp, _pincer_spans_tmp
         device.ensure_ready()
+        scratch = device.pincer_scratch
         device.ensure_pincer_base_dp(tl_key, tl_payload, slot=slot)
         st = device.slot_state(slot)
         # Use device buffers consistently to avoid compiling separate host-array variants.
         eff_dev = grt_dev = mm_dev = None
         if n_u > 0:
-            if request.surface_id != 0 and st.pincer_surf_id == request.surface_id and st.pincer_eff is not None and st.pincer_n_u == n_u:
-                eff_dev, grt_dev, mm_dev = st.pincer_eff, st.pincer_grt, st.pincer_mm
+            if request.surface_id != 0 and st.pincer_surf_id == request.surface_id and st.pincer_surfaces is not None and st.pincer_n_u == n_u:
+                eff_dev, grt_dev, mm_dev = st.pincer_surfaces
             elif surfaces is None:
                 raise ResidentSurfaceMissError(f"Pincer surface {request.surface_id} not resident in slot {slot}")
             else:
-                eff_dev, grt_dev, mm_dev = device.ensure_pincer_surface_buffers(slot, n_u)
+                eff_dev, grt_dev, mm_dev = device.ensure_pincer_surface_buffers(st, n_u)
                 pincer_kernels.upload_pincer_surfaces_kernel(
                     n_u, _as_c_f32(surfaces[0]), _as_c_f32(surfaces[1]), _as_c_i32(surfaces[2]),
                     eff_dev, grt_dev, mm_dev,
@@ -582,33 +383,22 @@ def voronoi_pincer_scan(
                 st.pincer_surf_id = request.surface_id
                 st.pincer_n_u = n_u
                 st.pincer_spans_id = 0
-        spans_dev = None
         host_spans = row_spans is not None and not use_gpu_spans and n_u > 0
+        track_rows_i = int(n_u > 0 and (use_gpu_spans or host_spans))
         init_spans_val = -1
-        if use_gpu_spans and n_u > 0:
-            spans_dev = device.ensure_pincer_spans_buffer(slot, n_u, n_cm_coarse)
-            if (
-                request.gpu_spans_mode == 1
-                or st.pincer_spans_id != request.surface_id
-                or st.pincer_spans_stride != stride_i
-                or st.pincer_spans_ncm != n_cm_coarse
-            ):
+        # With tracking off, the kernel never reads the spans argument.
+        spans_arg = mm_dev
+        if track_rows_i:
+            spans_arg = device.ensure_pincer_spans_buffer(st, n_u, n_cm_coarse)
+            if host_spans:
+                pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, _as_c_i32(row_spans), spans_arg)
+                st.pincer_spans_id = 0
+            elif (request.gpu_spans_mode == 1 or st.pincer_spans_id != request.surface_id
+                  or st.pincer_spans_stride != stride_i or st.pincer_spans_ncm != n_cm_coarse):
                 init_spans_val = (min_fm << 8) | max_fm
                 st.pincer_spans_id = request.surface_id
                 st.pincer_spans_stride = stride_i
                 st.pincer_spans_ncm = n_cm_coarse
-            track_rows_i = 1
-            spans_arg = spans_dev
-        elif host_spans:
-            assert row_spans is not None
-            spans_dev = device.ensure_pincer_spans_buffer(slot, n_u, n_cm_coarse)
-            pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, _as_c_i32(row_spans), spans_dev)
-            st.pincer_spans_id = 0
-            track_rows_i = 1
-            spans_arg = spans_dev
-        else:
-            track_rows_i = 0
-            spans_arg = _get_dummy_dev_i32_2d()
 
         sl_i = np.empty((n_j, n_j), dtype=np.int32)
         v_meta = np.empty((n_j, 14), dtype=np.int32)
@@ -626,18 +416,9 @@ def voronoi_pincer_scan(
             timing[:, 0] = post
         alive = np.empty(n_u, dtype=np.int32) if want_alive else None
 
-        if 0 < n_u <= MAX_PINCER_SURFACES and not host_spans:
-            do_compact = 1 if (request.surface_id != 0 and request.next_surface_id != 0 and want_alive) else 0
-            if do_compact:
-                eff_tmp, grt_tmp, mm_tmp = _ensure_pincer_tmp_surfaces(n_u)
-                s_tmp = _ensure_pincer_tmp_spans(n_u, n_cm_coarse) if use_gpu_spans else _get_dummy_dev_i32_2d()
-            else:
-                eff_tmp, grt_tmp, mm_tmp = eff_dev, grt_dev, mm_dev
-                s_tmp = spans_arg
-            dual_flat = np.concatenate((lams32.ravel(), mus32.ravel(), ve32.ravel(), vf32.ravel(), ce32.ravel(), cf32.ravel()))
-            bx = np.empty(8, dtype=np.int32)
-            spec = voronoi_kernels.VoronoiPincerSpec(
-                track_rows=track_rows_i, do_timing=int(do_timing), n_u=n_u, u_offset=0, surf_offset=0, n_j=n_j,
+        def scan_spec(off, count):
+            return voronoi_kernels.VoronoiPincerSpec(
+                track_rows=track_rows_i, do_timing=int(do_timing), n_u=count, u_offset=off, surf_offset=off, n_j=n_j,
                 min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
                 min_ft=min_ft, min_ff=min_ff,
                 threshold=float(threshold), c_pp=float(c_pp), margin=float(margin),
@@ -646,104 +427,75 @@ def voronoi_pincer_scan(
                 do_sub=do_sub_i, need_pre=need_pre_i, stride=stride_i,
                 cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
             )
-            fuse_alive = n_u if alive is not None else 0
-            tail_alive = alive if alive is not None else _DUMMY_I32_1D
+
+        bx = np.empty(8, dtype=np.int32)
+        do_compact = bool(request.surface_id and request.next_surface_id and want_alive and n_u)
+        if do_compact:
+            eff_tmp, grt_tmp, mm_tmp = device.ensure_pincer_surface_buffers(scratch, n_u)
+            s_tmp = device.ensure_pincer_spans_buffer(scratch, n_u, n_cm_coarse) if use_gpu_spans else mm_tmp
+        else:
+            eff_tmp, grt_tmp, mm_tmp, s_tmp = eff_dev, grt_dev, mm_dev, spans_arg
+        if 0 < n_u <= MAX_PINCER_SURFACES:
+            spec = scan_spec(0, n_u)
+            fuse_alive = n_u if want_alive else 0
+            tail_alive = alive if want_alive else _DUMMY_I32_1D
             pincer_kernels.pincer_scan_fused_kernel(
                 spec,
-                ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing), init_spans_val, do_compact, n_cm_coarse, 1 if use_gpu_spans else 0]),
+                ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing), init_spans_val, int(do_compact), n_cm_coarse, int(use_gpu_spans)]),
                 dual_flat, spans_arg, eff_dev, grt_dev, mm_dev, eff_tmp, grt_tmp, mm_tmp, s_tmp,
                 sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing,
             )
-            narrower = (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3]))
-            alive_bool = (alive != 0) if alive is not None else None
-            if do_compact:
-                n_alive, did_surf, did_spans, new_n_cm = int(bx[4]), int(bx[5]), int(bx[6]), int(bx[7])
-                if narrower[0] <= narrower[1] and n_alive > 0:
-                    if did_surf:
-                        st.pincer_eff, _pincer_eff_tmp = eff_tmp, eff_dev
-                        st.pincer_grt, _pincer_grt_tmp = grt_tmp, grt_dev
-                        st.pincer_mm, _pincer_mm_tmp = mm_tmp, mm_dev
-                    if did_spans:
-                        st.pincer_spans, _pincer_spans_tmp = s_tmp, spans_dev
-                    st.pincer_surf_id = request.next_surface_id
-                    st.pincer_n_u = n_alive
-                    if use_gpu_spans and spans_dev is not None:
-                        st.pincer_spans_id = request.next_surface_id
-                        st.pincer_spans_stride = stride_i
-                        st.pincer_spans_ncm = new_n_cm
-                    else:
-                        st.pincer_spans_id = 0
-                else:
-                    st.pincer_surf_id = 0
-                    st.pincer_spans_id = 0
         else:
-            if init_spans_val >= 0 and spans_dev is not None:
-                pincer_kernels.init_pincer_spans_kernel(n_u, n_cm_coarse, init_spans_val, spans_dev)
-            voronoi_kernels.pincer_prep_kernel(ti.Vector([n_j, do_sub_i, int(do_timing)]), lams32, mus32, ve32, vf32, ce32, cf32)
+            if init_spans_val >= 0 and spans_arg is not None:
+                pincer_kernels.init_pincer_spans_kernel(n_u, n_cm_coarse, init_spans_val, spans_arg)
+            pincer_kernels.pincer_prep_kernel(n_j, do_sub_i, int(do_timing), dual_flat, timing)
             last_off, last_cnt = 0, 0
             for off in range(0, n_u, MAX_PINCER_SURFACES):
                 if abort_requested():
                     raise RuntimeError(f"GpuExecutor aborted: voronoi_pincer_scan chunk {off}")
                 cnt = min(MAX_PINCER_SURFACES, n_u - off)
-                spec = voronoi_kernels.VoronoiPincerSpec(
-                    track_rows=track_rows_i, do_timing=int(do_timing), n_u=cnt, u_offset=off, surf_offset=off, n_j=n_j,
-                    min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
-                    min_ft=min_ft, min_ff=min_ff,
-                    threshold=float(threshold), c_pp=float(c_pp), margin=float(margin),
-                    w_ov_minus_ff=float(w_ov_m_ff), w_ov_minus_ft=float(w_ov_m_ft),
-                    w_ov_minus_ff_pos=float(max(0.0, w_ov_m_ff)), w_ov_minus_ft_pos=float(max(0.0, w_ov_m_ft)),
-                    do_sub=do_sub_i, need_pre=need_pre_i, stride=stride_i,
-                    cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
-                )
+                spec = scan_spec(off, cnt)
                 pincer_kernels.voronoi_pincer_chunk_kernel(spec, spans_arg, eff_dev, grt_dev, mm_dev)
                 last_off, last_cnt = off, cnt
                 if alive is not None and off + cnt < n_u:
                     voronoi_kernels.read_voronoi_alive_kernel(cnt, alive[off : off + cnt])
-            if host_spans:
-                assert row_spans is not None and spans_dev is not None
-                pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, spans_dev, row_spans)
-            bx = np.empty(4, dtype=np.int32)
             fuse_alive = last_cnt if (alive is not None and last_cnt > 0) else 0
             tail_alive = alive[last_off:] if alive is not None and fuse_alive else _DUMMY_I32_1D
             pincer_kernels.read_pincer_kernel(
                 ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing)]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing
             )
-            narrower = (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3]))
-            alive_bool = (alive != 0) if alive is not None else None
-            if request.surface_id != 0 and request.next_surface_id != 0 and alive_bool is not None and n_u > 0:
-                n_alive = int(np.count_nonzero(alive_bool))
-                if narrower[0] <= narrower[1] and n_alive > 0:
-                    do_surf = 1 if n_alive < n_u else 0
-                    lo_cm = (narrower[0] - min_cm) // stride_i if use_gpu_spans else 0
-                    hi_cm = (narrower[1] - min_cm) // stride_i + 1 if use_gpu_spans else 0
-                    new_n_cm = (hi_cm - lo_cm) if use_gpu_spans else 0
-                    do_spans = 1 if (use_gpu_spans and spans_dev is not None and (n_alive < n_u or lo_cm > 0 or new_n_cm != n_cm_coarse)) else 0
-                    if do_surf or do_spans:
-                        alive_idx = np.flatnonzero(alive_bool).astype(np.int32)
-                        eff_tmp, grt_tmp, mm_tmp = _ensure_pincer_tmp_surfaces(n_alive) if do_surf else (eff_dev, grt_dev, mm_dev)
-                        s_src = spans_dev if do_spans else _get_dummy_dev_i32_2d()
-                        s_tmp = _ensure_pincer_tmp_spans(n_alive, new_n_cm) if do_spans else _get_dummy_dev_i32_2d()
-                        pincer_kernels.compact_pincer_state_kernel(
-                            n_alive, do_surf, do_spans, lo_cm, new_n_cm, alive_idx,
-                            eff_dev, grt_dev, mm_dev, eff_tmp, grt_tmp, mm_tmp, s_src, s_tmp,
-                        )
-                        if do_surf:
-                            st.pincer_eff, _pincer_eff_tmp = eff_tmp, eff_dev
-                            st.pincer_grt, _pincer_grt_tmp = grt_tmp, grt_dev
-                            st.pincer_mm, _pincer_mm_tmp = mm_tmp, mm_dev
-                        if do_spans:
-                            st.pincer_spans, _pincer_spans_tmp = s_tmp, spans_dev
-                    st.pincer_surf_id = request.next_surface_id
-                    st.pincer_n_u = n_alive
-                    if use_gpu_spans and spans_dev is not None:
-                        st.pincer_spans_id = request.next_surface_id
-                        st.pincer_spans_stride = stride_i
-                        st.pincer_spans_ncm = new_n_cm
-                    else:
-                        st.pincer_spans_id = 0
-                else:
-                    st.pincer_surf_id = 0
-                    st.pincer_spans_id = 0
+            if do_compact:
+                alive_idx = np.flatnonzero(alive).astype(np.int32)
+                count = len(alive_idx)
+                lo = (int(bx[0]) - min_cm) // stride_i if use_gpu_spans else 0
+                width = (int(bx[1]) - min_cm) // stride_i + 1 - lo if use_gpu_spans else 0
+                move = count < n_u
+                shift = use_gpu_spans and (move or lo != 0 or width != n_cm_coarse)
+                if bx[0] <= bx[1] and count and (move or shift):
+                    pincer_kernels.compact_pincer_state_kernel(
+                        count, int(move), int(shift), lo, width, alive_idx,
+                        eff_dev, grt_dev, mm_dev, eff_tmp, grt_tmp, mm_tmp, spans_arg, s_tmp,
+                    )
+                bx[4:] = count, move, shift, width
+
+        if host_spans:
+            pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, spans_arg, row_spans)
+        narrower = tuple(map(int, bx[:4]))
+        alive_bool = alive != 0 if want_alive else None
+        if do_compact:
+            count, move, shift, width = map(int, bx[4:])
+            st.pincer_surf_id = st.pincer_spans_id = 0
+            if narrower[0] <= narrower[1] and count:
+                if move:
+                    st.pincer_surfaces, scratch.pincer_surfaces = scratch.pincer_surfaces, st.pincer_surfaces
+                if shift:
+                    st.pincer_spans, scratch.pincer_spans = scratch.pincer_spans, st.pincer_spans
+                st.pincer_surf_id = request.next_surface_id
+                st.pincer_n_u = count
+                if use_gpu_spans:
+                    st.pincer_spans_id = request.next_surface_id
+                    st.pincer_spans_stride = stride_i
+                    st.pincer_spans_ncm = width
         subs = None
         if do_sub:
             cells = _NO_TIMING_CELLS
@@ -811,7 +563,7 @@ def _warmup_song() -> TimedSong:
 
 
 def warmup() -> None:
-    """Warm up every production GPU kernel on a synthetic song so real solves skip kernel compilation."""
+    """Warm the common GPU path. Oversized multi-chunk scans compile on demand."""
     curves, song = stat_curves(), _warmup_song()
     device.ensure_ready()
     payload = build_timeline_payload(song, curves)
@@ -833,8 +585,8 @@ def warmup() -> None:
         ),
     )
     centers = np.asarray([[1, 1, 1, 1, 1, 1, 1, 2, 3]], dtype=np.int32)
-    _eval_seed_and_polish(inputs, centers, payload, lambda _w: None, (1, 1, 1))
-    _eval_genomes(inputs, centers, None, lambda _w: None, 1)
+    eval_seed_and_polish(inputs, centers, lambda: False, n_expand=1, n_polish=1, n_polish3=1, payload=payload)
+    eval_genomes(inputs, centers, lambda: False, min_floor=1)
     voronoi_scan(
         (np.ones((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.int32)),
         np.zeros((2, 2), dtype=np.float32),
@@ -865,14 +617,6 @@ def warmup() -> None:
         1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, False, True, 4, False,
         surface_id=3, next_surface_id=4, gpu_spans_mode=1,
     ), lambda: False)
-    # Trigger compact_pincer_state_kernel compilation explicitly (1 alive of 2).
-    st0 = device.slot_state(0)
-    eff_t, grt_t, mm_t = _ensure_pincer_tmp_surfaces(1)
-    sp_t = _ensure_pincer_tmp_spans(1, 3)
-    pincer_kernels.compact_pincer_state_kernel(
-        1, 1, 1, 0, 3, np.array([0], dtype=np.int32),
-        st0.pincer_eff, st0.pincer_grt, st0.pincer_mm, eff_t, grt_t, mm_t, st0.pincer_spans, sp_t,
-    )
     fg_bundle = _warmup_fg_bundle()
     eval_base_then_fg(inputs, centers, fg_bundle, 0, lambda: False, payload=payload)
     fg_scoring.eval_fg_batch(

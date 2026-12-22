@@ -547,6 +547,12 @@ def _pincer_prep_from_flat(n_j: ti.i32, do_sub: ti.i32, do_timing: ti.i32,
         fields.vor_min_cost_e[k] = mn_c
 
 
+@ti.kernel
+def pincer_prep_kernel(n_j: ti.i32, do_sub: ti.i32, do_timing: ti.i32,
+                       dual_flat: ti.types.ndarray(dtype=ti.f32, ndim=1), timing: _I32_ROWS):
+    _pincer_prep_from_flat(n_j, do_sub, do_timing, dual_flat, timing)
+
+
 @ti.func
 def _compact_pincer_on_device(
     spec: VoronoiPincerSpec,

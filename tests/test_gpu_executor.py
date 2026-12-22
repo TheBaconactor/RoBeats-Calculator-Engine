@@ -245,7 +245,7 @@ def test_starting_the_gpu_starts_the_executor(monkeypatch):
 
 
 def _inputs():
-    return types.SimpleNamespace(timed_song=None, curves=None)
+    return types.SimpleNamespace(timed_song=types.SimpleNamespace(timeline_key=("test",)), curves=None, color_flags={})
 
 
 @pytest.fixture
@@ -255,15 +255,15 @@ def eval_calls(monkeypatch):
 
     calls = types.SimpleNamespace(outcomes=[], runs=0, resets=[])
 
-    def run(_inputs, _genomes, _payload, check, _min_floor, _on_submitted):
+    def run(_slot, _flags, _genomes, _min_floor, abort_requested, _on_submitted):
         calls.runs += 1
-        check("in the test")
         outcome = calls.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
 
-    monkeypatch.setattr(exact_search, "_eval_genomes", run)
+    monkeypatch.setattr(exact_search, "_prepare_eval_device", lambda *_: None)
+    monkeypatch.setattr(exact_search, "eval_genomes_resident", run)
     monkeypatch.setattr(device, "hard_reset", calls.resets.append)
     monkeypatch.setattr(exact_search, "build_or_load_timeline_frontier_payload", lambda _song, _curves: types.SimpleNamespace(payload=None))
     return calls
@@ -272,8 +272,13 @@ def eval_calls(monkeypatch):
 def test_a_vulkan_semaphore_failure_restarts_eval_on_a_fresh_runtime(eval_calls):
     from gear_optimizer.gpu.exact_search import eval_genomes
 
-    eval_calls.outcomes = [RuntimeError("RHI Error: failed to create semaphore"), ("res", "stats")]
-    assert eval_genomes(_inputs(), None, lambda: False) == ("res", "stats")
+    import numpy as np
+
+    packed = np.arange(14, dtype=np.int32).reshape(1, 14)
+    eval_calls.outcomes = [RuntimeError("RHI Error: failed to create semaphore"), packed]
+    result, stats = eval_genomes(_inputs(), None, lambda: False)
+    np.testing.assert_array_equal(result, packed[:, :7])
+    np.testing.assert_array_equal(stats, packed[:, 7:])
     assert eval_calls.runs == 2 and len(eval_calls.resets) == 1
 
 
@@ -290,7 +295,9 @@ def test_a_second_vulkan_failure_and_any_other_failure_reach_the_caller(eval_cal
     assert len(eval_calls.resets) == 1
 
 
-def test_an_abort_stops_eval_and_voronoi_scan(eval_calls):
+def test_an_abort_stops_eval_and_voronoi_scan(monkeypatch):
+    from gear_optimizer.gpu import exact_search
+    monkeypatch.setattr(exact_search, "_prepare_eval_device", lambda *_: None)
     import numpy as np
 
     from gear_optimizer.gpu.executor import is_stop_abort_exception
@@ -298,7 +305,7 @@ def test_an_abort_stops_eval_and_voronoi_scan(eval_calls):
     from gear_optimizer.gpu.exact_search import eval_genomes, voronoi_pincer_scan, voronoi_scan
 
     with pytest.raises(RuntimeError) as failure:
-        eval_genomes(_inputs(), None, lambda: True)
+        eval_genomes(_inputs(), None, lambda: True, payload=object())
     assert is_stop_abort_exception(failure.value)
 
     dummy = (np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.int32))

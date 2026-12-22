@@ -23,16 +23,11 @@ _fg_ext_eff_buf = None
 _fg_ext_grt_buf = None
 _fg_ext_mm_buf = None
 _fg_ext_idx_buf = None
-_dummy_dev_eff = None
-_dummy_dev_grt = None
-_dummy_dev_mm = None
 
 
 def _clear_extraction_buffers() -> None:
     global _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf
-    global _dummy_dev_eff, _dummy_dev_grt, _dummy_dev_mm
     _fg_ext_eff_buf = _fg_ext_grt_buf = _fg_ext_mm_buf = _fg_ext_idx_buf = None
-    _dummy_dev_eff = _dummy_dev_grt = _dummy_dev_mm = None
 
 
 register_reset_hook(_clear_extraction_buffers)
@@ -308,16 +303,6 @@ def extract_fg_pincer_kernel(
 
 
 @ti.kernel
-def read_fg_ext_meta_kernel(meta_out: _I32_1D):
-    for _ in range(1):
-        meta_out[0] = fields.fg_ext_count[0]
-        meta_out[1] = fields.vor_box[0]
-        meta_out[2] = fields.vor_box[1]
-        meta_out[3] = fields.vor_box[2]
-        meta_out[4] = fields.vor_box[3]
-
-
-@ti.kernel
 def read_fg_ext_surfaces_kernel(
     n_u: ti.i32,
     store_dev: ti.i32,
@@ -481,26 +466,17 @@ def extract_fg_pincer_gpu(
         eff_np = np.empty((n_ext, 4), dtype=np.float32)
         grt_np = np.empty((n_ext, 4), dtype=np.float32)
         mm_np = np.empty((n_ext, 4), dtype=np.int32)
-        if request.surface_id != 0:
-            eff_dev, grt_dev, mm_dev = device.ensure_pincer_surface_buffers(slot, n_ext)
-            read_fg_ext_surfaces_kernel(
-                n_ext, 1, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf,
-                eff_np, grt_np, mm_np, eff_dev, grt_dev, mm_dev,
-            )
+        # The kernel leaves its destination untouched for host-only reads.
+        src = _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf
+        dst = device.ensure_pincer_surface_buffers(device.slot_state(slot), n_ext) if request.surface_id else src
+        read_fg_ext_surfaces_kernel(
+            n_ext, int(bool(request.surface_id)), *src, _fg_ext_idx_buf, eff_np, grt_np, mm_np, *dst,
+        )
+        if request.surface_id:
             st = device.slot_state(slot)
             st.pincer_surf_id = request.surface_id
             st.pincer_n_u = n_ext
             st.pincer_spans_id = 0
-        else:
-            global _dummy_dev_eff, _dummy_dev_grt, _dummy_dev_mm
-            if _dummy_dev_eff is None:
-                _dummy_dev_eff = ti.ndarray(dtype=ti.f32, shape=(1, 4))
-                _dummy_dev_grt = ti.ndarray(dtype=ti.f32, shape=(1, 4))
-                _dummy_dev_mm = ti.ndarray(dtype=ti.i32, shape=(1, 4))
-            read_fg_ext_surfaces_kernel(
-                n_ext, 0, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, _fg_ext_idx_buf,
-                eff_np, grt_np, mm_np, _dummy_dev_eff, _dummy_dev_grt, _dummy_dev_mm,
-            )
         return eff_np, grt_np, mm_np, (int(meta[1]), int(meta[2]), int(meta[3]), int(meta[4]))
 
     return device.with_vulkan_retry(run)

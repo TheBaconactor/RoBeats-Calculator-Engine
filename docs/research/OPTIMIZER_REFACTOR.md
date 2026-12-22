@@ -113,7 +113,40 @@ The runtime package dropped from 32,388 to 32,311 Python lines, including commen
 
 ## Memory and throughput
 
-Automatic sizing still selects six GPU leases and ten CPU clients with 16 workers and this machine's memory budget. The starting version already included the lease sweep above. Both versions used the normal 35% memory guard, one OpenBLAS thread per process, prebuilt frontiers, warm compiled kernels and a fresh database for each run.
+### Distinct-song simplification audit
+
+Run `python -m tools.verify.distinct --workers 16` on the same catalog to check the sample and output digests.
+The local comparison used the same 256 titles, one chart and timing mode each, prebuilt frontiers and a fresh
+database per run. The benchmark measures 207 intervals between completions 33 and 240. All 22,440 row digests
+matched after excluding write timestamps and normalizing cross-song completion order.
+
+The table gives medians of three instrumented direct queue runs per version on Windows with 13 CPU workers
+and three GPU servers. CPU and memory measurements came from a separate process sampler.
+
+| Measurement | `91c0bd20` | Simplified |
+|---|---:|---:|
+| Sustained solves/s | 54.44 | 62.38 |
+| Full queue | 28.60 s | 20.82 s |
+| CPU per solve including startup | 581.54 ms | 488.65 ms |
+| CPU per solve during sustained window | 127.42 ms | 133.23 ms |
+| Peak summed working sets | 4,221.8 MiB | 4,090.6 MiB |
+| Peak private commit | 7.98 GiB | 7.96 GiB |
+| Peak dedicated VRAM | 971.2 MiB | 971.2 MiB |
+
+CPU placement matters. GPU servers now request the CLI's performance-core policy directly on Windows hybrid CPUs,
+including above-normal process priority. In a separate control with this policy applied to both versions before
+server startup, the baseline reached 71.21 solves/s and the simplified code reached 67.35. System load varied.
+The direct queue gain does not establish a speedup for an already pinned CLI.
+
+The queue now takes constant auxiliary space for pending task indices. The previous scheduler indexed repeats
+in linear space. Array transport still scales linearly with payload bytes. Protocol 5 carries array metadata
+and uses a 3 MiB shared arena per worker for bulk transfers. Larger buffers travel inline. Single and multi-chunk
+scans share preparation and result handling. The uncommon multi-chunk kernels compile on first use.
+Profiles recorded 3,023 search requests in each version. Request counts do not measure GPU cycles or energy.
+
+### Historical repeated-chart measurements
+
+At the time of the following measurements, automatic sizing selected six GPU leases and ten CPU clients with 16 workers and this machine's memory budget. The starting version already included the lease sweep above. Both versions used the normal 35% memory guard, one OpenBLAS thread per process, prebuilt frontiers, warm compiled kernels and a fresh database for each run.
 
 ### Six leases before and after
 
