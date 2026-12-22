@@ -72,6 +72,7 @@ def extract_fg_pincer_kernel(
     eff_out: _F32_2D,
     grt_out: _F32_2D,
     mm_out: _I32_2D,
+    meta_out: _I32_1D,
 ):
     """GPU parallel FG Pincer surface extraction: exact post-gem reachability DP, per-cell dual screening,
     16x16 tile dual + k=0 Base dominance, and tightened surviving CM/FM bounding box."""
@@ -298,6 +299,12 @@ def extract_fg_pincer_kernel(
                 ti.atomic_min(fields.vor_box[2], loc_f0)
             if loc_f1 > fields.vor_box[3]:
                 ti.atomic_max(fields.vor_box[3], loc_f1)
+    for _ in range(1):
+        meta_out[0] = fields.fg_ext_count[0]
+        meta_out[1] = fields.vor_box[0]
+        meta_out[2] = fields.vor_box[1]
+        meta_out[3] = fields.vor_box[2]
+        meta_out[4] = fields.vor_box[3]
 
 
 @ti.kernel
@@ -457,11 +464,10 @@ def extract_fg_pincer_gpu(
                 min_ft=min_ft, max_ft=max_ft, min_ff=min_ff, max_ff=max_ff,
                 threshold=float(threshold), c_pp=float(c_pp), margin=margin, out_cap=cap,
             )
-            extract_fg_pincer_kernel(
-                spec, val32, lams32, surf_buf, pm_buf, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf
-            )
             meta = np.empty(5, dtype=np.int32)
-            read_fg_ext_meta_kernel(meta)
+            extract_fg_pincer_kernel(
+                spec, val32, lams32, surf_buf, pm_buf, _fg_ext_eff_buf, _fg_ext_grt_buf, _fg_ext_mm_buf, meta
+            )
             n_ext = int(meta[0])
             if n_ext <= cap:
                 break

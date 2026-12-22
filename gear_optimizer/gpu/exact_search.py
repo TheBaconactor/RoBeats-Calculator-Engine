@@ -147,11 +147,15 @@ def _eval_genomes_on_slot(
         check(f"before genome batch {off}")
         m = min(_BATCH_GENOMES, n - off)
         sub = _as_c_i32(genomes[off : off + m])
-        upload_kernels.load_population_kernel(sub, m)
-        base_eval_kernels.evaluate_kernel(slot, m, flags, items_buf, *shortlist, *tl_bufs, min_floor)
-        if on_submitted is not None and off == 0:
+        if on_submitted is None or off > 0:
+            base_eval_kernels.eval_genomes_fused_kernel(
+                slot, m, flags, sub, items_buf, *shortlist, *tl_bufs, min_floor, out[off : off + m],
+            )
+        else:
+            upload_kernels.load_population_kernel(sub, m)
+            base_eval_kernels.evaluate_kernel(slot, m, flags, items_buf, *shortlist, *tl_bufs, min_floor)
             on_submitted()
-        base_eval_kernels.read_evaluated_kernel(m, out[off : off + m])
+            base_eval_kernels.read_evaluated_kernel(m, out[off : off + m])
     return out[:, :7], out[:, 7:14]
 
 
@@ -460,6 +464,35 @@ def voronoi_scan(
     def run():
         device.ensure_ready()
         assert surfaces is not None
+        if 0 < n_u <= MAX_VORONOI_SURFACES:
+            rel_c = _as_c_f32(relief[:n_u])
+            eff_c = _as_c_f32(surfaces[0][:n_u])
+            mm_c = _as_c_i32(surfaces[1][:n_u])
+            spec = voronoi_kernels.VoronoiScanSpec(
+                n_u=n_u, u_offset=0, surf_offset=0, n_j=n_j,
+                min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
+                threshold=float(threshold), do_sub=do_sub_i,
+                cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
+            )
+            sl_i = np.empty((n_j, n_j), dtype=np.int32)
+            wpt = np.empty((n_j, 3), dtype=np.int32)
+            cp = np.empty((n_j, 5), dtype=np.int32)
+            bx = np.empty(4, dtype=np.int32)
+            if do_sub:
+                tot_b = n_j * VORONOI_SUB_BINS
+                b_sl_i = np.empty((tot_b, n_j), dtype=np.int32)
+                b_cp = np.empty((tot_b, 5), dtype=np.int32)
+                b_mn = np.empty((tot_b, 4), dtype=np.int32)
+                voronoi_kernels.voronoi_scan_fused_kernel(
+                    spec, vertex_rows, eff_c, mm_c, rel_c, sl_i, wpt, cp, bx, b_sl_i, b_cp, b_mn,
+                )
+                subs = (_decode_voronoi_slacks(b_sl_i), b_cp, b_mn)
+            else:
+                voronoi_kernels.voronoi_scan_fused_kernel(
+                    spec, vertex_rows, eff_c, mm_c, rel_c, sl_i, wpt, cp, bx, _DUMMY_I32_2D, _DUMMY_I32_2D, _DUMMY_I32_2D,
+                )
+                subs = None
+            return _decode_voronoi_slacks(sl_i), wpt, cp, (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3])), subs
         voronoi_kernels.voronoi_reset_kernel(n_j, do_sub_i, vertex_rows)
         for off in range(0, n_u, MAX_VORONOI_SURFACES):
             if abort_requested():
@@ -552,6 +585,7 @@ def voronoi_pincer_scan(
                 st.pincer_spans_id = 0
         spans_dev = None
         host_spans = row_spans is not None and not use_gpu_spans and n_u > 0
+        init_spans_val = -1
         if use_gpu_spans and n_u > 0:
             spans_dev = device.ensure_pincer_spans_buffer(slot, n_u, n_cm_coarse)
             if (
@@ -560,7 +594,7 @@ def voronoi_pincer_scan(
                 or st.pincer_spans_stride != stride_i
                 or st.pincer_spans_ncm != n_cm_coarse
             ):
-                pincer_kernels.init_pincer_spans_kernel(n_u, n_cm_coarse, (min_fm << 8) | max_fm, spans_dev)
+                init_spans_val = (min_fm << 8) | max_fm
                 st.pincer_spans_id = request.surface_id
                 st.pincer_spans_stride = stride_i
                 st.pincer_spans_ncm = n_cm_coarse
@@ -577,33 +611,8 @@ def voronoi_pincer_scan(
             track_rows_i = 0
             spans_arg = _get_dummy_dev_i32_2d()
 
-        voronoi_kernels.pincer_prep_kernel(ti.Vector([n_j, do_sub_i, int(do_timing)]), lams32, mus32, ve32, vf32, ce32, cf32)
-        alive = np.empty(n_u, dtype=np.int32) if want_alive else None
-        last_off, last_cnt = 0, 0
-        for off in range(0, n_u, MAX_PINCER_SURFACES):
-            if abort_requested():
-                raise RuntimeError(f"GpuExecutor aborted: voronoi_pincer_scan chunk {off}")
-            cnt = min(MAX_PINCER_SURFACES, n_u - off)
-            spec = voronoi_kernels.VoronoiPincerSpec(
-                track_rows=track_rows_i, do_timing=int(do_timing), n_u=cnt, u_offset=off, surf_offset=off, n_j=n_j,
-                min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
-                min_ft=min_ft, min_ff=min_ff,
-                threshold=float(threshold), c_pp=float(c_pp), margin=float(margin),
-                w_ov_minus_ff=float(w_ov_m_ff), w_ov_minus_ft=float(w_ov_m_ft),
-                w_ov_minus_ff_pos=float(max(0.0, w_ov_m_ff)), w_ov_minus_ft_pos=float(max(0.0, w_ov_m_ft)),
-                do_sub=do_sub_i, need_pre=need_pre_i, stride=stride_i,
-                cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
-            )
-            pincer_kernels.voronoi_pincer_chunk_kernel(spec, stride_i == 1, spans_arg, eff_dev, grt_dev, mm_dev)
-            last_off, last_cnt = off, cnt
-            if alive is not None and off + cnt < n_u:
-                voronoi_kernels.read_voronoi_alive_kernel(cnt, alive[off : off + cnt])
-        if host_spans:
-            assert row_spans is not None and spans_dev is not None
-            pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, spans_dev, row_spans)
         sl_i = np.empty((n_j, n_j), dtype=np.int32)
         v_meta = np.empty((n_j, 14), dtype=np.int32)
-        bx = np.empty(4, dtype=np.int32)
         tot_b = n_j * VORONOI_SUB_BINS
         b_sl_i = np.empty((tot_b, n_j), dtype=np.int32) if do_sub else _DUMMY_I32_2D
         b_meta = np.empty((tot_b, 11), dtype=np.int32) if do_sub else _DUMMY_I32_2D
@@ -616,47 +625,126 @@ def voronoi_pincer_scan(
                 post = np.unique(surfaces[2][:, 0] * GRID_SIZE + surfaces[2][:, 2])
             timing = np.empty((post.size, 7), dtype=np.int32)
             timing[:, 0] = post
-        fuse_alive = last_cnt if (alive is not None and last_cnt > 0) else 0
-        tail_alive = alive[last_off:] if alive is not None and fuse_alive else _DUMMY_I32_1D
-        pincer_kernels.read_pincer_kernel(
-            ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing)]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing
-        )
-        narrower = (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3]))
-        alive_bool = (alive != 0) if alive is not None else None
-        if request.surface_id != 0 and request.next_surface_id != 0 and alive_bool is not None and n_u > 0:
-            n_alive = int(np.count_nonzero(alive_bool))
-            if narrower[0] <= narrower[1] and n_alive > 0:
-                do_surf = 1 if n_alive < n_u else 0
-                lo_cm = (narrower[0] - min_cm) // stride_i if use_gpu_spans else 0
-                hi_cm = (narrower[1] - min_cm) // stride_i + 1 if use_gpu_spans else 0
-                new_n_cm = (hi_cm - lo_cm) if use_gpu_spans else 0
-                do_spans = 1 if (use_gpu_spans and spans_dev is not None and (n_alive < n_u or lo_cm > 0 or new_n_cm != n_cm_coarse)) else 0
-                if do_surf or do_spans:
-                    alive_idx = np.flatnonzero(alive_bool).astype(np.int32)
-                    eff_tmp, grt_tmp, mm_tmp = _ensure_pincer_tmp_surfaces(n_alive) if do_surf else (eff_dev, grt_dev, mm_dev)
-                    s_src = spans_dev if do_spans else _get_dummy_dev_i32_2d()
-                    s_tmp = _ensure_pincer_tmp_spans(n_alive, new_n_cm) if do_spans else _get_dummy_dev_i32_2d()
-                    pincer_kernels.compact_pincer_state_kernel(
-                        n_alive, do_surf, do_spans, lo_cm, new_n_cm, alive_idx,
-                        eff_dev, grt_dev, mm_dev, eff_tmp, grt_tmp, mm_tmp, s_src, s_tmp,
-                    )
-                    if do_surf:
+        alive = np.empty(n_u, dtype=np.int32) if want_alive else None
+
+        if 0 < n_u <= MAX_PINCER_SURFACES and not host_spans:
+            do_compact = 1 if (request.surface_id != 0 and request.next_surface_id != 0 and want_alive) else 0
+            if do_compact:
+                eff_tmp, grt_tmp, mm_tmp = _ensure_pincer_tmp_surfaces(n_u)
+                s_tmp = _ensure_pincer_tmp_spans(n_u, n_cm_coarse) if use_gpu_spans else _get_dummy_dev_i32_2d()
+            else:
+                eff_tmp, grt_tmp, mm_tmp = eff_dev, grt_dev, mm_dev
+                s_tmp = spans_arg
+            dual_flat = np.concatenate((lams32.ravel(), mus32.ravel(), ve32.ravel(), vf32.ravel(), ce32.ravel(), cf32.ravel()))
+            bx = np.empty(8, dtype=np.int32)
+            spec = voronoi_kernels.VoronoiPincerSpec(
+                track_rows=track_rows_i, do_timing=int(do_timing), n_u=n_u, u_offset=0, surf_offset=0, n_j=n_j,
+                min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
+                min_ft=min_ft, min_ff=min_ff,
+                threshold=float(threshold), c_pp=float(c_pp), margin=float(margin),
+                w_ov_minus_ff=float(w_ov_m_ff), w_ov_minus_ft=float(w_ov_m_ft),
+                w_ov_minus_ff_pos=float(max(0.0, w_ov_m_ff)), w_ov_minus_ft_pos=float(max(0.0, w_ov_m_ft)),
+                do_sub=do_sub_i, need_pre=need_pre_i, stride=stride_i,
+                cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
+            )
+            fuse_alive = n_u if alive is not None else 0
+            tail_alive = alive if alive is not None else _DUMMY_I32_1D
+            pincer_kernels.pincer_scan_fused_kernel(
+                spec, stride_i == 1,
+                ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing), init_spans_val, do_compact, n_cm_coarse, 1 if use_gpu_spans else 0]),
+                dual_flat, spans_arg, eff_dev, grt_dev, mm_dev, eff_tmp, grt_tmp, mm_tmp, s_tmp,
+                sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing,
+            )
+            narrower = (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3]))
+            alive_bool = (alive != 0) if alive is not None else None
+            if do_compact:
+                n_alive, did_surf, did_spans, new_n_cm = int(bx[4]), int(bx[5]), int(bx[6]), int(bx[7])
+                if narrower[0] <= narrower[1] and n_alive > 0:
+                    if did_surf:
                         st.pincer_eff, _pincer_eff_tmp = eff_tmp, eff_dev
                         st.pincer_grt, _pincer_grt_tmp = grt_tmp, grt_dev
                         st.pincer_mm, _pincer_mm_tmp = mm_tmp, mm_dev
-                    if do_spans:
+                    if did_spans:
                         st.pincer_spans, _pincer_spans_tmp = s_tmp, spans_dev
-                st.pincer_surf_id = request.next_surface_id
-                st.pincer_n_u = n_alive
-                if use_gpu_spans and spans_dev is not None:
-                    st.pincer_spans_id = request.next_surface_id
-                    st.pincer_spans_stride = stride_i
-                    st.pincer_spans_ncm = new_n_cm
+                    st.pincer_surf_id = request.next_surface_id
+                    st.pincer_n_u = n_alive
+                    if use_gpu_spans and spans_dev is not None:
+                        st.pincer_spans_id = request.next_surface_id
+                        st.pincer_spans_stride = stride_i
+                        st.pincer_spans_ncm = new_n_cm
+                    else:
+                        st.pincer_spans_id = 0
                 else:
+                    st.pincer_surf_id = 0
                     st.pincer_spans_id = 0
-            else:
-                st.pincer_surf_id = 0
-                st.pincer_spans_id = 0
+        else:
+            if init_spans_val >= 0 and spans_dev is not None:
+                pincer_kernels.init_pincer_spans_kernel(n_u, n_cm_coarse, init_spans_val, spans_dev)
+            voronoi_kernels.pincer_prep_kernel(ti.Vector([n_j, do_sub_i, int(do_timing)]), lams32, mus32, ve32, vf32, ce32, cf32)
+            last_off, last_cnt = 0, 0
+            for off in range(0, n_u, MAX_PINCER_SURFACES):
+                if abort_requested():
+                    raise RuntimeError(f"GpuExecutor aborted: voronoi_pincer_scan chunk {off}")
+                cnt = min(MAX_PINCER_SURFACES, n_u - off)
+                spec = voronoi_kernels.VoronoiPincerSpec(
+                    track_rows=track_rows_i, do_timing=int(do_timing), n_u=cnt, u_offset=off, surf_offset=off, n_j=n_j,
+                    min_cm=min_cm, max_cm=max_cm, min_fm=min_fm, max_fm=max_fm,
+                    min_ft=min_ft, min_ff=min_ff,
+                    threshold=float(threshold), c_pp=float(c_pp), margin=float(margin),
+                    w_ov_minus_ff=float(w_ov_m_ff), w_ov_minus_ft=float(w_ov_m_ft),
+                    w_ov_minus_ff_pos=float(max(0.0, w_ov_m_ff)), w_ov_minus_ft_pos=float(max(0.0, w_ov_m_ft)),
+                    do_sub=do_sub_i, need_pre=need_pre_i, stride=stride_i,
+                    cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
+                )
+                pincer_kernels.voronoi_pincer_chunk_kernel(spec, stride_i == 1, spans_arg, eff_dev, grt_dev, mm_dev)
+                last_off, last_cnt = off, cnt
+                if alive is not None and off + cnt < n_u:
+                    voronoi_kernels.read_voronoi_alive_kernel(cnt, alive[off : off + cnt])
+            if host_spans:
+                assert row_spans is not None and spans_dev is not None
+                pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, spans_dev, row_spans)
+            bx = np.empty(4, dtype=np.int32)
+            fuse_alive = last_cnt if (alive is not None and last_cnt > 0) else 0
+            tail_alive = alive[last_off:] if alive is not None and fuse_alive else _DUMMY_I32_1D
+            pincer_kernels.read_pincer_kernel(
+                ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing)]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing
+            )
+            narrower = (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3]))
+            alive_bool = (alive != 0) if alive is not None else None
+            if request.surface_id != 0 and request.next_surface_id != 0 and alive_bool is not None and n_u > 0:
+                n_alive = int(np.count_nonzero(alive_bool))
+                if narrower[0] <= narrower[1] and n_alive > 0:
+                    do_surf = 1 if n_alive < n_u else 0
+                    lo_cm = (narrower[0] - min_cm) // stride_i if use_gpu_spans else 0
+                    hi_cm = (narrower[1] - min_cm) // stride_i + 1 if use_gpu_spans else 0
+                    new_n_cm = (hi_cm - lo_cm) if use_gpu_spans else 0
+                    do_spans = 1 if (use_gpu_spans and spans_dev is not None and (n_alive < n_u or lo_cm > 0 or new_n_cm != n_cm_coarse)) else 0
+                    if do_surf or do_spans:
+                        alive_idx = np.flatnonzero(alive_bool).astype(np.int32)
+                        eff_tmp, grt_tmp, mm_tmp = _ensure_pincer_tmp_surfaces(n_alive) if do_surf else (eff_dev, grt_dev, mm_dev)
+                        s_src = spans_dev if do_spans else _get_dummy_dev_i32_2d()
+                        s_tmp = _ensure_pincer_tmp_spans(n_alive, new_n_cm) if do_spans else _get_dummy_dev_i32_2d()
+                        pincer_kernels.compact_pincer_state_kernel(
+                            n_alive, do_surf, do_spans, lo_cm, new_n_cm, alive_idx,
+                            eff_dev, grt_dev, mm_dev, eff_tmp, grt_tmp, mm_tmp, s_src, s_tmp,
+                        )
+                        if do_surf:
+                            st.pincer_eff, _pincer_eff_tmp = eff_tmp, eff_dev
+                            st.pincer_grt, _pincer_grt_tmp = grt_tmp, grt_dev
+                            st.pincer_mm, _pincer_mm_tmp = mm_tmp, mm_dev
+                        if do_spans:
+                            st.pincer_spans, _pincer_spans_tmp = s_tmp, spans_dev
+                    st.pincer_surf_id = request.next_surface_id
+                    st.pincer_n_u = n_alive
+                    if use_gpu_spans and spans_dev is not None:
+                        st.pincer_spans_id = request.next_surface_id
+                        st.pincer_spans_stride = stride_i
+                        st.pincer_spans_ncm = new_n_cm
+                    else:
+                        st.pincer_spans_id = 0
+                else:
+                    st.pincer_surf_id = 0
+                    st.pincer_spans_id = 0
         subs = None
         if do_sub:
             cells = _NO_TIMING_CELLS

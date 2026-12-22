@@ -6,7 +6,7 @@ from gear_optimizer.rules import ELEMENT_GEM_GAIN, STAT_GEM_ELEMENT_GAIN, STAT_G
 from . import fields
 from .base_eval_kernels import _result_row
 from .fg_upload import _I32_1D, _I32_2D, _U32_2D
-from .fields import FG_CELL_LANES
+from .fields import FG_CELL_LANES, FG_MAX_WORK, FG_SURF_CHUNK
 from .runtime import ti
 from .scoring import (
     _BOUND_REL,
@@ -310,15 +310,17 @@ def _fg_surface_search(
 
 
 @ti.func
-def _fg_score_one_cell(
+def _fg_score_surface_slice(
     cell: ti.types.vector(5, ti.i32),  # c, a, b, fid, floor
+    ls_lo: ti.i32,
+    ls_hi: ti.i32,
     spec: FgSongSpec,
     flags: GpuColorFlags,
     surf_data: _I32_2D,
     pat_words: _U32_2D,
     pat_meta: _I32_2D,
 ) -> ti.types.vector(3, ti.i32):  # score, local surface index, packed gems
-    """Score every surviving FG surface in frontier `fid` at `(a, b)` for loadout `c`."""
+    """Score surviving FG surfaces `[ls_lo, ls_hi)` in frontier `fid` at `(a, b)` for loadout `c`."""
     c, a, b, fid, floor = cell[0], cell[1], cell[2], cell[3], cell[4]
     stats = fields.fg_in_stats[c]
     r_bud = spec.budget - a - b
@@ -331,12 +333,13 @@ def _fg_score_one_cell(
     best_sc, best_ls, best_pk = ti.i32(-1), ti.i32(0), ti.i32(0)
     ref = fields.fg_ref[c]
     slot = spec.slot
-    if reference_bound(ref, base_cell_f, fields.fg_f_shape[slot, fid]) >= ti.cast(floor, ti.f32):
+    cur_fl = ti.max(floor, fields.fg_best_score[c])
+    if reference_bound(ref, base_cell_f, fields.fg_f_shape[slot, fid]) >= ti.cast(cur_fl, ti.f32):
         gap = ti.cast(base_init_c, ti.f32) / 3.0 + lookup_ref_pp(stats[0]) - 150.0
         gl_scale = ti.f32(1.0 - _BOUND_REL)
         body_total = fields.fg_meta[slot, 1]
-        start, length = fields.fg_f_off[slot, fid], fields.fg_f_len[slot, fid]
-        for ls in range(length):
+        start = fields.fg_f_off[slot, fid]
+        for ls in range(ls_lo, ls_hi):
             sr = start + ls
             sdata = ti.Vector([surf_data[sr, 0], surf_data[sr, 1], surf_data[sr, 2], surf_data[sr, 3]])
             pid, bf, bg, bfg = sdata[0], sdata[1], sdata[2], sdata[3]
@@ -355,7 +358,7 @@ def _fg_score_one_cell(
                     gap * ti.cast(n_gn, ti.f32) - ti.cast(bg + n_gn + n_gf, ti.f32),
                 ])
                 min_gl = ti.max(0.0, shape_value(great_shape, ref.combo_lo, ref.fever_lo) * gl_scale)
-            surf_floor = ti.max(floor, best_sc + 1)
+            surf_floor = ti.max(floor, fields.fg_best_score[c], best_sc + 1)
             if reference_bound(ref, base_cell_f, shape) - min_gl >= ti.cast(surf_floor, ti.f32):
                 head_shape = ti.Vector([rf, rn, n_hf - rf, n_hn - rn])
                 no_greats = ti.i32(1) if (bg == 0 and n_gn == 0 and n_gf == 0) else ti.i32(0)
@@ -366,7 +369,20 @@ def _fg_score_one_cell(
                 if cand[0] > best_sc and cand[0] >= surf_floor:
                     best_sc, best_ls = cand[0], ls
                     best_pk = cand[1] | (cand[2] << 8) | (cand[3] << 16)
+                    ti.atomic_max(fields.fg_best_score[c], cand[0])
     return ti.Vector([best_sc, best_ls, best_pk])
+
+
+@ti.func
+def _fg_score_one_cell(
+    cell: ti.types.vector(5, ti.i32),  # c, a, b, fid, floor
+    spec: FgSongSpec,
+    flags: GpuColorFlags,
+    surf_data: _I32_2D,
+    pat_words: _U32_2D,
+    pat_meta: _I32_2D,
+) -> ti.types.vector(3, ti.i32):
+    return _fg_score_surface_slice(cell, 0, fields.fg_f_len[spec.slot, cell[3]], spec, flags, surf_data, pat_words, pat_meta)
 
 
 @ti.func
@@ -386,6 +402,8 @@ def _setup_loadouts(
     ff_caps = (ff_gain < w_ov) or (ff_gain == 0)
     slot = spec.slot
     s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
+    for _ in range(1):
+        fields.fg_work_count[0] = 0
     for c in range(spec.n_batch):
         st = ti.Vector.zero(ti.i32, 7)
         fl = 0
@@ -399,6 +417,9 @@ def _setup_loadouts(
             fl = floors_in[c]
         fields.fg_in_stats[c] = st
         fields.fg_in_floor[c] = fl
+        fields.fg_best_score[c] = ti.max(0, fl)
+        fields.fg_win_tie[c] = 2147483647
+        fields.fg_win_row[c] = ti.Vector([-1, 0, 0, 0, 0, 0])
         fields.fg_seed[c] = ti.Vector([-1, 0, 0, 0, 0, 0])
         ft_c = ti.min(spec.budget, gems_to_cap(st[5], STAT_GEM_GAIN_FEVER)) if ft_caps else spec.budget
         ff_c = ti.min(spec.budget, gems_to_cap(st[6], STAT_GEM_GAIN_FEVER)) if ff_caps else spec.budget
@@ -462,13 +483,16 @@ def _seed_loadouts(
             res = _fg_score_one_cell(ti.Vector([c, sa, sb, sfid, 0]), spec, flags, surf_data, pat_words, pat_meta)
             if res[0] >= 0:
                 fields.fg_seed[c] = ti.Vector([res[0], res[1], res[2], sa, sb, sfid])
+                if res[0] > fields.fg_best_score[c]:
+                    fields.fg_best_score[c] = res[0]
 
 
 @ti.func
 def _score_lanes(
     spec: FgSongSpec, flags: GpuColorFlags, surf_data: _I32_2D, pat_words: _U32_2D, pat_meta: _I32_2D,
 ):
-    """Each lane visits increasing (FT, FF) pairs, so its first maximum wins all local ties."""
+    """Enqueues surviving `(c, a, b, fid)` surface slices into a flat GPU work queue so dense cells spread across all CUs,
+    falling back inline only if the queue fills (preserving exactness unconditionally)."""
     slot = spec.slot
     w_ov = (spec.ov_p << 1) + spec.ov_s
     ft_gain = (spec.ft_p << 1) + spec.ft_s
@@ -485,50 +509,110 @@ def _score_lanes(
         base0 = (st[3] << 1) + st[4] + spec.budget * w_ov
         ref = fields.fg_ref[c]
         best = ti.Vector([-1, 0, 0, 0, 0, 0])
-        floor = ti.max(0, fields.fg_in_floor[c], fields.fg_seed[c][0])
-        a = lane
-        while a <= ft_c:
-            xx = _stat_index(ft0 + STAT_GEM_GAIN_FEVER * a)
-            xx_prev = _stat_index(ft0 + STAT_GEM_GAIN_FEVER * (a - 1)) if a > 0 else -1
-            b_lim = ti.min(ff_c, spec.budget - a)
-            b0 = ti.i32(0)
-            while b0 <= b_lim:
-                b1 = ti.min(b_lim, b0 + 7)
-                b_hi_base = b1 if ff_d > 0 else b0
-                y1 = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b1)
-                pa, pf = fields.fg_pref_a[slot, xx, y1], fields.fg_pref_f[slot, xx, y1]
-                s_ub = reference_bound(
-                    ref, ti.cast(base0 + a * ft_d + b_hi_base * ff_d, ti.f32), ti.Vector([pa, s_ae - pa, pf, s_fg - pf])
-                )
-                if s_ub >= ti.cast(floor, ti.f32):
-                    for b in range(b0, b1 + 1):
-                        yy = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b)
-                        fid = fields.fg_frontier_idx[slot, xx, yy]
-                        if fid < 0:
-                            continue
-                        if ft_dom != 0 and a > 0 and fields.fg_frontier_idx[slot, xx_prev, yy] == fid:
-                            continue
-                        if ff_dom != 0 and b > 0 and fields.fg_frontier_idx[slot, xx, _stat_index(ff0 + STAT_GEM_GAIN_FEVER * (b - 1))] == fid:
-                            continue
-                        ca, cf = fields.fg_cell_a[slot, xx, yy], fields.fg_cell_f[slot, xx, yy]
-                        c_ub = reference_bound(
-                            ref, ti.cast(base0 + a * ft_d + b * ff_d, ti.f32), ti.Vector([ca, s_ae - ca, cf, s_fg - cf])
-                        )
-                        if c_ub >= ti.cast(floor, ti.f32):
-                            res = _fg_score_one_cell(ti.Vector([c, a, b, fid, floor]), spec, flags, surf_data, pat_words, pat_meta)
-                            if res[0] > best[0]:
-                                best = ti.Vector([res[0], res[1], res[2], a, b, fid])
-                                floor = res[0]
-                b0 = b1 + 1
-            a += FG_CELL_LANES
+        floor = ti.max(0, fields.fg_in_floor[c], fields.fg_seed[c][0], fields.fg_best_score[c])
+        a_stride = ti.min(FG_CELL_LANES, ft_c + 1)
+        b_lanes = FG_CELL_LANES // a_stride
+        a_lane = lane % a_stride
+        b_lane = lane // a_stride
+        if b_lane < b_lanes:
+            b_step = b_lanes << 3
+            a = a_lane
+            while a <= ft_c:
+                xx = _stat_index(ft0 + STAT_GEM_GAIN_FEVER * a)
+                xx_prev = _stat_index(ft0 + STAT_GEM_GAIN_FEVER * (a - 1)) if a > 0 else -1
+                b_lim = ti.min(ff_c, spec.budget - a)
+                b0 = b_lane << 3
+                while b0 <= b_lim:
+                    floor = ti.max(floor, fields.fg_best_score[c])
+                    b1 = ti.min(b_lim, b0 + 7)
+                    b_hi_base = b1 if ff_d > 0 else b0
+                    y1 = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b1)
+                    pa, pf = fields.fg_pref_a[slot, xx, y1], fields.fg_pref_f[slot, xx, y1]
+                    s_ub = reference_bound(
+                        ref, ti.cast(base0 + a * ft_d + b_hi_base * ff_d, ti.f32), ti.Vector([pa, s_ae - pa, pf, s_fg - pf])
+                    )
+                    if s_ub >= ti.cast(floor, ti.f32):
+                        for b in range(b0, b1 + 1):
+                            yy = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b)
+                            fid = fields.fg_frontier_idx[slot, xx, yy]
+                            if fid < 0:
+                                continue
+                            if ft_dom != 0 and a > 0 and fields.fg_frontier_idx[slot, xx_prev, yy] == fid:
+                                continue
+                            if ff_dom != 0 and b > 0 and fields.fg_frontier_idx[slot, xx, _stat_index(ff0 + STAT_GEM_GAIN_FEVER * (b - 1))] == fid:
+                                continue
+                            floor = ti.max(floor, fields.fg_best_score[c])
+                            ca, cf = fields.fg_cell_a[slot, xx, yy], fields.fg_cell_f[slot, xx, yy]
+                            c_ub = reference_bound(
+                                ref, ti.cast(base0 + a * ft_d + b * ff_d, ti.f32), ti.Vector([ca, s_ae - ca, cf, s_fg - cf])
+                            )
+                            if c_ub >= ti.cast(floor, ti.f32):
+                                length = fields.fg_f_len[slot, fid]
+                                # Also check cell shape bound before enqueueing chunks to avoid dead work items.
+                                cell_base_f = ti.cast(base0 + a * ft_d + b * ff_d, ti.f32)
+                                if reference_bound(ref, cell_base_f, fields.fg_f_shape[slot, fid]) >= ti.cast(floor, ti.f32):
+                                    n_chunks = (length + FG_SURF_CHUNK - 1) // FG_SURF_CHUNK
+                                    queued = ti.i32(0)
+                                    if length <= 131072 and fields.fg_work_count[0] + n_chunks <= FG_MAX_WORK:
+                                        w0 = ti.atomic_add(fields.fg_work_count[0], n_chunks)
+                                        if w0 + n_chunks <= FG_MAX_WORK:
+                                            for ch in range(n_chunks):
+                                                fields.fg_work_items[w0 + ch] = ti.Vector([c, a, b, fid, ch * FG_SURF_CHUNK])
+                                            queued = 1
+                                        elif w0 < FG_MAX_WORK:
+                                            for ch in range(FG_MAX_WORK - w0):
+                                                fields.fg_work_items[w0 + ch] = ti.Vector([-1, 0, 0, 0, 0])
+                                    if queued == 0:
+                                        res = _fg_score_one_cell(ti.Vector([c, a, b, fid, floor]), spec, flags, surf_data, pat_words, pat_meta)
+                                        if res[0] > best[0]:
+                                            best = ti.Vector([res[0], res[1], res[2], a, b, fid])
+                                            if res[0] > floor:
+                                                floor = res[0]
+                                            ti.atomic_max(fields.fg_best_score[c], res[0])
+                    b0 += b_step
+                a += a_stride
         fields.fg_lane_winners[tid] = best
+
+    for w in range(ti.min(fields.fg_work_count[0], FG_MAX_WORK)):
+        item = fields.fg_work_items[w]
+        c = item[0]
+        if c >= 0:
+            a, b, fid, ls0 = item[1], item[2], item[3], item[4]
+            ls1 = ti.min(fields.fg_f_len[slot, fid], ls0 + FG_SURF_CHUNK)
+            fl = ti.max(0, fields.fg_in_floor[c], fields.fg_best_score[c])
+            fields.fg_work_res[w] = _fg_score_surface_slice(
+                ti.Vector([c, a, b, fid, fl]), ls0, ls1, spec, flags, surf_data, pat_words, pat_meta
+            )
+        else:
+            fields.fg_work_res[w] = ti.Vector([-1, 0, 0])
+    # Deterministic O(1)-depth tie-break: highest score, then smallest (a, b, ls).
+    for w in range(ti.min(fields.fg_work_count[0], FG_MAX_WORK)):
+        item = fields.fg_work_items[w]
+        c = item[0]
+        res = fields.fg_work_res[w]
+        if c >= 0 and res[0] >= 0 and res[0] == fields.fg_best_score[c]:
+            tie_key = (item[1] << 24) | (item[2] << 17) | res[1]
+            ti.atomic_min(fields.fg_win_tie[c], tie_key)
+    for w in range(ti.min(fields.fg_work_count[0], FG_MAX_WORK)):
+        item = fields.fg_work_items[w]
+        c = item[0]
+        res = fields.fg_work_res[w]
+        if c >= 0 and res[0] >= 0 and res[0] == fields.fg_best_score[c]:
+            a, b, fid = item[1], item[2], item[3]
+            tie_key = (a << 24) | (b << 17) | res[1]
+            if tie_key == fields.fg_win_tie[c]:
+                fields.fg_win_row[c] = ti.Vector([res[0], res[1], res[2], a, b, fid])
 
 
 @ti.func
 def _finish_winners(n_batch: ti.i32, out_win: _I32_2D, resident: ti.i32):
-    """Reduce across lanes in score, FT, FF order, independent of dispatch order."""
+    """Reduce across seed, queued surface-slice winner, and any inline lanes in exact (score, FT, FF) order."""
     for c in range(n_batch):
         best = fields.fg_seed[c]
+        qrow = fields.fg_win_row[c]
+        earlier_q = qrow[3] < best[3] or (qrow[3] == best[3] and qrow[4] < best[4])
+        if qrow[0] > best[0] or (qrow[0] == best[0] and earlier_q):
+            best = qrow
         for lane in range(FG_CELL_LANES):
             row = fields.fg_lane_winners[c * FG_CELL_LANES + lane]
             earlier = row[3] < best[3] or (row[3] == best[3] and row[4] < best[4])

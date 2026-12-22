@@ -239,8 +239,8 @@ def pincer_prep_kernel(
         fields.vor_min_cost_e[k] = mn_c
 
 
-@ti.kernel
-def voronoi_reset_kernel(n_j: ti.i32, do_sub: ti.i32, vertices: _F32_ROWS):
+@ti.func
+def _voronoi_reset_body(n_j: ti.i32, do_sub: ti.i32, vertices: _F32_ROWS):
     for m, j in ti.ndrange(n_j, n_j):
         fields.vor_v_sl[m, j] = VORONOI_NEG_INF
     for m in range(n_j):
@@ -251,6 +251,11 @@ def voronoi_reset_kernel(n_j: ti.i32, do_sub: ti.i32, vertices: _F32_ROWS):
         for d in ti.static(range(1, 5)):
             fields.vor_v_cp[m, d] = 0
     _reset_voronoi_subboxes(n_j, do_sub, False)
+
+
+@ti.kernel
+def voronoi_reset_kernel(n_j: ti.i32, do_sub: ti.i32, vertices: _F32_ROWS):
+    _voronoi_reset_body(n_j, do_sub, vertices)
 
 
 _WITNESS_SCAN = 0
@@ -452,9 +457,8 @@ def _voronoi_scan_row(
     return found
 
 
-@ti.kernel
-def voronoi_scan_chunk_kernel(spec: VoronoiScanSpec, eff: _F32_ROWS, bounds: _I32_ROWS, relief: _F32_ROWS):
-    """Scan Base surfaces over [min_cm..max_cm] x [min_fm..max_fm] with deterministic minimum-(u, cm, fm) witnesses."""
+@ti.func
+def _voronoi_scan_chunk_body(spec: VoronoiScanSpec, eff: _F32_ROWS, bounds: _I32_ROWS, relief: _F32_ROWS):
     n_cm = spec.max_cm - spec.min_cm + 1
     n_tid = spec.n_u * n_cm
     _reset_chunk_witnesses(spec.n_j, spec.n_u)
@@ -479,14 +483,21 @@ def voronoi_scan_chunk_kernel(spec: VoronoiScanSpec, eff: _F32_ROWS, bounds: _I3
 
 
 @ti.kernel
+def voronoi_scan_chunk_kernel(spec: VoronoiScanSpec, eff: _F32_ROWS, bounds: _I32_ROWS, relief: _F32_ROWS):
+    """Scan Base surfaces over [min_cm..max_cm] x [min_fm..max_fm] with deterministic minimum-(u, cm, fm) witnesses."""
+    _voronoi_scan_chunk_body(spec, eff, bounds, relief)
+
+
+@ti.kernel
 def read_voronoi_alive_kernel(cnt: ti.i32, alive_out: ti.types.ndarray(dtype=ti.i32, ndim=1)):
     for u in range(cnt):
         alive_out[u] = fields.vor_u_alive[u]
 
 
-@ti.kernel
-def read_voronoi_kernel(
-    meta: ti.types.vector(2, ti.i32),  # [n_j, do_sub]
+@ti.func
+def _read_voronoi_body(
+    n_j: ti.i32,
+    do_sub: ti.i32,
     sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     wpt_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     cp_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
@@ -495,8 +506,6 @@ def read_voronoi_kernel(
     b_cp_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     b_mn_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
 ):
-    """Read back Voronoi pieces and (when `meta[1] != 0`) 8x8 sub-boxes in a single Vulkan sync."""
-    n_j, do_sub = meta[0], meta[1]
     for m, j in ti.ndrange(n_j, n_j):
         sl_out[m, j] = fields.vor_v_sl[m, j]
     for m in range(n_j):
@@ -514,3 +523,39 @@ def read_voronoi_kernel(
             b_cp_out[b, d] = fields.vor_b_cp[b, d]
         for d in ti.static(range(4)):
             b_mn_out[b, d] = fields.vor_b_mn[b, d]
+
+
+@ti.kernel
+def read_voronoi_kernel(
+    meta: ti.types.vector(2, ti.i32),  # [n_j, do_sub]
+    sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    wpt_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    cp_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    box_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    b_sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    b_cp_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    b_mn_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+):
+    """Read back Voronoi pieces and (when `meta[1] != 0`) 8x8 sub-boxes in a single Vulkan sync."""
+    _read_voronoi_body(meta[0], meta[1], sl_out, wpt_out, cp_out, box_out, b_sl_out, b_cp_out, b_mn_out)
+
+
+@ti.kernel
+def voronoi_scan_fused_kernel(
+    spec: VoronoiScanSpec,
+    vertices: _F32_ROWS,
+    eff: _F32_ROWS,
+    bounds: _I32_ROWS,
+    relief: _F32_ROWS,
+    sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    wpt_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    cp_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    box_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    b_sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    b_cp_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    b_mn_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+):
+    """Single-chunk Base Voronoi reset + scan + readback in one Vulkan command buffer and one host sync."""
+    _voronoi_reset_body(spec.n_j, spec.do_sub, vertices)
+    _voronoi_scan_chunk_body(spec, eff, bounds, relief)
+    _read_voronoi_body(spec.n_j, spec.do_sub, sl_out, wpt_out, cp_out, box_out, b_sl_out, b_cp_out, b_mn_out)

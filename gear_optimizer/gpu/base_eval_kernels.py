@@ -405,3 +405,23 @@ def read_evaluated_kernel(n_genomes: ti.i32, out: _I32_2D):
         stats = fields.genome_base_stats[g]
         for j in ti.static(range(7)):
             out[g, GA_RESULT_COLS + j] = ti.cast(stats[j], ti.i32)
+
+
+@ti.kernel
+def eval_genomes_fused_kernel(
+    slot: ti.i32, n_genomes: ti.i32, flags: GpuColorFlags,
+    population: _I32_2D, items_dev: _I32_2D, combos: _COMBOS,
+    tl_body: _I32_2D, tl_masks: _U32_2D, tl_shape: _F32_2D, min_floor: ti.i32,
+    out: _I32_2D,
+):
+    """Fused load + exact evaluation + readback in one Vulkan command buffer and one host sync."""
+    for g, s in ti.ndrange(n_genomes, ti.static(MAX_SLOTS)):
+        fields.population_indices[g, s] = population[g, s]
+    _evaluate_range(slot, 0, n_genomes, flags, items_dev, combos, tl_body, tl_masks, tl_shape, min_floor)
+    for g in range(n_genomes):
+        result = _result_row(g)
+        for j in ti.static(range(GA_RESULT_COLS)):
+            out[g, j] = result[j]
+        stats = fields.genome_base_stats[g]
+        for j in ti.static(range(7)):
+            out[g, GA_RESULT_COLS + j] = ti.cast(stats[j], ti.i32)

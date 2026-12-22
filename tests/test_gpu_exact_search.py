@@ -404,6 +404,7 @@ def _read_fg_winners(out: ti.types.ndarray(dtype=ti.i32, ndim=2)):
 def test_fg_lane_winners_prefer_score_then_ft_then_ff():
     device.ensure_ready()
     fields.fg_lane_winners.fill([-1, 0, 0, 0, 0, 0])
+    fields.fg_win_row.fill([-1, 0, 0, 0, 0, 0])
     fields.fg_seed[0] = [100, 1, 0, 3, 8, 10]
     fields.fg_seed[1] = [-1, 0, 0, 0, 0, 0]
     # Lane zero's second strip has a higher FT than lane three's first strip.
@@ -418,6 +419,15 @@ def test_fg_lane_winners_prefer_score_then_ft_then_ff():
     assert rows.tolist() == [
         [100, 4, 1, 2, 3, 3, 7, 13],
         [100, 6, 0, 0, 0, 2, 8, 15],
+        [-1, 0, 0, 0, 0, 0, 0, 0],
+    ]
+    # A queued slice loses the first FF tie and wins the second.
+    fields.fg_win_row[0] = [100, 7, 0, 3, 9, 16]
+    fields.fg_win_row[1] = [100, 8, 0, 2, 7, 17]
+    _read_fg_winners(rows)
+    assert rows.tolist() == [
+        [100, 4, 1, 2, 3, 3, 7, 13],
+        [100, 8, 0, 0, 0, 2, 7, 17],
         [-1, 0, 0, 0, 0, 0, 0, 0],
     ]
 

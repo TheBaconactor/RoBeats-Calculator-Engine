@@ -35,6 +35,8 @@ MAX_SWAP_CENTERS = 16
 # GPU exact Force Greats (FG) batch gem scorer dimensions.
 FG_MAX_BATCH = 4096
 FG_CELL_LANES = 32
+FG_SURF_CHUNK = 16
+FG_MAX_WORK = 131072
 
 # A row's reference (kernels._build_reference, scoring.reference_bound): `base` is its surface's base value without
 # (CM, FM) gems, `scale` what it reaches at most over its value at the corners of those multipliers (low or high combo,
@@ -105,6 +107,10 @@ _FIELDS = {
     "chunk_best_results": (ti.i32, (MAX_GENOMES, GA_WINNER_COLS)),
     # Dual-ceiling Voronoi + 8x8 sub-box + FG Pincer scanner tables (Base & FG).
     "vor_u_alive": (ti.i32, MAX_PINCER_SURFACES),
+    "vor_alive_idx": (ti.i32, MAX_PINCER_SURFACES),
+    "vor_block_cnt": (ti.i32, (MAX_PINCER_SURFACES + 255) // 256),
+    "vor_block_off": (ti.i32, (MAX_PINCER_SURFACES + 255) // 256),
+    "vor_compact_meta": (ti.i32, 5),  # n_alive, did_surf, did_spans, new_n_cm, lo_cm
     "vor_val": (ti.f32, MAX_VORONOI_VERTICES),
     "vor_p1": (ti.f32, MAX_VORONOI_VERTICES),
     "vor_p2": (ti.f32, MAX_VORONOI_VERTICES),
@@ -165,10 +171,17 @@ _FIELDS = {
     "fg_ext_row_off": (ti.i32, GRID_SIZE),
     "fg_in_stats": (ti.i32, FG_MAX_BATCH, 7),
     "fg_in_floor": (ti.i32, FG_MAX_BATCH),
+    "fg_best_score": (ti.i32, FG_MAX_BATCH),
+    "fg_win_tie": (ti.i32, FG_MAX_BATCH),
+    "fg_win_row": (ti.i32, FG_MAX_BATCH, 6),
     "fg_in_caps": (ti.i32, FG_MAX_BATCH, 2),
     # score, local surface index, packed gems, FT, FF, frontier
     "fg_seed": (ti.i32, FG_MAX_BATCH, 6),
     "fg_lane_winners": (ti.i32, FG_MAX_BATCH * FG_CELL_LANES, 6),
+    # Flat parallel (loadout, cell, surface-chunk) work queue so dense cells spread across all GPU CUs.
+    "fg_work_count": (ti.i32, 1),
+    "fg_work_items": (ti.i32, FG_MAX_WORK, 5),  # c, a, b, fid, ls_start
+    "fg_work_res": (ti.i32, FG_MAX_WORK, 3),  # score, ls, pk
 }
 
 

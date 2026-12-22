@@ -6,6 +6,8 @@ from . import fields
 from .fields import (
     GRID_SIZE,
     VORONOI_NEG_INF,
+    VORONOI_PINCER_COST_ROWS,
+    VORONOI_PINCER_K,
     VORONOI_POS_INF,
     VORONOI_SLACK_SCALE,
     VORONOI_SUB_BINS,
@@ -31,6 +33,7 @@ from .voronoi_kernels import (
     _flag_witness_tiebreak,
     _record_chunk_witness,
     _reset_chunk_witnesses,
+    _reset_voronoi_subboxes,
     _update_scan_box,
 )
 
@@ -355,12 +358,11 @@ def _pincer_scan_row(
     return found
 
 
-@ti.kernel
-def voronoi_pincer_chunk_kernel(
+@ti.func
+def _voronoi_pincer_chunk_body(
     spec: VoronoiPincerSpec, is_unit_stride: ti.template(), spans: _I32_ROWS,
     eff: _F32_ROWS, great: _F32_ROWS, bounds: _I32_ROWS,
 ):
-    """Exact point-wise (`stride=1`) or sound tile-compacting (`stride>1`) GPU FG Pincer scan with deterministic witnesses."""
     n_cm = spec.max_cm - spec.min_cm + 1
     if ti.static(not is_unit_stride):
         n_cm = (spec.max_cm - spec.min_cm) // spec.stride + 1
@@ -384,6 +386,15 @@ def voronoi_pincer_chunk_kernel(
             w_tid = fields.vor_c_wtid[m]
             if w_tid < n_tid:
                 _pincer_scan_row(spec, eff, great, bounds, is_unit_stride, w_tid, _WITNESS_EXTRACT, m, fields.vor_c_wsl[m], spans)
+
+
+@ti.kernel
+def voronoi_pincer_chunk_kernel(
+    spec: VoronoiPincerSpec, is_unit_stride: ti.template(), spans: _I32_ROWS,
+    eff: _F32_ROWS, great: _F32_ROWS, bounds: _I32_ROWS,
+):
+    """Exact point-wise (`stride=1`) or sound tile-compacting (`stride>1`) GPU FG Pincer scan with deterministic witnesses."""
+    _voronoi_pincer_chunk_body(spec, is_unit_stride, spans, eff, great, bounds)
 
 
 @ti.kernel
@@ -438,8 +449,8 @@ def compact_pincer_state_kernel(
         spans_dst[new_u, c] = spans_src[old_u, lo_cm + c]
 
 
-@ti.kernel
-def read_pincer_kernel(
+@ti.func
+def _read_pincer_body(
     meta: ti.types.vector(4, ti.i32),  # [n_j, do_sub, alive_cnt, do_timing]
     sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
     v_meta_out: ti.types.ndarray(dtype=ti.i32, ndim=2),  # [wpt(3), wpre(2), wk(2), cp(5), v_pmn(2)]
@@ -449,7 +460,6 @@ def read_pincer_kernel(
     alive_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
     timing_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
 ):
-    """Read back all FG Pincer Voronoi pieces, optional 8x8 sub-boxes, and final-chunk alive flags in one sync."""
     n_j, do_sub, alive_cnt = meta[0], meta[1], meta[2]
     for m, j in ti.ndrange(n_j, n_j):
         if do_sub != 0:
@@ -502,3 +512,167 @@ def read_pincer_kernel(
     for row in range(timing_out.shape[0] * meta[3]):
         for d in ti.static(range(6)):
             timing_out[row, d + 1] = fields.vor_timing_cells[timing_out[row, 0], d]
+
+
+@ti.kernel
+def read_pincer_kernel(
+    meta: ti.types.vector(4, ti.i32),  # [n_j, do_sub, alive_cnt, do_timing]
+    sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    v_meta_out: ti.types.ndarray(dtype=ti.i32, ndim=2),  # [wpt(3), wpre(2), wk(2), cp(5), v_pmn(2)]
+    box_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    b_sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    b_meta_out: ti.types.ndarray(dtype=ti.i32, ndim=2),  # [b_cp(5), b_mn(4), b_pmn(2)]
+    alive_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    timing_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+):
+    """Read back all FG Pincer Voronoi pieces, optional 8x8 sub-boxes, and final-chunk alive flags in one sync."""
+    _read_pincer_body(meta, sl_out, v_meta_out, box_out, b_sl_out, b_meta_out, alive_out, timing_out)
+
+
+@ti.func
+def _pincer_prep_from_flat(n_j: ti.i32, do_sub: ti.i32, do_timing: ti.i32, dual_flat: ti.types.ndarray(dtype=ti.f32, ndim=1)):
+    """Unpack single contiguous dual_flat = [lams(n_j*5), mus(n_j*5), v_elem(n_j*91), v_free(n_j*91), cost_e(15*13), cost_f(15*13)]."""
+    k_len = GEM_BUDGET + 1
+    off_mu = n_j * 5
+    off_ve = off_mu + n_j * 5
+    off_vf = off_ve + n_j * k_len
+    off_ce = off_vf + n_j * k_len
+    c_stride = VORONOI_PINCER_K + 1
+    off_cf = off_ce + VORONOI_PINCER_COST_ROWS * c_stride
+    for m in range(n_j):
+        fields.vor_v_wsl[m] = VORONOI_NEG_INF
+        fields.vor_v_wpt[m] = ti.Vector([0, 0, 0])
+        fields.vor_v_wpre[m] = ti.Vector([0, 0])
+        fields.vor_v_wk[m] = ti.Vector([GEM_BUDGET, GEM_BUDGET])
+        lb = m * 5
+        mb = off_mu + m * 5
+        fields.vor_p1[m] = dual_flat[lb + 1]
+        fields.vor_p2[m] = dual_flat[lb + 2]
+        fields.vor_p3[m] = dual_flat[lb + 3]
+        fields.vor_p4[m] = dual_flat[lb + 4]
+        fields.vor_m3[m] = dual_flat[mb + 3]
+        fields.vor_m4[m] = dual_flat[mb + 4]
+    _reset_voronoi_subboxes(n_j, do_sub, True)
+    for cell in range(GRID_SIZE * GRID_SIZE * do_timing):
+        for d in ti.static(range(6)):
+            fields.vor_timing_cells[cell, d] = MAX_STAT + 1 if d < 4 else 0
+    for j, k in ti.ndrange(n_j, k_len):
+        idx = j * k_len + k
+        fields.vor_v_elem[j, k] = dual_flat[off_ve + idx]
+        fields.vor_v_free[j, k] = dual_flat[off_vf + idx]
+    for ax, k in ti.ndrange(VORONOI_PINCER_COST_ROWS, c_stride):
+        idx = ax * c_stride + k
+        fields.vor_cost_e[ax, k] = dual_flat[off_ce + idx]
+        fields.vor_cost_f[ax, k] = dual_flat[off_cf + idx]
+    for k in range(c_stride):
+        mn_c = ti.f32(1.0e18)
+        for a in range(k + 1):
+            b = k - a
+            idx = a * c_stride + b
+            mn_c = ti.min(mn_c, ti.min(dual_flat[off_ce + idx], dual_flat[off_cf + idx]))
+        fields.vor_min_cost_e[k] = mn_c
+
+
+@ti.func
+def _compact_pincer_on_device(
+    spec: VoronoiPincerSpec,
+    do_compact: ti.i32,
+    use_gpu_spans: ti.i32,
+    n_cm_coarse: ti.i32,
+    eff_src: _F32_ROWS, grt_src: _F32_ROWS, mm_src: _I32_ROWS,
+    eff_dst: _F32_ROWS, grt_dst: _F32_ROWS, mm_dst: _I32_ROWS,
+    spans_src: _I32_ROWS, spans_dst: _I32_ROWS,
+):
+    """Order-preserving 2-pass parallel prefix-sum compaction of surviving surfaces and spans directly on GPU."""
+    n_u = spec.n_u
+    n_blk = (n_u + 255) // 256 if (do_compact != 0 and n_u > 0) else 0
+    for b in range(n_blk):
+        lo = b << 8
+        hi = ti.min(n_u, lo + 256)
+        cnt = ti.i32(0)
+        for u in range(lo, hi):
+            if fields.vor_u_alive[u] != 0:
+                cnt += 1
+        fields.vor_block_cnt[b] = cnt
+    for _ in range(1):
+        acc = ti.i32(0)
+        for b in range(n_blk):
+            fields.vor_block_off[b] = acc
+            acc += fields.vor_block_cnt[b]
+        n_alive = acc
+        box_ok = fields.vor_box[0] <= fields.vor_box[1]
+        did_surf = ti.i32(1) if (do_compact != 0 and box_ok and 0 < n_alive < n_u) else ti.i32(0)
+        lo_cm = ti.i32(0)
+        new_n_cm = ti.i32(0)
+        if do_compact != 0 and use_gpu_spans != 0 and box_ok:
+            lo_cm = (fields.vor_box[0] - spec.min_cm) // spec.stride
+            hi_cm = (fields.vor_box[1] - spec.min_cm) // spec.stride + 1
+            new_n_cm = hi_cm - lo_cm
+        did_spans = (
+            ti.i32(1)
+            if (do_compact != 0 and use_gpu_spans != 0 and box_ok and n_alive > 0 and (n_alive < n_u or lo_cm > 0 or new_n_cm != n_cm_coarse))
+            else ti.i32(0)
+        )
+        fields.vor_compact_meta[0] = n_alive
+        fields.vor_compact_meta[1] = did_surf
+        fields.vor_compact_meta[2] = did_spans
+        fields.vor_compact_meta[3] = new_n_cm
+        fields.vor_compact_meta[4] = lo_cm
+    for b in range(n_blk * ti.min(1, fields.vor_compact_meta[1] + fields.vor_compact_meta[2])):
+        lo = b << 8
+        hi = ti.min(n_u, lo + 256)
+        pos = fields.vor_block_off[b]
+        for u in range(lo, hi):
+            if fields.vor_u_alive[u] != 0:
+                fields.vor_alive_idx[pos] = u
+                pos += 1
+    for new_u in range(fields.vor_compact_meta[0] * fields.vor_compact_meta[1]):
+        old_u = fields.vor_alive_idx[new_u]
+        for d in ti.static(range(4)):
+            eff_dst[new_u, d] = eff_src[old_u, d]
+            grt_dst[new_u, d] = grt_src[old_u, d]
+            mm_dst[new_u, d] = mm_src[old_u, d]
+    for idx in range(fields.vor_compact_meta[0] * fields.vor_compact_meta[3] * fields.vor_compact_meta[2]):
+        new_n_cm = fields.vor_compact_meta[3]
+        new_u = idx // new_n_cm
+        c = idx - new_u * new_n_cm
+        old_u = fields.vor_alive_idx[new_u]
+        spans_dst[new_u, c] = spans_src[old_u, fields.vor_compact_meta[4] + c]
+
+
+@ti.kernel
+def pincer_scan_fused_kernel(
+    spec: VoronoiPincerSpec,
+    is_unit_stride: ti.template(),
+    ctrl: ti.types.vector(8, ti.i32),  # n_j, do_sub, fuse_alive, do_timing, init_spans_val, do_compact, n_cm_coarse, use_gpu_spans
+    dual_flat: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    spans: _I32_ROWS,
+    eff: _F32_ROWS, great: _F32_ROWS, bounds: _I32_ROWS,
+    eff_dst: _F32_ROWS, grt_dst: _F32_ROWS, mm_dst: _I32_ROWS, spans_dst: _I32_ROWS,
+    sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    v_meta_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    box_out: ti.types.ndarray(dtype=ti.i32, ndim=1),  # [cm_lo, cm_hi, fm_lo, fm_hi, n_alive, did_surf, did_spans, new_n_cm]
+    b_sl_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    b_meta_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    alive_out: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    timing_out: ti.types.ndarray(dtype=ti.i32, ndim=2),
+):
+    """Single-chunk FG Pincer prep + optional span init + scan + on-device compaction + readback in ONE Vulkan sync."""
+    n_j, do_sub, fuse_alive, do_timing = ctrl[0], ctrl[1], ctrl[2], ctrl[3]
+    init_spans_val, do_compact, n_cm_coarse, use_gpu_spans = ctrl[4], ctrl[5], ctrl[6], ctrl[7]
+    _pincer_prep_from_flat(n_j, do_sub, do_timing, dual_flat)
+    init_u = spec.n_u if init_spans_val >= 0 else 0
+    init_c = n_cm_coarse if init_spans_val >= 0 else 0
+    for u, c in ti.ndrange(init_u, init_c):
+        spans[u, c] = init_spans_val
+    _voronoi_pincer_chunk_body(spec, is_unit_stride, spans, eff, great, bounds)
+    _compact_pincer_on_device(
+        spec, do_compact, use_gpu_spans, n_cm_coarse,
+        eff, great, bounds, eff_dst, grt_dst, mm_dst, spans, spans_dst,
+    )
+    _read_pincer_body(
+        ti.Vector([n_j, do_sub, fuse_alive, do_timing]),
+        sl_out, v_meta_out, box_out, b_sl_out, b_meta_out, alive_out, timing_out,
+    )
+    for d in ti.static(range(4)):
+        box_out[4 + d] = fields.vor_compact_meta[d]
