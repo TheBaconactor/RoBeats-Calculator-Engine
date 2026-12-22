@@ -37,8 +37,8 @@ from .greats import (
     casual_classes,
     cell_lines,
     cell_sums,
-    explanation_costs,
     great_points_fit,
+    group_lines,
     head_witness,
 )
 from .invert import score_ceiling
@@ -441,36 +441,19 @@ class FoundLines:
     surfaces: dict = field(default_factory=dict)
 
 
-@jit(nopython=True, cache=True)
-def _stat_keys(lines):
-    """Five stat digits in base 161 need more than 32 bits."""
-    keys = np.empty(len(lines), dtype=np.int64)
-    for i, row in enumerate(lines):
-        keys[i] = (((np.int64(row[1]) * _AXIS + row[2]) * _AXIS + row[3]) * _AXIS + row[4]) * _AXIS + row[7]
-    return keys
-
-
-def _stat_lines(song: ReverseSong, timelines: Timelines, query: LineQuery) -> FoundLines:
-    """The lines of a query, the plausible first: a play near chart time, gems a player would leave alone."""
+def _line_hits(song: ReverseSong, timelines: Timelines, query: LineQuery):
     points = song.curves.f64["Perfect Points"]
     rows, complete = line_rows(song.gpu, timelines.tables, query)
     cells = timelines.bands, timelines.cell_start, timelines.cells
-    held, written = cell_lines(rows, query.power, points, cells, (song.vertex_values, song.vertex_prices), MAX_ROWS)
-    complete = complete and written <= MAX_ROWS
-    keys = ((_stat_keys(held) + 1) << 16) + held[:, 5]
-    ordered = np.argsort(keys, kind="stable")
-    held, keys = held.take(ordered, axis=0), keys[ordered]
-    edges = np.ones(len(keys) + 1, dtype=bool)
-    edges[1:-1] = keys[1:] != keys[:-1]
-    bounds = np.flatnonzero(edges)
-    targets = held[bounds[:-1]]
-    targets[:, 0] = rows[targets[:, 0], 0]
-    spans = np.column_stack((bounds[:-1], bounds[1:]))
-    del keys, ordered, bounds, edges
-    plays = np.empty(targets.shape[0])
-    explanation_costs(held, rows, query.classes, (song.chart_fever, timelines.tables.body_fever, *song.notes[::-1], _LOG_FACTORIAL), spans, plays)
-    row_ids = held[:, 0].copy()
-    del held
+    keys, refs, count, within_budget = cell_lines(rows, query.power, points, cells, (song.vertex_values, song.vertex_prices), MAX_ROWS)
+    return rows, keys, refs, count, complete and within_budget
+
+
+def _stat_lines(song: ReverseSong, timelines: Timelines, query: LineQuery) -> FoundLines:
+    rows, keys, refs, count, complete = _line_hits(song, timelines, query)
+    tables = song.chart_fever, timelines.tables.body_fever, *song.notes[::-1], _LOG_FACTORIAL
+    targets, plays, row_ids, spans = group_lines(keys, refs, np.argsort(keys, kind="stable"), rows, query.classes, tables, count)
+    del keys, refs
     costs, offsets, weight = line_costs(targets, song.space.gems, song.score_tables, plays, query.greats, query.power, query.score / song.top)
     shuffled = np.random.default_rng(0).permutation(costs.shape[0])
     plausible = shuffled[np.argsort(costs[shuffled], kind="stable")]
@@ -553,9 +536,10 @@ def _played_set(song: ReverseSong, worn: FoundSet, lines: FoundLines, t: int) ->
     line with the same Great points has the same surfaces, found once."""
     chart = song.chart
     scored = factors(worn.stats, song.curves, chart.primary, chart.secondary)
-    rows = lines.rows[lines.row_ids[lines.spans[t, 0] : lines.spans[t, 1]]]
-    fitting = rows if lines.query.classes.shape[0] == 0 else rows[rows[:, 5] == scored.great_base]
-    for row in fitting[:_ROWS_PER_SET]:
+    ids = lines.row_ids[slice(*lines.spans[t])]
+    if len(lines.query.classes):
+        ids = ids[lines.rows[ids, 5] == scored.great_base]
+    for row in lines.rows[ids[:_ROWS_PER_SET]]:
         key = (*row.tolist(), scored.great_base)
         if key not in lines.surfaces:
             lines.surfaces[key] = _played_surface(song, scored, row, lines)
@@ -857,9 +841,10 @@ def _row_keys(play: PlayInfo, song: ReverseSong) -> tuple[np.ndarray, bool]:
         if classes is None or classes.shape[0] > MAX_CLASSES:
             every_line = False
         elif greats == 0 or classes.shape[0]:
-            lines = _stat_lines(song, _timelines_of(song, greats, False), LineQuery(int(play.score), play.gear_power, greats, classes, _SHARED_BASES))
-            every_line = every_line and lines.complete
-            keys.append(_stat_keys(lines.targets))
+            query = LineQuery(play.score, play.gear_power, greats, classes, _SHARED_BASES)
+            _, packed, _, _, complete = _line_hits(song, _timelines_of(song, greats, False), query)
+            every_line = every_line and complete
+            keys.append(packed >> 16)
     return (np.unique(np.concatenate(keys)) if keys else np.empty(0, dtype=np.int64)), every_line
 
 
@@ -874,4 +859,6 @@ def shared_lines(rows: list[tuple[PlayInfo, ReverseSong]]) -> np.ndarray:
         if every_line:
             shared = keys if shared is None else np.intersect1d(shared, keys)
     shared = np.empty(0, dtype=np.int64) if shared is None else shared
-    return np.column_stack(((shared // _AXIS**4), (shared // _AXIS**3) % _AXIS, (shared // _AXIS**2) % _AXIS, (shared // _AXIS) % _AXIS, shared % _AXIS))
+    digits = np.column_stack(np.unravel_index(shared, (_AXIS,) * 4 + (_AXIS + 1,)))
+    digits[:, 4] -= 1
+    return digits
