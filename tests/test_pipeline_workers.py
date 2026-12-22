@@ -38,6 +38,12 @@ def _scripted_worker(worker, workers_total, events, stop, memory_limit_bytes, se
                 return
             _file_path, script, *_rest = item
             kind, _, value = script.partition(":")
+            if kind in ("write", "crash_writing"):
+                events.send(("write",))
+                assert events.recv() == "write"
+                if kind == "crash_writing":
+                    os._exit(1)
+                kind = "ok"
             if kind == "ok":
                 events.send(("done", 0, int(value)))
             elif kind == "gpu":  # the best after, squared on the GPU server via SharedMemory
@@ -133,6 +139,18 @@ def _run(monkeypatch, scripts, *, workers_count=2, stop_after=None, main=_script
         on_done=on_done, on_failed=failed.append,
     )
     return stored, sorted(done), sorted(failed)
+
+
+def test_write_grant_survives_worker_death(monkeypatch):
+    stored, done, failed = _run(monkeypatch, ["crash_writing", "write:2", "write:3"], workers_count=3)
+    assert failed == [f"crash_writing ({PRECISE})"]
+    assert stored == 2 and [after for _, _, after in done] == [2, 3]
+
+
+def test_repeat_pool_preserves_memory_cap_and_explicit_lease_count():
+    assert workers._pool_sizes(16, repeat_heavy=True) == (14, 2)
+    assert workers._pool_sizes(16, memory_limit_bytes=1, repeat_heavy=True) == (15, 1)
+    assert workers._pool_sizes(16, gpu_leases=4, repeat_heavy=True) == (12, 4)
 
 
 def test_repeats_prefer_the_warm_worker_but_remain_available_after_a_crash():

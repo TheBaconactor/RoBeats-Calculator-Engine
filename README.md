@@ -98,10 +98,10 @@ twice to force an exit, or create `bin/STOP`.
 | | `Difficulty` | `All` | `Easy`, `Normal`, `Hard` or `All` |
 | | `TargetPrimary`, `TargetSecondary` | `All` | Colors to include, e.g. `Rush` or `Flow,Beat` |
 | | `LoopForever` | `false` | Rescan and solve the queue again when it finishes |
-| `[IterationEngine]` | `SongRepeats` | `1` | Runs per solve (a chart in one timing mode) |
+| `[IterationEngine]` | `SongRepeats` | `1` | Runs per chart and timing mode. Consecutive repeats on a worker reuse validated traces and identical GPU calls (up to 4 MiB of request and response data). Each run searches, ranks and stores its boards. |
 | | `SongQueueLimit` | `0` (no limit) | Solve runs per pass: the queue takes the solves the database lacks first, then the least recently solved |
 | | `Workers` | `0` (by machine) | Total solve process budget. Automatic sizing uses the logical performance core count on Windows hybrid CPUs and a quarter of logical cores elsewhere. |
-| | `GpuLeases` | `0` (automatic) | GPU processes within that budget. Automatic sizing uses up to six based on workers and memory. A positive value requests a specific count, capped at one GPU per CPU client. [Measurements](docs/research/OPTIMIZER_REFACTOR.md#memory-and-throughput) |
+| | `GpuLeases` | `0` (automatic) | GPU processes within that budget. Automatic sizing uses up to four based on workers and memory, capped at two for queues averaging four or more runs per input. A positive value requests a specific count, capped at one GPU per CPU client. [Measurements](docs/research/OPTIMIZER_REFACTOR.md#memory-and-throughput) |
 | | `MemorySoftLimitGB` | `0` (off) | Soft memory budget used for automatic lease sizing. A CPU client exceeding its share of the budget is replaced after its song. |
 | | `MemorySoftLimitPercent` | platform default | The same limit as a share of physical memory (`0` disables) |
 

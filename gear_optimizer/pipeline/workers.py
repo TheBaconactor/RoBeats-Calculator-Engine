@@ -17,6 +17,7 @@ import sys
 import traceback
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from contextlib import ExitStack
 from multiprocessing.connection import wait
 if sys.platform == "win32":
     from multiprocessing.connection import PipeConnection as WorkerConnection
@@ -42,12 +43,14 @@ _BYTES_PER_LEASE = 5 * 1024**3 // 2  # 2.5 GiB including the corresponding CPU s
 _GPU_EXIT_S = 60.0
 
 
-def _pool_sizes(workers: int, gpu_leases: int = 0, memory_limit_bytes: int = 0) -> tuple[int, int]:
+def _pool_sizes(workers: int, gpu_leases: int = 0, memory_limit_bytes: int = 0, *, repeat_heavy: bool = False) -> tuple[int, int]:
     """Divide the worker budget between CPU solver workers and thin multi-slot GPU servers."""
     if gpu_leases < 0:
         raise ValueError("gpu_leases must be nonnegative")
     if not gpu_leases:
         gpu_leases = min(_AUTO_LEASES, max(1, (workers + 3) // 4))
+        if repeat_heavy:
+            gpu_leases = min(2, gpu_leases)
         if memory_limit_bytes:
             gpu_leases = min(gpu_leases, max(1, memory_limit_bytes // _BYTES_PER_LEASE))
     leases = min(gpu_leases, max(1, workers // 2))
@@ -149,10 +152,13 @@ def solve_queue(
     task whose worker died fails. A stop request takes no further task and aborts searches in progress. Raises
     GpuFatalError when a GPU server is lost and RuntimeError when a worker died outside a task, after stopping the
     others."""
-    workers, leases = _pool_sizes(workers, gpu_leases, memory_limit_bytes)
+    pending = _PendingTasks(tasks, workers)
+    # With at least four runs per input on average, most searches reuse GPU calls.
+    workers, leases = _pool_sizes(
+        workers, gpu_leases, memory_limit_bytes, repeat_heavy=len(pending.repeats) >= 3 * len(pending.first),
+    )
     ctx = multiprocessing.get_context("spawn")
     stop = ctx.Event()
-    pending = _PendingTasks(tasks, workers)
     # The run's processes call no BLAS: one OpenBLAS thread, where one per core commits ~0.7 GiB per process on import.
     from gear_optimizer import settings
     settings.configure_worker_blas()
@@ -176,6 +182,7 @@ def solve_queue(
     running: dict[int, tuple[BaseProcess, WorkerConnection]] = {}  # worker -> (process, its pipe)
     working: dict[int, int] = {}  # worker -> the task it is solving
     completed: dict[int, int] = {}
+    writers: deque[int] = deque()
     finished = stored = 0
     error: Exception | None = None
     server_addrs: list[Any] = []
@@ -193,9 +200,32 @@ def solve_queue(
         writer.close()
         running[worker] = (process, reader)
 
+    def grant_write() -> None:
+        # SQLite backs off on concurrent BEGIN IMMEDIATE. Hand off directly and
+        # let the next writer proceed even if the current worker disconnected.
+        while writers:
+            try:
+                running[writers[0]][1].send("write")
+                return
+            except (EOFError, BrokenPipeError, OSError):
+                writers.popleft()
+
+    def release_write(worker: int) -> None:
+        if writers and writers[0] == worker:
+            writers.popleft()
+            grant_write()
+        elif worker in writers:
+            writers.remove(worker)
+
     def receive(worker: int, reader, event: tuple) -> None:
         nonlocal finished, stored, error
         kind = event[0]
+        if kind == "write":
+            writers.append(worker)
+            if len(writers) == 1:
+                grant_write()
+            return
+        release_write(worker)
         if kind == "ready":
             if not stop.is_set() and stop_requested():
                 stop.set()
@@ -230,8 +260,10 @@ def solve_queue(
 
     def exited(worker: int) -> None:
         nonlocal finished, error
-        process, reader = running.pop(worker)
+        process, reader = running[worker]
         drain(worker, reader)
+        release_write(worker)
+        del running[worker]
         completed.pop(worker, None)
         reader.close()
         process.join()
@@ -328,7 +360,9 @@ def _worker_main(
     from gear_optimizer.gpu.executor import is_stop_abort_exception
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.pipeline.gpu_ipc import GpuPoolClient
+    from gear_optimizer.frontier.fg_cache import release_fg_response_song_memory
     from gear_optimizer.pipeline.prepare import prepare_native_song
+    from gear_optimizer.pipeline.repeat_search import RepeatSearch
     from gear_optimizer.pipeline.solve import finish_song, run_exact_search
     from gear_optimizer.pipeline.storing import store_solve
     from gear_optimizer.store import schema, tables
@@ -358,6 +392,13 @@ def _worker_main(
         if stop.is_set() and is_stop_abort_exception(exc):
             return
         raise
+
+    def request_write() -> None:
+        events.send(("write",))
+        if events.recv() != "write":
+            raise RuntimeError("unexpected response to a write request")
+
+    repeats = None
     conn = schema.connect(paths.database, write=True)
     try:
         while not stop.is_set():
@@ -370,15 +411,24 @@ def _worker_main(
                 task = SongTask(file_path, song_name, mode, context, repeat_index, repeat_total)
                 song = prepare_native_song(task, prefetch_fg=True)
 
+                if repeats is not None and (repeat_total <= 1 or not repeats.matches(song)):
+                    release_fg_response_song_memory(repeats.bundle)
+                    repeats = None
+                if repeats is None and repeat_total > 1:
+                    repeats = RepeatSearch(song)
+
                 def run_search(limit: int):
-                    with gpu_client.lease_slot() as proxy:
+                    with ExitStack() as stack:
+                        proxy = (repeats.backend(gpu_client, stack, stop) if repeats is not None
+                                 else stack.enter_context(gpu_client.lease_slot()))
                         page, _ = run_exact_search(song, proxy, limit)
                         # A replay refill re-acquires a slot cleanly; never invoke a released slot proxy.
                         return page._replace(refill=None)
 
                 first = run_search(LOADOUTS_PER_SONG_LIMIT)
-                solved = finish_song(song, (first, run_search))
-                events.send(("done", *store_solve(conn, solved, gears, minis, checkpoint=False)))
+                solved = finish_song(song, (first, run_search), repeat_cache=repeats)
+                scores = store_solve(conn, solved, gears, minis, checkpoint=False, request_write=request_write)
+                events.send(("done", *scores))
             except GpuFatalError as exc:
                 events.send(("fatal", f"{type(exc).__name__}: {exc}"))
                 return

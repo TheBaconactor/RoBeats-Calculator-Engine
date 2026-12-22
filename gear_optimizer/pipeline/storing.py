@@ -3,7 +3,7 @@ holds."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from gear_optimizer.gamedata import Gear, Mini
 from gear_optimizer.pipeline.canonical import canonical_rows
 from gear_optimizer.pipeline.results import SongSolve
@@ -13,12 +13,15 @@ from gear_optimizer.store.records import Loadout
 
 
 def store_solve(
-    conn, solve: SongSolve, gears: Mapping[str, Gear], minis: Mapping[str, Mini], *, checkpoint: bool = True
+    conn, solve: SongSolve, gears: Mapping[str, Gear], minis: Mapping[str, Mini], *, checkpoint: bool = True,
+    request_write: Callable[[], None] | None = None,
 ) -> tuple[int, int]:
     """Canonicalize a solved song, merge it into its boards and print the stored bests; the boards' best score (base or
     FG) before and after."""
     rows = canonical_rows(solve, gears, minis)
     mode = solve.timed.mode
+    if request_write is not None:
+        request_write()
     before = _best_overall(board_leaders(conn, mode, solve.song, solve.tier))
     store_results(conn, mode, solve.song, solve.tier, rows, checkpoint=checkpoint)
     boards = board_leaders(conn, mode, solve.song, solve.tier)
