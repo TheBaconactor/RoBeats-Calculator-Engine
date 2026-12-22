@@ -443,6 +443,7 @@ def _row_with_greats(song, catalog, rng, greats):
     return play_info(played, gear_power(player.stats, song.chart), "Compete")
 
 
+@pytest.mark.filterwarnings("error:overflow encountered in scalar multiply:RuntimeWarning")
 def test_near_timelines_walked_for_eight_greats_do_not_serve_more(song):
     """The near timelines of up to _GREATS_WALKED Greats share a cell's head with its chart-time timeline; more need not.
     Both used to sit in one cache slot keyed by the walk alone, so whichever Great count looked up first served the other
@@ -620,3 +621,21 @@ def test_prepared_song_shares_catalog_and_packed_surface_storage():
         tables = timeline.tables
         assert np.shares_memory(tables.words, tables.bits)
         assert np.shares_memory(tables.body_fever, tables.counts)
+        bits = np.unpackbits(tables.bits[:, 4:].view(np.uint8), axis=1, bitorder="little")
+        assert bits.any(axis=1).all()
+        np.testing.assert_array_equal(tables.counts[:, 1], bits.argmax(axis=1))
+        np.testing.assert_array_equal(tables.counts[:, 2], bits.shape[1] - 1 - bits[:, ::-1].argmax(axis=1))
+
+
+def test_gpu_scratch_size_does_not_change_search_prefix(song, monkeypatch):
+    from gear_optimizer.reverse import gpu_lines
+
+    plays = [PlayInfo(4_666_274), PlayInfo(2_000_000)]
+    expected = [asdict(reverse_score(play, song)) for play in plays]
+    assert expected[0]["sets"] and not expected[1]["finished"]
+    tables, ti = gpu_lines.tables, gpu_lines.ti
+    assert tables.pairs.shape[0] * 8 + tables.rows.shape[0] * 16 <= 36 << 20
+    # Force both sizing passes with real device buffers, including on a budget-limited search.
+    monkeypatch.setattr(tables, "pairs", ti.Vector.ndarray(2, dtype=ti.i32, shape=1 << 17))
+    monkeypatch.setattr(tables, "rows", ti.Vector.ndarray(4, dtype=ti.i32, shape=1))
+    assert [asdict(reverse_score(play, song)) for play in plays] == expected

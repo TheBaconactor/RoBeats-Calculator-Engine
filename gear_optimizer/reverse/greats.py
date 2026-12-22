@@ -171,7 +171,7 @@ def cell_lines(rows, power, points, cells_of, ceiling, max_rows):
     bands, cell_start, cells = cells_of
     values, prices = ceiling
     cap = min(max(rows.shape[0] * 2, 1024), max_rows) if max_rows > 0 else 0
-    out = np.empty((cap, 8), dtype=np.int64)
+    out = np.empty((cap, 8), dtype=np.int32)
     found = 0
     for r in range(rows.shape[0]):
         u, cm, fm, base, stat = rows[r, 0], rows[r, 1], rows[r, 2], rows[r, 3], rows[r, 6]
@@ -198,7 +198,7 @@ def cell_lines(rows, power, points, cells_of, ceiling, max_rows):
                         return out, found + 1
                     if found == out.shape[0]:
                         next_cap = min(out.shape[0] * 2, max_rows)
-                        grown = np.empty((next_cap, 8), dtype=np.int64)
+                        grown = np.empty((next_cap, 8), dtype=np.int32)
                         grown[:found] = out
                         out = grown
                     line = out[found]
@@ -239,13 +239,13 @@ def explanation_costs(held, rows, classes, tables, spans, out):
 
 
 @jit(nopython=True, cache=True)
-def great_points_fit(found, greats, held, rows, spans, out):
+def great_points_fit(found, greats, row_ids, rows, spans, out):
     """Into out, per found loadout (its target at column 16), whether a row of its line has its Great points."""
     for r in range(found.shape[0]):
         first, last = spans[found[r, 16], 0], spans[found[r, 16], 1]
         out[r] = False
         for k in range(first, last):
-            if rows[held[k, 0], 5] == greats[r]:
+            if rows[row_ids[k], 5] == greats[r]:
                 out[r] = True
                 break
 
@@ -259,31 +259,23 @@ def band_surfaces(surfaces, relief, sums, band, body_total):
     pattern, body_fever, cell_start, cells, chart_fever = surfaces
     walked = pattern.shape[0]
     if band == 0:
-        strictly_ordered = True
-        for u in range(1, walked):
-            if pattern[u] == pattern[u - 1] and body_fever[u] <= body_fever[u - 1]:
-                strictly_ordered = False
-                break
-        if strictly_ordered:
-            bands = np.empty((walked, 2), dtype=np.int64)
-            off = np.full(walked, body_total + 1, dtype=np.int64)
-            for u in range(walked):
-                bands[u, 0], bands[u, 1] = u, u + 1
-                bf = body_fever[u]
-                for k in range(cell_start[u], cell_start[u + 1]):
-                    off[u] = min(off[u], abs(bf - chart_fever[cells[k]]))
-            return pattern.copy(), body_fever.copy(), relief.copy(), sums.copy(), bands, off
+        bands = np.empty((walked, 2), dtype=np.int64)
+        off = np.full(walked, body_total + 1, dtype=np.int64)
+        for u in range(walked):
+            bands[u, 0], bands[u, 1] = u, u + 1
+            for k in range(cell_start[u], cell_start[u + 1]):
+                off[u] = min(off[u], abs(body_fever[u] - chart_fever[cells[k]]))
+        return pattern, body_fever, relief, sums, bands, off
+    # Count the union of the sorted intervals without allocating the gaps between them.
     total = 0
-    first = 0
-    while first < walked:
-        last = first
-        while last + 1 < walked and pattern[last + 1] == pattern[first]:
-            last += 1
-        total += min(body_fever[last] + band, body_total) - max(body_fever[first] - band, 0) + 1
-        first = last + 1
+    for u in range(walked):
+        start = max(body_fever[u] - band, 0)
+        if u and pattern[u] == pattern[u - 1]:
+            start = max(start, body_fever[u - 1] + band + 1)
+        total += max(0, min(body_total, body_fever[u] + band) - start + 1)
     out_pattern = np.empty(total, dtype=np.int32)
     out_body = np.empty(total, dtype=np.int32)
-    out_relief = np.full((total, relief.shape[1]), -1.0e18)
+    out_relief = np.full((total, relief.shape[1]), -np.inf, dtype=np.float32)
     out_sums = np.zeros((total, sums.shape[1]), dtype=np.int64)
     bands = np.empty((total, 2), dtype=np.int64)
     off = np.full(total, body_total + 1, dtype=np.int64)
@@ -298,17 +290,19 @@ def band_surfaces(surfaces, relief, sums, band, body_total):
                 low += 1
             while high <= last and body_fever[high] <= body + band:
                 high += 1
+            if low == high:
+                continue
             out_pattern[at], out_body[at] = pattern[first], body
             bands[at, 0], bands[at, 1] = low, high
             for u in range(low, high):
-                out_relief[at] = np.maximum(out_relief[at], relief[u])
+                for j in range(relief.shape[1]):
+                    out_relief[at, j] = max(out_relief[at, j], relief[u, j])
                 out_sums[at] |= sums[u]
             for k in range(cell_start[low], cell_start[high]):
                 off[at] = min(off[at], abs(body - chart_fever[cells[k]]))
             at += 1
         first = last + 1
-    kept = bands[:, 1] > bands[:, 0]
-    return out_pattern[kept], out_body[kept], out_relief[kept], out_sums[kept], bands[kept], off[kept]
+    return out_pattern, out_body, out_relief, out_sums, bands, off
 
 
 @jit(nopython=True, cache=True)
