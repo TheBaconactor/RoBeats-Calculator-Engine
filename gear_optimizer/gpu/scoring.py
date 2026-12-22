@@ -8,6 +8,7 @@ float order, and exact scores cost the head's notes only where the exact body an
 floor."""
 
 from collections.abc import Mapping
+from functools import lru_cache
 
 import numpy as np
 
@@ -40,7 +41,13 @@ GpuColorFlags = ti.types.struct(**dict.fromkeys(COLOR_FLAG_KEYS, ti.i32))
 
 
 def gpu_color_flags(flags: Mapping[str, int]) -> GpuColorFlags:
-    return GpuColorFlags(**{key: flags[key] for key in COLOR_FLAG_KEYS})
+    return _color_args(tuple(flags[key] for key in COLOR_FLAG_KEYS))
+
+
+@lru_cache(maxsize=64)
+def _color_args(values: tuple[int, ...]) -> GpuColorFlags:
+    """Host-side kernel constants, passed by value. No song data or device state."""
+    return GpuColorFlags(**dict(zip(COLOR_FLAG_KEYS, values, strict=True)))
 
 
 @ti.func

@@ -85,7 +85,7 @@ _FIELDS = {
     "swap_center_stats": (ti.i16, MAX_SWAP_CENTERS, 7),
     "swap_count": (ti.i32, 4),
     # Evaluation: per-slot memo, unique uncached rows, and each genome's winner.
-    "ga_eval_cache_stats": (ti.i32, (GPU_SLOTS, GA_EVAL_CACHE_SIZE), 7),
+    "ga_eval_cache_stats": (ti.i16, (GPU_SLOTS, GA_EVAL_CACHE_SIZE), 7),
     "ga_eval_cache_results": (ti.i32, (GPU_SLOTS, GA_EVAL_CACHE_SIZE), GA_WINNER_COLS),
     "ga_eval_cache_owner": (ti.i32, (GPU_SLOTS, GA_EVAL_CACHE_SIZE)),
     "ga_eval_dirty_slots": (ti.i32, MAX_GENOMES),

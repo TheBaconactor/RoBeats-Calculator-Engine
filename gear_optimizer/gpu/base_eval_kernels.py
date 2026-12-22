@@ -142,11 +142,12 @@ def _scatter_results(slot: ti.i32, g_start: ti.i32, g_end: ti.i32, min_floor: ti
             owner = fields.ga_eval_cache_owner[slot, c_slot]
             if owner < g_end and (min_floor == 0 or fields.chunk_best_results[owner, 0] - 1 >= min_floor):
                 for i in ti.static(range(7)):
-                    fields.ga_eval_cache_stats[slot, c_slot][i] = ti.cast(fields.genome_base_stats[owner][i], ti.i32)
+                    fields.ga_eval_cache_stats[slot, c_slot][i] = fields.genome_base_stats[owner][i]
                 for i in ti.static(range(GA_WINNER_COLS)):
                     fields.ga_eval_cache_results[slot, c_slot][i] = fields.chunk_best_results[owner, i]
-    for idx in range(fields.ga_eval_dirty_count[0]):
-        fields.ga_eval_cache_owner[slot, fields.ga_eval_dirty_slots[idx]] = MAX_GENOMES
+            # Only the first successful claim enqueues a slot. Its scatter
+            # thread is the sole reader of this owner after representative selection.
+            fields.ga_eval_cache_owner[slot, c_slot] = MAX_GENOMES
     for _ in range(1):
         fields.ga_eval_dirty_count[0] = 0
 

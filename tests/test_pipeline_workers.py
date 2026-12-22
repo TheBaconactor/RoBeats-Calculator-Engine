@@ -147,12 +147,6 @@ def test_write_grant_survives_worker_death(monkeypatch):
     assert stored == 2 and [after for _, _, after in done] == [2, 3]
 
 
-def test_repeat_pool_preserves_memory_cap_and_explicit_lease_count():
-    assert workers._pool_sizes(16, repeat_heavy=True) == (14, 2)
-    assert workers._pool_sizes(16, memory_limit_bytes=1, repeat_heavy=True) == (15, 1)
-    assert workers._pool_sizes(16, gpu_leases=4, repeat_heavy=True) == (12, 4)
-
-
 def test_repeats_prefer_the_warm_worker_but_remain_available_after_a_crash():
     context = SharedRunContext(curves={}, gears={}, minis={})
     tasks = [SongTask("a.txt", "A", mode, context, repeat, 3)
@@ -312,7 +306,7 @@ def test_pincer_rejects_a_mismatched_or_lost_resident_timeline(monkeypatch):
         device.ensure_pincer_base_dp(None, None)
 
 
-@pytest.mark.parametrize("count,sizes", [(1, (1, 1)), (2, (1, 1)), (4, (3, 1)), (6, (4, 2)), (12, (9, 3)), (16, (12, 4))])
+@pytest.mark.parametrize("count,sizes", [(1, (1, 1)), (2, (1, 1)), (4, (3, 1)), (6, (4, 2)), (12, (9, 3)), (16, (13, 3))])
 def test_worker_budget_reserves_one_client_per_gpu_lease(count, sizes):
     assert workers._pool_sizes(count) == sizes
 
@@ -320,6 +314,7 @@ def test_worker_budget_reserves_one_client_per_gpu_lease(count, sizes):
 def test_auto_leases_consider_memory_and_explicit_leases_preserve_client_capacity():
     assert workers._pool_sizes(16, memory_limit_bytes=8 * 1024**3) == (13, 3)
     assert workers._pool_sizes(16, memory_limit_bytes=1) == (15, 1)
+    assert workers._pool_sizes(16, gpu_leases=4) == (12, 4)
     assert workers._pool_sizes(16, gpu_leases=5) == (11, 5)
     assert workers._pool_sizes(16, gpu_leases=12) == (8, 8)
     with pytest.raises(ValueError, match="gpu_leases"):

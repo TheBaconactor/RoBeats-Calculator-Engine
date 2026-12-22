@@ -17,7 +17,6 @@ import sys
 import traceback
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from contextlib import ExitStack
 from multiprocessing.connection import wait
 if sys.platform == "win32":
     from multiprocessing.connection import PipeConnection as WorkerConnection
@@ -35,22 +34,20 @@ logger = logging.getLogger(__name__)
 _POLL_S = 0.2
 # A worker's exit code when it left to release memory (0: the queue ended, a stop request or a lost GPU).
 _EXIT_FOR_MEMORY = 3
-# Each thin multi-slot GPU server holds GPU_SLOTS=3 resident songs; up to 4 servers saturate a single GPU with far
-# less RAM (~1.3 GiB host commit per runtime) and VRAM than coarse single-song leases.
-_AUTO_LEASES = 4
+# Three servers keep nine songs resident while limiting per-runtime RAM and VRAM.
+# Explicit GpuLeases still overrides automatic sizing.
+_AUTO_LEASES = 3
 _BYTES_PER_LEASE = 5 * 1024**3 // 2  # 2.5 GiB including the corresponding CPU solver workers
 # How long a GPU process may take to finalize Taichi (persisting the offline kernel cache) once the run ends.
 _GPU_EXIT_S = 60.0
 
 
-def _pool_sizes(workers: int, gpu_leases: int = 0, memory_limit_bytes: int = 0, *, repeat_heavy: bool = False) -> tuple[int, int]:
+def _pool_sizes(workers: int, gpu_leases: int = 0, memory_limit_bytes: int = 0) -> tuple[int, int]:
     """Divide the worker budget between CPU solver workers and thin multi-slot GPU servers."""
     if gpu_leases < 0:
         raise ValueError("gpu_leases must be nonnegative")
     if not gpu_leases:
         gpu_leases = min(_AUTO_LEASES, max(1, (workers + 3) // 4))
-        if repeat_heavy:
-            gpu_leases = min(2, gpu_leases)
         if memory_limit_bytes:
             gpu_leases = min(gpu_leases, max(1, memory_limit_bytes // _BYTES_PER_LEASE))
     leases = min(gpu_leases, max(1, workers // 2))
@@ -152,13 +149,10 @@ def solve_queue(
     task whose worker died fails. A stop request takes no further task and aborts searches in progress. Raises
     GpuFatalError when a GPU server is lost and RuntimeError when a worker died outside a task, after stopping the
     others."""
-    pending = _PendingTasks(tasks, workers)
-    # With at least four runs per input on average, most searches reuse GPU calls.
-    workers, leases = _pool_sizes(
-        workers, gpu_leases, memory_limit_bytes, repeat_heavy=len(pending.repeats) >= 3 * len(pending.first),
-    )
+    workers, leases = _pool_sizes(workers, gpu_leases, memory_limit_bytes)
     ctx = multiprocessing.get_context("spawn")
     stop = ctx.Event()
+    pending = _PendingTasks(tasks, workers)
     # The run's processes call no BLAS: one OpenBLAS thread, where one per core commits ~0.7 GiB per process on import.
     from gear_optimizer import settings
     settings.configure_worker_blas()
@@ -360,9 +354,7 @@ def _worker_main(
     from gear_optimizer.gpu.executor import is_stop_abort_exception
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.pipeline.gpu_ipc import GpuPoolClient
-    from gear_optimizer.frontier.fg_cache import release_fg_response_song_memory
     from gear_optimizer.pipeline.prepare import prepare_native_song
-    from gear_optimizer.pipeline.repeat_search import RepeatSearch
     from gear_optimizer.pipeline.solve import finish_song, run_exact_search
     from gear_optimizer.pipeline.storing import store_solve
     from gear_optimizer.store import schema, tables
@@ -398,7 +390,6 @@ def _worker_main(
         if events.recv() != "write":
             raise RuntimeError("unexpected response to a write request")
 
-    repeats = None
     conn = schema.connect(paths.database, write=True)
     try:
         while not stop.is_set():
@@ -409,24 +400,16 @@ def _worker_main(
             file_path, song_name, mode, repeat_index, repeat_total = item
             try:
                 task = SongTask(file_path, song_name, mode, context, repeat_index, repeat_total)
-                song = prepare_native_song(task, prefetch_fg=True)
-
-                if repeats is not None and (repeat_total <= 1 or not repeats.matches(song)):
-                    release_fg_response_song_memory(repeats.bundle)
-                    repeats = None
-                if repeats is None and repeat_total > 1:
-                    repeats = RepeatSearch(song)
+                song = prepare_native_song(task, prefetch_fg=True, cache_shortlist=False)
 
                 def run_search(limit: int):
-                    with ExitStack() as stack:
-                        proxy = (repeats.backend(gpu_client, stack, stop) if repeats is not None
-                                 else stack.enter_context(gpu_client.lease_slot()))
+                    with gpu_client.lease_slot() as proxy:
                         page, _ = run_exact_search(song, proxy, limit)
                         # A replay refill re-acquires a slot cleanly; never invoke a released slot proxy.
                         return page._replace(refill=None)
 
                 first = run_search(LOADOUTS_PER_SONG_LIMIT)
-                solved = finish_song(song, (first, run_search), repeat_cache=repeats)
+                solved = finish_song(song, (first, run_search))
                 scores = store_solve(conn, solved, gears, minis, checkpoint=False, request_write=request_write)
                 events.send(("done", *scores))
             except GpuFatalError as exc:

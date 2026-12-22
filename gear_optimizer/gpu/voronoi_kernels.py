@@ -186,7 +186,8 @@ def _reset_voronoi_subboxes(n_j: ti.i32, do_sub: ti.i32, pincer: ti.template()):
     tot_b = n_j * VORONOI_SUB_BINS if do_sub != 0 else 0
     for b, j in ti.ndrange(tot_b, n_j):
         fields.vor_b_sl[b, j] = VORONOI_NEG_INF
-    for b in range(tot_b):
+        if j != 0:
+            continue
         fields.vor_b_cp[b, 0] = MAX_STAT
         for d in ti.static(range(1, 5)):
             fields.vor_b_cp[b, d] = 0

@@ -118,6 +118,19 @@ def _safe_close_shm(shm: SharedMemory | None, *, unlink: bool = False) -> None:
 
 def _wait_ready_handles(handles: list[Any], timeout: float) -> list[Any]:
     """Wait on OS connection handles safely even if worker count exceeds Windows' 63-handle wait cap."""
+    if os.name == "nt":
+        # Our messages are nonempty. PipeConnection.poll(0) also starts a
+        # cancellable overlapped read for each empty pipe on Windows.
+        from _winapi import PeekNamedPipe
+        ready = []
+        for handle in handles:
+            try:
+                if PeekNamedPipe(handle.fileno())[0]:
+                    ready.append(handle)
+            except (EOFError, OSError):
+                ready.append(handle)
+        if ready or timeout == 0:
+            return ready
     if len(handles) <= 60:
         return list(wait(handles, timeout=timeout))
     ready = list(wait(handles[:60], timeout=min(timeout, 0.005)))

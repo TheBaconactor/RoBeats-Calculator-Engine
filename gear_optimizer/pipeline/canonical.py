@@ -270,7 +270,8 @@ def canonical_rows(
 def row_order(count: int, fg_indices: Sequence[int]) -> list[int]:
     """Surface indices in store order: the best, the loadouts with a winning FG result (FG stage order), the rest."""
     order = list(dict.fromkeys([0, *fg_indices])) if count else []
-    return order + [i for i in range(count) if i not in set(order)]
+    placed = set(order)
+    return order + [i for i in range(count) if i not in placed]
 
 
 def loadout_identity(

@@ -284,13 +284,28 @@ def _shortlist_min_y(frontier, surfaces, weights, reach_flat):
             x_floor = min_reach_x[i, j]
             if xo < x_floor or yo < min_reach_y[j]:
                 continue
-            x_stop = xo - GEM_BUDGET
+            # A matching surface one gem back gives strictly more residual budget
+            # and value. It excludes every starting key that can reach that cell.
+            # If the FF neighbour exists, only Y == yo can survive, so columns
+            # beyond xo (whose wedge top is below yo) cannot contribute either.
+            bit = np.uint64(1) << np.uint64(yo)
+            word = x * g + j
+            if beaters[word] & bit:
+                continue
+            left = xo > 0 and ((own_r[word - g * g] | beaters[word - g * g]) & bit) != 0
+            below = ((own_r[word] | beaters[word]) & (bit >> np.uint64(1))) != 0
+            if left and below:
+                if reach_flat[cell]:
+                    min_y[x, j, 0, yo] = min(min_y[x, j, 0, yo], np.int8(yo))
+                    active_yo[x, j, 0] |= bit
+                continue
+            x_stop = xo if left else xo - GEM_BUDGET
             if x_floor > x_stop:
                 x_stop = x_floor
             if x_stop < 0:
                 x_stop = 0
-            beaten_up_to = -1
-            x_start = min((MAX_STAT - i) // g, xo + min(yo, (yo * wy) // wx))
+            beaten_up_to = yo - 1 if below else -1
+            x_start = xo if below else min((MAX_STAT - i) // g, xo + min(yo, (yo * wy) // wx))
             for X in range(x_start, x_stop - 1, -1):
                 top = yo + rise[X - xo + lattice - 1]
                 x_key = i + g * X

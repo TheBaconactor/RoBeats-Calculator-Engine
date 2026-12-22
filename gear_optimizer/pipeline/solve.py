@@ -91,13 +91,13 @@ def run_exact_search(song: Any, executor: Any, limit: int = LOADOUTS_PER_SONG_LI
     return search_fg(limit), search_fg
 
 
-def finish_song(song: Any, search_result: Any, *, repeat_cache=None) -> SongSolve:
+def finish_song(song: Any, search_result: Any) -> SongSolve:
     """Materialize the FG board, expanding the exact search if it omitted possible refill rows."""
     from gear_optimizer.frontier.fg_cache import release_fg_response_song_memory
     from gear_optimizer.pipeline.fg import finish_fg
     from gear_optimizer.trace.materialize import FgTraceMaterializationCache
 
-    trace_cache = repeat_cache.traces if repeat_cache is not None else FgTraceMaterializationCache()
+    trace_cache = FgTraceMaterializationCache()
     candidates, search_fg = search_result
     limit = LOADOUTS_PER_SONG_LIMIT
     fg = song.runtime.fg
@@ -112,8 +112,7 @@ def finish_song(song: Any, search_result: Any, *, repeat_cache=None) -> SongSolv
             candidates = candidates.refill() if candidates.refill else search_fg(limit)
     finally:
         if fg.fg_response_scoring_bundle is not None:
-            if repeat_cache is None:
-                release_fg_response_song_memory(fg.fg_response_scoring_bundle.cache_key)
+            release_fg_response_song_memory(fg.fg_response_scoring_bundle.cache_key)
             fg.fg_response_scoring_bundle = None
 
 

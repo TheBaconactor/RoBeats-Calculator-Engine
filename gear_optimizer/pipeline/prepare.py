@@ -126,7 +126,7 @@ def _pool_registry(
     return *prepared, pool_key
 
 
-def prepare_native_song(task: SongTask, *, prefetch_fg: bool = True) -> NativeSong:
+def prepare_native_song(task: SongTask, *, prefetch_fg: bool = True, cache_shortlist: bool = True) -> NativeSong:
     """Prepare the song's item pools, FT/FF shortlist, and timeline frontier off the GPU owner thread."""
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 
@@ -148,12 +148,12 @@ def prepare_native_song(task: SongTask, *, prefetch_fg: bool = True) -> NativeSo
     # memory; a payload the startup cache lacks is built and persisted here, off the owner.
     frontier_load = build_or_load_timeline_frontier_payload(timed_song, context.curves)
     payload = frontier_load.payload
-    ephemeral = frontier_cache_is_ephemeral()
+    cache_shortlist = cache_shortlist and not frontier_cache_is_ephemeral()
     shortlist_key = (frontier_load.cache_key, tuple(sorted(color_flags.items())), pool_key)
-    shortlist = None if ephemeral else _SHORTLIST_CACHE.get(shortlist_key)
+    shortlist = _SHORTLIST_CACHE.get(shortlist_key) if cache_shortlist else None
     if shortlist is None:
         shortlist = ftff_shortlist(payload, reach=reach, color_flags=color_flags)
-        if not ephemeral:
+        if cache_shortlist:
             _SHORTLIST_CACHE.put(shortlist_key, shortlist)
     song = NativeSong(
         config=NativeSongConfig(

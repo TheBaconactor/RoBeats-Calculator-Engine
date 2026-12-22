@@ -501,7 +501,8 @@ def read_pincer_kernel(
 
 
 @ti.func
-def _pincer_prep_from_flat(n_j: ti.i32, do_sub: ti.i32, do_timing: ti.i32, dual_flat: ti.types.ndarray(dtype=ti.f32, ndim=1)):
+def _pincer_prep_from_flat(n_j: ti.i32, do_sub: ti.i32, do_timing: ti.i32,
+                           dual_flat: ti.types.ndarray(dtype=ti.f32, ndim=1), timing_out: _I32_ROWS):
     """Unpack single contiguous dual_flat = [lams(n_j*5), mus(n_j*5), v_elem(n_j*91), v_free(n_j*91), cost_e(15*13), cost_f(15*13)]."""
     k_len = GEM_BUDGET + 1
     off_mu = n_j * 5
@@ -524,7 +525,9 @@ def _pincer_prep_from_flat(n_j: ti.i32, do_sub: ti.i32, do_timing: ti.i32, dual_
         fields.vor_m3[m] = dual_flat[mb + 3]
         fields.vor_m4[m] = dual_flat[mb + 4]
     _reset_voronoi_subboxes(n_j, do_sub, True)
-    for cell in range(GRID_SIZE * GRID_SIZE * do_timing):
+    # The host supplies the unique FT/FF cells to read back for this scan.
+    for row in range(timing_out.shape[0] * do_timing):
+        cell = timing_out[row, 0]
         for d in ti.static(range(6)):
             fields.vor_timing_cells[cell, d] = MAX_STAT + 1 if d < 4 else 0
     for j, k in ti.ndrange(n_j, k_len):
@@ -630,7 +633,7 @@ def pincer_scan_fused_kernel(
     """Single-chunk FG Pincer prep + optional span init + scan + on-device compaction + readback in ONE Vulkan sync."""
     n_j, do_sub, fuse_alive, do_timing = ctrl[0], ctrl[1], ctrl[2], ctrl[3]
     init_spans_val, do_compact, n_cm_coarse, use_gpu_spans = ctrl[4], ctrl[5], ctrl[6], ctrl[7]
-    _pincer_prep_from_flat(n_j, do_sub, do_timing, dual_flat)
+    _pincer_prep_from_flat(n_j, do_sub, do_timing, dual_flat, timing_out)
     init_u = spec.n_u if init_spans_val >= 0 else 0
     init_c = n_cm_coarse if init_spans_val >= 0 else 0
     for u, c in ti.ndrange(init_u, init_c):

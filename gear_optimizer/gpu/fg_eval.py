@@ -1,5 +1,8 @@
 """Exact Force Greats gem search kernels."""
 
+from functools import lru_cache
+
+from gear_optimizer.core.color_flags import COLOR_FLAG_KEYS
 from gear_optimizer.gamedata import COMBO_RAMP_NOTES
 from gear_optimizer.rules import ELEMENT_GEM_GAIN, STAT_GEM_ELEMENT_GAIN, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
 
@@ -36,7 +39,6 @@ from .scoring import (
 
 FgSongSpec = ti.types.struct(
     slot=ti.i32,
-    n_batch=ti.i32,
     budget=ti.i32,
     single_color=ti.i32,
     ft_p=ti.i32,
@@ -54,11 +56,16 @@ FgSongSpec = ti.types.struct(
 )
 
 
-def _fg_song_spec(n_batch: int, budget: int, flags: dict[str, int], single_color: int, slot: int = 0) -> FgSongSpec:
+def _fg_song_spec(budget: int, flags: dict[str, int], single_color: int, slot: int = 0) -> FgSongSpec:
+    return _fg_constants(budget, tuple(flags[key] for key in COLOR_FLAG_KEYS), single_color, slot)
+
+
+@lru_cache(maxsize=128)
+def _fg_constants(budget: int, values: tuple[int, ...], single_color: int, slot: int) -> FgSongSpec:
+    flags = dict(zip(COLOR_FLAG_KEYS, values, strict=True))
     sg, eg = STAT_GEM_ELEMENT_GAIN, ELEMENT_GEM_GAIN
     return FgSongSpec(
         slot=slot,
-        n_batch=n_batch,
         budget=budget,
         single_color=single_color,
         ft_p=sg * flags["is_p_ft"],
@@ -387,7 +394,7 @@ def _fg_score_one_cell(
 
 @ti.func
 def _setup_loadouts(
-    spec: FgSongSpec,
+    n_batch: ti.i32, spec: FgSongSpec,
     flags: GpuColorFlags,
     stats_in: _I32_2D,
     floors_in: _I32_1D,
@@ -404,7 +411,7 @@ def _setup_loadouts(
     s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
     for _ in range(1):
         fields.fg_work_count[0] = 0
-    for c in range(spec.n_batch):
+    for c in range(n_batch):
         st = ti.Vector.zero(ti.i32, 7)
         fl = 0
         if resident != 0:
@@ -437,7 +444,7 @@ def _setup_loadouts(
 
 @ti.func
 def _seed_loadouts(
-    spec: FgSongSpec,
+    n_batch: ti.i32, spec: FgSongSpec,
     flags: GpuColorFlags,
     surf_data: _I32_2D,
     pat_words: _U32_2D,
@@ -451,7 +458,7 @@ def _seed_loadouts(
     ft_d, ff_d = ft_gain - w_ov, ff_gain - w_ov
     ft_dom, ff_dom = ti.i32(1 if ft_gain < w_ov else 0), ti.i32(1 if ff_gain < w_ov else 0)
     s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
-    for c in range(spec.n_batch):
+    for c in range(n_batch):
         if fields.fg_in_floor[c] >= 0:
             continue
         st = fields.fg_in_stats[c]
@@ -489,7 +496,7 @@ def _seed_loadouts(
 
 @ti.func
 def _score_lanes(
-    spec: FgSongSpec, flags: GpuColorFlags, surf_data: _I32_2D, pat_words: _U32_2D, pat_meta: _I32_2D,
+    n_batch: ti.i32, spec: FgSongSpec, flags: GpuColorFlags, surf_data: _I32_2D, pat_words: _U32_2D, pat_meta: _I32_2D,
 ):
     """Enqueues surviving `(c, a, b, fid)` surface slices into a flat GPU work queue so dense cells spread across all CUs,
     falling back inline only if the queue fills (preserving exactness unconditionally)."""
@@ -500,7 +507,7 @@ def _score_lanes(
     ft_d, ff_d = ft_gain - w_ov, ff_gain - w_ov
     ft_dom, ff_dom = ti.i32(1 if ft_gain < w_ov else 0), ti.i32(1 if ff_gain < w_ov else 0)
     s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
-    for tid in range(spec.n_batch * FG_CELL_LANES):
+    for tid in range(n_batch * FG_CELL_LANES):
         c = tid // FG_CELL_LANES
         lane = tid - c * FG_CELL_LANES
         st = fields.fg_in_stats[c]
@@ -635,7 +642,7 @@ def fg_score_kernel(
     surf_data: _I32_2D, pat_words: _U32_2D, pat_meta: _I32_2D,
     resident: ti.i32, min_floor: ti.i32, out: _I32_2D,
 ):
-    _setup_loadouts(spec, flags, stats, floors, resident, min_floor)
-    _seed_loadouts(spec, flags, surf_data, pat_words, pat_meta)
-    _score_lanes(spec, flags, surf_data, pat_words, pat_meta)
-    _finish_winners(spec.n_batch, out, resident)
+    _setup_loadouts(out.shape[0], spec, flags, stats, floors, resident, min_floor)
+    _seed_loadouts(out.shape[0], spec, flags, surf_data, pat_words, pat_meta)
+    _score_lanes(out.shape[0], spec, flags, surf_data, pat_words, pat_meta)
+    _finish_winners(out.shape[0], out, resident)

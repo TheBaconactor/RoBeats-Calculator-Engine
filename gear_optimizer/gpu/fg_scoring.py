@@ -36,7 +36,7 @@ def score_into(
     ):
         raise ValueError("FG needs seven stats and one floor per output row")
     fg_score_kernel(
-        _fg_song_spec(n, budget, flags, single_color, slot=slot), gpu_color_flags(flags),
+        _fg_song_spec(budget, flags, single_color, slot=slot), gpu_color_flags(flags),
         stats, floors, *gpu_bufs, int(resident), min_floor or 0, out,
     )
 

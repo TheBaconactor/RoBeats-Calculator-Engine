@@ -4,7 +4,6 @@ from gear_optimizer.frontier.timeline_producer import GRID_SIZE
 
 from . import fields
 from .fields import (
-    GA_WINNER_COLS,
     ITEM_STAT_DIM,
     MAX_SLOTS,
 )
@@ -54,7 +53,8 @@ def upload_timeline_kernel(
 ):
     """Upload the song's timeline frontier into `slot` in one async launch and clear its evaluation memo."""
     for i in range(fields.GA_EVAL_CACHE_SIZE):
-        fields.ga_eval_cache_results[slot, i] = ti.Vector.zero(ti.i32, GA_WINNER_COLS)
+        # A zero score invalidates the whole entry. Hits overwrite all columns.
+        fields.ga_eval_cache_results[slot, i][0] = 0
     for _ in range(1):
         fields.song_head_len[slot] = head_len
     for ft, ff in ti.ndrange(GRID_SIZE, GRID_SIZE):
