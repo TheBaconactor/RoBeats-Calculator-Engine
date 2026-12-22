@@ -106,21 +106,17 @@ def solve_fg_exact(
 
     cached_zero: tuple | None = None
     cached_zero_sid = 0
-    if len(elig) == 0:
+
+    def expand_neighbors() -> None:
+        _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, neighbors=dual.signed.neighbors)
+
+    if 0 < len(elig) < limit:
+        expand_neighbors()
+    fg_dual = dual
+    large_pool = _pool_cardinality(inputs.slot_count) > min(_PROBE_CHUNK, stream_chunk)
+    if len(elig) < limit:
         cached_zero_sid = next_surface_id()
         cached_zero = extract_at(0.0, surface_id=cached_zero_sid)
-        if cached_zero[0].shape[0] == 0:
-            return _rank_fg(all_fg, elig, base_eff, limit, 0)
-    if len(elig) < limit:
-        _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, neighbors=dual.signed.neighbors)
-        if len(elig) < limit and cached_zero is None:
-            cached_zero_sid = next_surface_id()
-            cached_zero = extract_at(0.0, surface_id=cached_zero_sid)
-            if cached_zero[0].shape[0] == 0:
-                return _rank_fg(all_fg, elig, base_eff, limit, ceil(tk_box[0]))
-
-    fg_dual = dual
-    if cached_zero is not None:
         filtered = _filter_fg_dual(dual, cached_zero[2], cached_zero[3])
         if filtered is None:
             return _rank_fg(all_fg, elig, base_eff, limit, ceil(tk_box[0]))
@@ -128,6 +124,17 @@ def solve_fg_exact(
         mn, mx = fg_dual.min_s.tolist(), fg_dual.max_s.tolist()
         pp_box = (mn[0], mx[0])
         c_pp = (2.0 / 3.0) * float(points[pp_box[0]]) - 150.0
+
+        # Without an eligible Base center, swaps can fill the board at a low
+        # score. Still seed across timing pairs before starting the proof.
+        if not elig:
+            expand_neighbors()
+        if large_pool:
+            before = len(elig)
+            seeds = timing_seeds(fg_dual.signed.space, fg_dual.signed.orig_ids, dual.init_prices[0])
+            _score_and_record_fg(seeds, evaluators, eff_tables, fg_state, 0, limit, inputs)
+            if len(elig) > before:
+                expand_neighbors()
 
     (cost_e, cost_f, w_ov_m_ff, w_ov_m_ft), base_pincer = _init_pincer_dual(fg_dual, points, pp_box)
     base_lams, _, base_ve, _ = base_pincer
@@ -148,14 +155,6 @@ def solve_fg_exact(
             return
         floor_i = int(tk_box[0] + 0.5) if len(elig) >= limit else 0
         _score_and_record_fg(genomes[keep_idx], evaluators, eff_tables, fg_state, floor_i, limit, inputs, keep_ek)
-
-    large_pool = _pool_cardinality(inputs.slot_count) > min(_PROBE_CHUNK, stream_chunk)
-    if len(elig) < limit and large_pool:
-        seeds = timing_seeds(fg_dual.signed.space, fg_dual.signed.orig_ids, dual.init_prices[0])
-        before = len(elig)
-        _score_and_record_fg(seeds, evaluators, eff_tables, fg_state, 0, limit, inputs)
-        if len(elig) > before:
-            _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, neighbors=dual.signed.neighbors)
 
     slabs = [tk_box[0]]
     if len(elig) < limit and large_pool:

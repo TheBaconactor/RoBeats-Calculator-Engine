@@ -540,7 +540,7 @@ def test_exact_fg_eligible_leaderboard_matches_bruteforce(tmp_path, seed, primar
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
 
 
-def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
+def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path, monkeypatch):
     """Counterexample regression: Base top-K loadouts are all non-eligible (`FG == Base`) and score ABOVE every
     eligible FG loadout (`Base(C) < FG(C) < Base(#K)`). The solver must never prune C by Base `#K`."""
     ts = np.concatenate([np.linspace(0.2, 12.0, 22), np.linspace(12.25, 16.5, 38)])
@@ -678,6 +678,29 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     )
     got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
+
+    # A single swap fills a one-place board. With no eligible Base center, the
+    # large-pool search must still sample timing pairs before proving the board.
+    from dataclasses import replace
+
+    from gear_optimizer.solver import exact_fg as search
+
+    sampled = []
+    timing_seeds = search.timing_seeds
+
+    def record_seeds(*args):
+        seeds = timing_seeds(*args)
+        sampled.extend(seeds.tolist())
+        return seeds
+
+    monkeypatch.setattr(search, "timing_seeds", record_seeds)
+    dual = replace(exact_base.dual, seed_pool=None)
+    board = solve_fg_exact(
+        inputs, exact_base.selection, (bundle, payload), limit=1, stream_chunk=1,
+        context=_reference_context(dual, pincer, cpu_fg_pincer_extractor(curves), evaluate, cpu_fg),
+    )
+    assert sampled
+    _assert_ranked_leaderboard_matches(_collect_exact_fg_eligible(exact_base, board, gear_rank, mini_sig), bf_elig, 1)
 
 
 def test_base_stream_size_does_not_restart_the_search():
