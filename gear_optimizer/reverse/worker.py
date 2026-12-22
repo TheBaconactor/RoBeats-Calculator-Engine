@@ -14,8 +14,8 @@ import contextlib
 import json
 import os
 import sys
-from collections import OrderedDict
 from dataclasses import asdict, replace
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -31,23 +31,12 @@ from .loadouts import PRICED
 from .lookup import PlayInfo, ReverseSong, prepare_song, reverse_score, warm_song
 from .partial_sets import guess_set
 
-_SONGS_KEPT = 8
 # The share of a song's top the start-up lookup asks about: a bare score there was some released set's on 24 of 24 charts
 # spread over the catalog's sizes (21 at 0.97, 12 at 0.98, 1 at 0.99).
 _WARM_HEIGHT = 0.95
 
 
-def _song(path: str, songs: OrderedDict[str, ReverseSong], catalog: Catalog, curves: StatCurves) -> ReverseSong:
-    if path not in songs:
-        songs[path] = prepare_song(load_chart(path), catalog, curves)
-        while len(songs) > _SONGS_KEPT:
-            songs.popitem(last=False)
-    songs.move_to_end(path)
-    return songs[path]
-
-
-def answer(request: dict[str, Any], songs: OrderedDict[str, ReverseSong], catalog: Catalog, curves: StatCurves) -> dict[str, Any]:
-    song = _song(request["chartPath"], songs, catalog, curves)
+def answer(request: dict[str, Any], song: ReverseSong) -> dict[str, Any]:
     if request.get("prepare"):
         warm_song(song, request.get("accuracy"))
         return {"prepared": True}
@@ -91,10 +80,15 @@ def main() -> int:
         catalog, curves = load_catalog(paths().game_export), stat_curves()
         _compile_kernels(catalog, curves)
         set_memory_watchdog_limit(compute_memory_guard_limit(read_run_settings()))
-        songs: OrderedDict[str, ReverseSong] = OrderedDict()
+
+        @lru_cache(maxsize=3)
+        def song(path: str) -> ReverseSong:
+            return prepare_song(load_chart(path), catalog, curves)
+
         for line in sys.stdin:
             try:
-                reply = {"ok": True, "reverse": answer(json.loads(line), songs, catalog, curves)}
+                request = json.loads(line)
+                reply = {"ok": True, "reverse": answer(request, song(request["chartPath"]))}
             except Exception as exc:
                 # A failed request leaves nothing behind; the process keeps serving unless its GPU is gone.
                 reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "restart": is_fatal_gpu_error(exc)}

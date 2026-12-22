@@ -6,7 +6,7 @@ Every suggested set must reproduce the score with its own stats and fever timeli
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import islice
@@ -20,7 +20,7 @@ from gear_optimizer.core.team_buff import TEAM_BUFF_TIER_ORDER, team_buff_effect
 from gear_optimizer.data.game_export import Catalog
 from gear_optimizer.frontier.fg_cache_patterns import surface_head_coeffs
 from gear_optimizer.frontier.types import FgResponseSurface
-from gear_optimizer.gamedata import ELEMENTS, Mini, SongMini, StatCurves, empty_stats, perfect_time_of, song_minis, worn_mini_stats
+from gear_optimizer.gamedata import ELEMENTS, Gear, Mini, SongMini, StatCurves, empty_stats, perfect_time_of, song_minis, worn_mini_stats
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT
 from gear_optimizer.score import HEAD_NOTES, Factors, factors, fg_surface_score
 from gear_optimizer.solver.fever_timeline import calculate_fever_timeline_surface_grid
@@ -110,13 +110,12 @@ _LOG_FACTORIAL = np.concatenate(([0.0], np.cumsum(np.log(np.arange(1, _GREATS_SE
 @jit(nopython=True, cache=True)
 def _cell_relief(cell_start, cells, prices):
     """Per surface and vertex, the most a cell of the surface gives back at the vertex's FT and FF prices."""
-    relief = np.empty((cell_start.shape[0] - 1, prices.shape[0]))
+    relief = np.full((cell_start.shape[0] - 1, prices.shape[0]), -np.inf)
     for u in range(relief.shape[0]):
-        for j in range(relief.shape[1]):
-            best = -1.0e18
-            for k in range(cell_start[u], cell_start[u + 1]):
-                best = max(best, -prices[j, 3] * (cells[k] // _AXIS) - prices[j, 4] * (cells[k] % _AXIS))
-            relief[u, j] = best
+        for k in range(cell_start[u], cell_start[u + 1]):
+            ft, ff = cells[k] // _AXIS, cells[k] % _AXIS
+            for j in range(prices.shape[0]):
+                relief[u, j] = max(relief[u, j], -prices[j, 3] * ft - prices[j, 4] * ff)
     return relief
 
 
@@ -127,9 +126,9 @@ class ReverseSong:
 
     chart: Chart
     curves: StatCurves
-    gears: dict
+    gears: Mapping[str, Gear]
     minis: dict[str, SongMini]
-    catalog_minis: dict[str, Mini]  # the catalog's minis, for a guess's minis below max
+    catalog_minis: Mapping[str, Mini]  # the catalog's minis, for a guess's minis below max
     space: loadouts.LoadoutSpace
     fixed: tuple[loadouts.FixedStats, ...]
     fixed_rows: np.ndarray
@@ -178,6 +177,13 @@ class ReverseSong:
         return gaps, greats
 
     @cached_property
+    def gear_time(self) -> int:
+        strongest: dict[str, int] = {}
+        for gear in self.gears.values():
+            strongest[gear.slot] = max(strongest.get(gear.slot, 0), gear.perfect_time)
+        return sum(strongest.values())
+
+    @cached_property
     def widest(self) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], np.ndarray, list[float]]:
         """What the widest Perfect window needs, built when a prepare or a lookup first asks: its walk as score_ceiling reads
         it, its surfaces' relief, and the ceiling of a build with each count of _TIME_GEM_COUNTS Perfect Time gems."""
@@ -194,7 +200,8 @@ class ReverseSong:
 def prepare_song(chart: Chart, catalog: Catalog, curves: StatCurves) -> ReverseSong:
     surfaces = fever_surfaces(chart, curves, 0)
     arrays = surfaces.coeffs, surfaces.pattern, surfaces.body_fever
-    space = loadouts.loadout_space(catalog, chart.name, chart.primary, chart.secondary)
+    minis = song_minis(catalog.minis.values(), chart.name, chart.primary, chart.secondary)
+    space = loadouts.loadout_space(catalog.gears.values(), minis, chart.primary, chart.secondary)
     items = space.items, space.starts, space.gems
     fixed = sorted(loadouts.fixed_stats(space, TEAM_BUFF_TIER_ORDER), key=lambda row: row.tier != _PREFERRED_TIER)
     fixed_rows = np.stack([row.row for row in fixed])
@@ -228,8 +235,7 @@ def prepare_song(chart: Chart, catalog: Catalog, curves: StatCurves) -> ReverseS
     top = score_ceiling(arrays, (combo, fever), notes, (values, prices, relief), 0.0, np.inf)[0]
     shapes, chart_fever, chart_head = _chart_timelines(chart, curves)
     return ReverseSong(
-        chart, curves, dict(catalog.gears),
-        {mini.name: mini for mini in song_minis(catalog.minis.values(), chart.name, chart.primary, chart.secondary)}, dict(catalog.minis),
+        chart, curves, catalog.gears, {mini.name: mini for mini in minis}, catalog.minis,
         space, tuple(fixed), fixed_rows, loadouts.value_tables(space, fixed_rows), partial_space(catalog, space, fixed_rows, chart.name),
         values, prices, top, shapes, chart_fever, chart_head, factors(empty_stats(), curves, chart.primary, chart.secondary),
         SongTables(combo, curves.combo_ramp, fever, points, values, prices[:, 1:3], *notes, chart.primary == chart.secondary),
@@ -245,9 +251,8 @@ def _chart_timelines(chart: Chart, curves: StatCurves) -> tuple[np.ndarray, np.n
     extra = np.zeros((_AXIS, _AXIS), np.int32), np.zeros((_AXIS, _AXIS), np.int32)
     calculate_fever_timeline_surface_grid(chart.timestamps, chart.total_notes, durations, np.ceil(thresholds).astype(np.int64), (fever, normal, words, *extra))
     head = min(chart.total_notes, HEAD_NOTES)
-    coeffs = surface_head_coeffs(np.concatenate((words.reshape(-1, 4), np.zeros((_AXIS * _AXIS, 4), np.uint32)), axis=1), head_len=head).astype(np.float64)
-    body_fever = fever.reshape(-1).astype(np.float64)
-    body_normal = normal.reshape(-1).astype(np.float64)
+    coeffs = surface_head_coeffs(words.reshape(-1, 4), head_len=head)
+    body_fever, body_normal = fever.ravel(), normal.ravel()
     ramp_fever, ramp_normal = coeffs[:, 3] * 0.01, coeffs[:, 2] * 0.01
     shapes = np.column_stack((body_fever + ramp_fever, body_normal + ramp_normal, coeffs[:, 1] - ramp_fever, coeffs[:, 0] - ramp_normal))
     return shapes, fever.reshape(-1).astype(np.int64), words.reshape(-1, 4)
@@ -718,10 +723,7 @@ def _honest_time(play: PlayInfo, song: ReverseSong) -> int:
     """The most Perfect Time a build can wear that reaches this score: the strongest gear of each slot, and the gems the
     ceiling leaves room for. A gem spent on it gives up a color gem, so near a song's top there is none."""
     gems = next((count - 1 for count, top in zip(_TIME_GEM_COUNTS, song.widest[2]) if play.score > top), GEM_BUDGET)
-    strongest: dict[str, int] = {}
-    for gear in song.gears.values():
-        strongest[gear.slot] = max(strongest.get(gear.slot, 0), gear.perfect_time)
-    return min(sum(strongest.values()) + _TIME_PER_GEM * gems, _WIDEST_PERFECT_TIME)
+    return min(song.gear_time + _TIME_PER_GEM * gems, _WIDEST_PERFECT_TIME)
 
 
 def _casual_highest(song: ReverseSong, quarters: int) -> float:

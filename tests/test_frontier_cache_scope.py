@@ -90,3 +90,33 @@ def test_ephemeral_memory_frontier_scope_writes_no_disk_and_leaves_shared_lrus_c
     assert ephemeral_fg_store() is None
     assert not tl_dir.exists()
     assert not fg_dir.exists()
+
+
+def test_weighted_lru_accounts_for_replacement_eviction_and_scope():
+    from gear_optimizer.frontier.cache import MemoryLru
+
+    cache = MemoryLru(6, len)
+    a, b, c = ("cat", 1), ("cat", 2), ("dog", 1)
+    cache.put(a, b"123")
+    cache.put(b, b"456")
+    assert cache.get(a) == b"123"
+    cache.put(c, b"12")
+    assert b not in cache and a in cache
+    cache.put(a, b"x")
+    cache.put(b, b"123")
+    assert c in cache
+    with ephemeral_memory_frontier_scope():
+        assert cache.get(a) is None
+        cache.put(a, b"123456")
+    assert cache.get(a) == b"x"
+    cache.put(a, b"1234567")
+    assert a not in cache and b in cache and c in cache
+    assert cache.pop_prefix(("cat",)) == 1
+    cache.put(a, b"1234")
+    assert c in cache
+    cache.pop(c)
+    cache.put(b, b"12")
+    assert a in cache
+    cache.clear()
+    cache.put(a, b"123456")
+    assert a in cache and b not in cache

@@ -206,6 +206,8 @@ def _find_pairs(offset: ti.i32, surfaces: ti.i32, q: _Search, terms: ti.types.nd
     entries of base values; returns how many entries and base values. Its lists start anew, and the rows of the chunks before
     it stay. Per surface: terms (shape, head), bits (head mask, FT + FF sums), counts (body fever, lowest and highest FT + FF)
     and relief at each vertex."""
+    if offset == 0:
+        tables.counters[_ROWS] = 0
     tables.counters[_LIVE] = 0
     tables.counters[_PAIRS] = 0
     tables.counters[_BASES] = 0
@@ -596,11 +598,6 @@ def _find_narrow_rows(q: _Search) -> ti.i32:
 
 
 @ti.kernel
-def _forget_rows():
-    tables.counters[_ROWS] = 0
-
-
-@ti.kernel
 def _read_rows(count: ti.i32, out: _I32_ARRAY):
     for i in range(count):
         row = tables.rows[i]
@@ -638,15 +635,18 @@ class SongTables:
 class SurfaceTables:
     """The surfaces a search walks, in that order: a row names a surface by its place."""
 
-    words: np.ndarray  # per surface its head mask
-    head_terms: np.ndarray
-    shape_terms: np.ndarray
-    body_fever: np.ndarray
-    sums: np.ndarray  # per surface, FT + FF as 32-bit words of bits
     relief: np.ndarray
-    terms: np.ndarray
-    bits: np.ndarray
-    counts: np.ndarray
+    terms: np.ndarray  # shape and head coefficients
+    bits: np.ndarray  # head mask and attainable FT + FF sums
+    counts: np.ndarray  # body fever and the span of the sums
+
+    @property
+    def words(self) -> np.ndarray:
+        return self.bits[:, :_MASK_WORDS]
+
+    @property
+    def body_fever(self) -> np.ndarray:
+        return self.counts[:, 0]
 
 
 def _sum_spans(bits: np.ndarray) -> np.ndarray:
@@ -670,20 +670,12 @@ def surface_tables(patterns: tuple[np.ndarray, np.ndarray], surfaces: tuple[np.n
     shape = head.copy()
     shape[:, 0] += bodies
     shape[:, 1] += body_total - bodies
-    head_words = np.ascontiguousarray(words[pattern, :_MASK_WORDS], dtype=np.uint32)
     sum_words = np.ascontiguousarray(sums).view(np.uint32).reshape(pattern.shape[0], _SUM_WORDS)
-    body_i32 = np.ascontiguousarray(bodies, dtype=np.int32)
-    relief_f32 = np.ascontiguousarray(relief, dtype=np.float32)
     return SurfaceTables(
-        head_words,
-        head,
-        shape,
-        body_i32,
-        sum_words,
-        relief_f32,
-        np.ascontiguousarray(np.hstack((shape, head)), dtype=np.float32),
-        np.ascontiguousarray(np.hstack((head_words, sum_words)), dtype=np.uint32),
-        np.ascontiguousarray(np.column_stack((body_i32, _sum_spans(sum_words))), dtype=np.int32),
+        np.ascontiguousarray(relief, dtype=np.float32),
+        np.hstack((shape, head)),
+        np.hstack((words[pattern, :_MASK_WORDS], sum_words), dtype=np.uint32),
+        np.column_stack((bodies, _sum_spans(sum_words))).astype(np.int32, copy=False),
     )
 
 
@@ -802,7 +794,6 @@ def line_rows(song: SongTables, surfaces: SurfaceTables, query: LineQuery) -> tu
         body_total=song.body_total, single_color=int(song.single_color), class_count=query.classes.shape[0],
         narrow_from=narrow_from, term_low=float(terms.min()), term_high=float(terms.max()),
     )
-    _forget_rows()
     walked = kept = first = 0
     size = CHUNK_SURFACES
     complete = True
@@ -810,6 +801,9 @@ def line_rows(song: SongTables, surfaces: SurfaceTables, query: LineQuery) -> tu
     while first < surfaces.body_fever.shape[0]:
         last = min(first + size, surfaces.body_fever.shape[0])
         pairs, bases = _chunk_pairs(surfaces, first, last, search)
+        if not pairs:
+            first = last
+            continue
         work = bases * per_base
         if pairs > _MAX_PAIRS or walked + work > query.bases:
             # Past the budget the search keeps what it has: a chunk that passes it alone gives way to a part of itself.

@@ -27,7 +27,7 @@ from gear_optimizer.solver.song_preparation import build_prepared_song_core
 
 # Per pool key (_pool_registry): the item registry, its GPU arrays, the FG effective-loadout tables, and the reachable
 # pre-gem (FT, FF) keys. Bounded: a long-lived worker adds one key per custom pool; the least recently used goes first.
-_PREP_CACHE_MAX = 32
+_PREP_CACHE_MAX = 8
 _PREP_CACHE: "OrderedDict[tuple, tuple[ItemRegistry, dict, tuple[np.ndarray, np.ndarray], np.ndarray]]" = OrderedDict()
 _SHORTLIST_CACHE: "OrderedDict[tuple, FtffShortlist]" = OrderedDict()
 

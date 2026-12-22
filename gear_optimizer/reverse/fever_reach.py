@@ -481,7 +481,9 @@ def _walk_grid(times, greats, fills, durations, budget, span):
         ends[:] = -1
         for ff in range(fills.shape[0]):
             cell = ft * fills.shape[0] + ff
-            rows = walk_cell(times, greats, (fills[ff], budget), durations[ft], scratch, out, ends)
+            # Adjacent identical thresholds share the walk, including its overflow result.
+            if ff == 0 or fills[ff] != fills[ff - 1]:
+                rows = walk_cell(times, greats, (fills[ff], budget), durations[ft], scratch, out, ends)
             if rows < 0:
                 if budget == 0:
                     raise ValueError("fever walk: a cell outgrew its tables")

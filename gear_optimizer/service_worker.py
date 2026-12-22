@@ -187,7 +187,7 @@ def solve(request: dict[str, Any], executor: Any) -> list[dict[str, Any]]:
         for task in tasks:
             solved = solve_song(task, executor)
             rows, decoded_traces = canonical_rows_and_traces(
-                solved, dict(catalog.gears), dict(catalog.minis), encode_traces=False
+                solved, catalog.gears, catalog.minis, encode_traces=False
             )
             previous = {r.loadout.loadout_hash: r for r in merged}
             merged = boards.merge(merged, rows, now=now, next_seq=(seq_meta, seq_fg))

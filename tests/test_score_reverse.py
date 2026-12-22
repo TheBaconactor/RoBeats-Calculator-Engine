@@ -608,3 +608,15 @@ def test_partial_loadouts_replay_with_empty_mini_slots(difficulty, filename, inf
     for row in matches:
         assert gear_power(row.stats, chart) == info.gear_power
         _check_partial_replay(chart, catalog, row, info.score, clock)
+
+
+def test_prepared_song_shares_catalog_and_packed_surface_storage():
+    catalog = load_catalog(paths().game_export)
+    chart = load_chart(paths().chart_dir("Easy") / CHART)
+    song = prepare_song(chart, catalog, stat_curves())
+    warm_song(song, 100.0)
+    assert song.gears is catalog.gears and song.catalog_minis is catalog.minis
+    for timeline in song.timelines.values():
+        tables = timeline.tables
+        assert np.shares_memory(tables.words, tables.bits)
+        assert np.shares_memory(tables.body_fever, tables.counts)

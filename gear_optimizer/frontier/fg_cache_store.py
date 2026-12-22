@@ -12,17 +12,15 @@ from __future__ import annotations
 
 import io
 import logging
-import threading
 import tokenize
 import zipfile
 import zlib
-from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
 
 from gear_optimizer.core.array_signature import array_sig16
-from gear_optimizer.frontier.cache import FrontierCache, write_atomically
+from gear_optimizer.frontier.cache import FrontierCache, MemoryLru, write_atomically
 from gear_optimizer.frontier.cache_scope import frontier_cache_is_ephemeral
 from gear_optimizer.rules import MAX_STAT
 
@@ -127,47 +125,7 @@ def purge_stale_version_cache_files(*, authorize_rotation: bool = False) -> int:
     return removed
 
 
-# Compressed .npz bytes LRU (~176 KB median per bundle -> ~1,100 hot charts in 192 MiB), avoiding repeat HDD reads
-# without keeping large decoded surface pools resident.
-_RAW_BUNDLE_MAX_BYTES = 192 * 1024 * 1024
-
-
-class _RawBundleBytesLru:
-    def __init__(self, max_bytes: int) -> None:
-        self._max_bytes = max(0, int(max_bytes))
-        self._entries: OrderedDict[tuple, bytes] = OrderedDict()
-        self._used_bytes = 0
-        self._lock = threading.Lock()
-
-    def get(self, key: tuple) -> bytes | None:
-        with self._lock:
-            raw = self._entries.get(key)
-            if raw is not None:
-                self._entries.move_to_end(key)
-            return raw
-
-    def put(self, key: tuple, raw: bytes) -> None:
-        size = len(raw)
-        if size > self._max_bytes:
-            return
-        with self._lock:
-            old = self._entries.pop(key, None)
-            if old is not None:
-                self._used_bytes -= len(old)
-            self._entries[key] = raw
-            self._used_bytes += size
-            while self._used_bytes > self._max_bytes and self._entries:
-                _k, evicted = self._entries.popitem(last=False)
-                self._used_bytes -= len(evicted)
-
-    def pop_path(self, path: Path) -> None:
-        with self._lock:
-            stale = [key for key in self._entries if key[0] == path]
-            for key in stale:
-                self._used_bytes -= len(self._entries.pop(key))
-
-
-_raw_bundle_memory = _RawBundleBytesLru(_RAW_BUNDLE_MAX_BYTES)
+_raw_bundle_memory: MemoryLru[bytes] = MemoryLru(32 << 20, len)
 
 
 def _readable_stat(cache_key: tuple) -> tuple[Path, tuple] | None:
@@ -187,7 +145,7 @@ def save_payload(cache_key: tuple, payload: FgResponseFrontierCachePayload) -> N
     arrays = bundle_arrays(payload, FG_RESPONSE_FRONTIER_CACHE.version())
     target = FG_RESPONSE_FRONTIER_CACHE.file_path(cache_key)
     write_atomically(target, lambda tmp: write_bundle_npz(tmp, arrays))
-    _raw_bundle_memory.pop_path(target)
+    _raw_bundle_memory.pop_prefix((target,))
 
 
 def read_bundle_bytes(raw: bytes) -> dict[str, np.ndarray]:
@@ -229,8 +187,7 @@ def read_compatible_bundle(cache_key: tuple) -> dict[str, np.ndarray] | None:
     if resolved is None:
         return None
     path, sig = resolved
-    ephemeral = frontier_cache_is_ephemeral()
-    raw = None if ephemeral else _raw_bundle_memory.get(sig)
+    raw = _raw_bundle_memory.get(sig)
     from_cache = raw is not None
     if raw is None:
         raw = path.read_bytes()
@@ -238,13 +195,13 @@ def read_compatible_bundle(cache_key: tuple) -> dict[str, np.ndarray] | None:
         arrays = read_bundle_bytes(raw)
     except _UNREADABLE:
         if from_cache:
-            _raw_bundle_memory.pop_path(path)
+            _raw_bundle_memory.pop_prefix((path,))
         raise
     if str(arrays["version"].item()) not in FG_RESPONSE_FRONTIER_CACHE.compatible_versions():
         if from_cache:
-            _raw_bundle_memory.pop_path(path)
+            _raw_bundle_memory.pop_prefix((path,))
         return None
-    if not ephemeral and not from_cache:
+    if not from_cache:
         _raw_bundle_memory.put(sig, raw)
     return arrays
 
