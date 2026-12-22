@@ -1437,7 +1437,8 @@ def _reference_context(dual, pincer, extract, evaluate, evaluate_fg):
 
 
 @pytest.mark.parametrize("fixed_ft", [0, -200, 200])
-def test_timing_seeds_keep_best_legal_loadout_per_bucket(fixed_ft):
+@pytest.mark.parametrize("fixed_ff", [0, 158, 160])
+def test_timing_seeds_keep_best_legal_loadout_per_bucket(fixed_ft, fixed_ff):
     from gear_optimizer.solver.exact_regions import timing_seeds
 
     starts = np.array([0, 2, 3, 4, 5, 6, 7, 12])
@@ -1446,13 +1447,13 @@ def test_timing_seeds_keep_best_legal_loadout_per_bucket(fixed_ft):
     items[1, 3] = 5
     items[2, 1] = 3
     items[7:, 3:] = [[0, 0, 100], [5, 0, 6], [0, 3, 2], [0, 3, 4], [5, 3, 1]]
-    fixed = np.array([0, 0, 0, fixed_ft, 0, 0])
+    fixed = np.array([0, 0, 0, fixed_ft, fixed_ff, 0])
     space = items[ids], starts, np.zeros((6, 6)), fixed
     seeds = timing_seeds(space, ids, np.array([1., 2., 1., 0., 0.]))
 
     def bucket_and_value(picks):
         _, cm, _, ft, ff, value = items[list(picks)].sum(axis=0)
-        return (min(160, max(0, fixed_ft) + ft), ff), value + 2 * cm
+        return (min(160, max(0, fixed_ft) + ft), min(160, fixed_ff + ff)), value + 2 * cm
 
     expected = {}
     for gear, minis in product((1, 2), combinations(range(7, 12), 3)):

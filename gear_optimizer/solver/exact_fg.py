@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import ceil
+from math import ceil, comb, prod
 
 import numpy as np
 
@@ -31,7 +31,7 @@ from .exact_fg_scoring import (
     _score_and_record_fg,
     _seed_fg_eligible,
 )
-from .exact_regions import _filter_fg_dual, _pool_cardinality, _solve_fg_region, timing_seeds
+from .exact_regions import _filter_fg_dual, _solve_fg_region, timing_seeds
 from .loadout_selection import LoadoutSelection
 from .search_contracts import FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
 from .search_inputs import SearchInputs
@@ -113,7 +113,9 @@ def solve_fg_exact(
     if 0 < len(elig) < limit:
         expand_neighbors()
     fg_dual = dual
-    large_pool = _pool_cardinality(inputs.slot_count) > min(_PROBE_CHUNK, stream_chunk)
+    counts = inputs.slot_count.tolist()
+    pool_size = prod(max(1, c) for c in counts[:6]) * comb(counts[6], 3)
+    large_pool = pool_size > min(_PROBE_CHUNK, stream_chunk)
     if len(elig) < limit:
         cached_zero_sid = next_surface_id()
         cached_zero = extract_at(0.0, surface_id=cached_zero_sid)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from math import comb
 
 import numpy as np
 
@@ -178,16 +177,6 @@ def _fg_dual_seed_chunk(dual: DualState, prices: np.ndarray, bounds: tuple) -> n
     return rows if done or not wide else rows[:0]
 
 
-def _pool_cardinality(slot_count: np.ndarray) -> int:
-    n = 1
-    for s in range(6):
-        c = int(slot_count[s])
-        if c > 1:
-            n *= c
-    m = int(slot_count[6])
-    return n * comb(m, 3)
-
-
 @jit(nopython=True, cache=True)
 def timing_seeds(space, ids, prices):
     """Keep one high-value legal loadout per timing bucket for exact rescoring.
@@ -199,7 +188,11 @@ def timing_seeds(space, ids, prices):
     n = MAX_STAT + 1
     best = np.full((10, n, n), -np.inf)
     picks = np.empty((10, n, n, 9), np.int32)
-    best[0, min(MAX_STAT, max(0, fixed[3])), min(MAX_STAT, max(0, fixed[4]))] = 0.0
+    # Each FT row ends just past its largest reachable FF. Gaps stay at -inf.
+    stop = np.zeros((10, n), np.int32)
+    t, f = min(MAX_STAT, max(0, fixed[3])), min(MAX_STAT, max(0, fixed[4]))
+    stop[0, t] = f + 1
+    best[0, t, f] = 0.0
     for slot in range(7):
         for i in range(starts[slot], starts[slot + 1]):
             row = items[i]
@@ -207,13 +200,12 @@ def timing_seeds(space, ids, prices):
             # Descending pick counts prevent a mini from being taken twice.
             for depth in range(8 if slot == 6 else slot, slot - 1, -1):
                 for ft in range(n):
-                    for ff in range(n):
-                        if best[depth, ft, ff] == -np.inf:
-                            continue
-                        t = min(MAX_STAT, max(0, ft + row[3]))
+                    t = min(MAX_STAT, max(0, ft + row[3]))
+                    for ff in range(stop[depth, ft]):
                         f = min(MAX_STAT, max(0, ff + row[4]))
                         score = best[depth, ft, ff] + value
                         if score > best[depth + 1, t, f]:
+                            stop[depth + 1, t] = max(stop[depth + 1, t], f + 1)
                             best[depth + 1, t, f] = score
                             for k in range(depth):
                                 picks[depth + 1, t, f, k] = picks[depth, ft, ff, k]
