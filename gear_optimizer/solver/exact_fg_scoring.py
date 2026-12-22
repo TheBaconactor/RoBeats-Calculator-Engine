@@ -134,12 +134,15 @@ def _score_and_record_fg(
     if bulk:
         base_res, base_stats, winners = evaluators.evaluate_bulk(genomes, min_fg_floor)
         all_fg.update(winners)
-        stat_keys = list(unpack_totals(base_stats))
-        req_scores = np.maximum(min_fg_floor, base_res[:, 0].astype(np.int64) + 1).tolist()
-        cf_get = checked_floor.get
-        for key, req in zip(stat_keys, req_scores, strict=True):
-            if key not in all_fg and req < cf_get(key, 1 << 60):
-                checked_floor[key] = req
+        # Only small batches consult the miss cache. Retaining every streamed
+        # miss would make memory grow with the exhaustive search.
+        stat_keys = unpack_totals(base_stats)
+        if len(genomes) < _FG_SEED_CHUNK:
+            stat_keys = list(stat_keys)
+            req_scores = np.maximum(min_fg_floor, base_res[:, 0].astype(np.int64) + 1).tolist()
+            for key, req in zip(stat_keys, req_scores, strict=True):
+                if key not in all_fg and req < checked_floor.get(key, 1 << 60):
+                    checked_floor[key] = req
         cutoff = max(min_fg_floor, int(tk_box[0] + 0.5))
         _record_fg_winners((genomes, base_res, base_stats), zip(eks, stat_keys, strict=True), state, cutoff, limit)
         return

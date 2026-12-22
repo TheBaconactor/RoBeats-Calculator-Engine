@@ -31,7 +31,7 @@ from .exact_fg_scoring import (
     _score_and_record_fg,
     _seed_fg_eligible,
 )
-from .exact_regions import _filter_fg_dual, _pincer_dual_seed, _pool_cardinality, _solve_fg_region
+from .exact_regions import _filter_fg_dual, _pool_cardinality, _solve_fg_region, timing_seeds
 from .loadout_selection import LoadoutSelection
 from .search_contracts import FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
 from .search_inputs import SearchInputs
@@ -130,7 +130,7 @@ def solve_fg_exact(
         c_pp = (2.0 / 3.0) * float(points[pp_box[0]]) - 150.0
 
     (cost_e, cost_f, w_ov_m_ff, w_ov_m_ft), base_pincer = _init_pincer_dual(fg_dual, points, pp_box)
-    base_lams, base_mus, base_ve, base_vf = base_pincer
+    base_lams, _, base_ve, _ = base_pincer
 
     # Only a threshold actually used to prune can hide a refill candidate. The last
     # complete probe may raise the board after the search has already proved a lower floor.
@@ -150,32 +150,19 @@ def solve_fg_exact(
         _score_and_record_fg(genomes[keep_idx], evaluators, eff_tables, fg_state, floor_i, limit, inputs, keep_ek)
 
     large_pool = _pool_cardinality(inputs.slot_count) > min(_PROBE_CHUNK, stream_chunk)
-    seed_ref = 0.0
     if len(elig) < limit and large_pool:
-        base1 = float(selection.scores[0]) if selection.scores.shape[0] > 0 else 0.0
-        seed_ref = _fg_dual_ceiling(cached_zero[0], cached_zero[2], cached_zero[3], base_lams, base_ve, curves) if cached_zero is not None else base1
-        seed_ref = seed_ref if seed_ref > 0.0 else base1
-        if cached_zero is not None:
-            _pincer_dual_seed(
-                seed_ref, cached_zero,
-                lambda surf, bx, th: context.pincer_scan(PincerScanRequest(
-                    timed.timeline_key, payload, surf, PincerDual(base_lams, base_mus, base_ve, base_vf, cost_e, cost_f),
-                    bx, th, c_pp, margin, mn[3], mn[4], w_ov_m_ff, w_ov_m_ft,
-                    do_sub=False, want_alive=False, stride=4, do_timing=False,
-                    surface_id=cached_zero_sid,
-                )),
-                fg_dual, points, pp_box, base_lams,
-                (
-                    lambda arr: _score_and_record_fg(arr, evaluators, eff_tables, fg_state, 0, limit, inputs),
-                    lambda: _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, neighbors=dual.signed.neighbors),
-                    lambda: len(elig), limit,
-                ),
-            )
+        seeds = timing_seeds(fg_dual.signed.space, fg_dual.signed.orig_ids, dual.init_prices[0])
+        before = len(elig)
+        _score_and_record_fg(seeds, evaluators, eff_tables, fg_state, 0, limit, inputs)
+        if len(elig) > before:
+            _seed_fg_eligible(inputs, selection, evaluators, eff_tables, fg_state, limit, neighbors=dual.signed.neighbors)
 
-    slabs = (
-        [tk_box[0]] if (len(elig) >= limit or not large_pool)
-        else ([seed_ref * f for f in (0.92, 0.80, 0.65, 0.45, 0.20) if seed_ref > 0.0] + [0.0])
-    )
+    slabs = [tk_box[0]]
+    if len(elig) < limit and large_pool:
+        seed_ref = _fg_dual_ceiling(cached_zero[0], cached_zero[2], cached_zero[3], base_lams, base_ve, curves)
+        if seed_ref <= 0.0 and selection.scores.size:
+            seed_ref = float(selection.scores[0])
+        slabs = [seed_ref * f for f in (0.92, 0.80, 0.65, 0.45, 0.20) if seed_ref > 0.0] + [0.0]
     for slab_t in slabs:
         if len(elig) >= limit and tk_box[0] >= slab_t and slab_t > 0.0 and len(slabs) > 1:
             break

@@ -23,12 +23,11 @@ from .exact_bnb import (
     _WIDE_SLACK,
     DualState,
 )
-from .exact_cuts import _add_pincer_cuts, active_cuts, pincer_keys, pincer_proposals
+from .exact_cuts import _add_pincer_cuts, active_cuts
 from .exact_dfs import _timing_grid, _walk_pieces
 from .exact_dual import (
     _eval_10p_caps_batch,
     _reduce_dual_space,
-    winner_ids,
 )
 from .search_contracts import PincerScanResult, next_surface_id
 
@@ -189,39 +188,37 @@ def _pool_cardinality(slot_count: np.ndarray) -> int:
     return n * comb(m, 3)
 
 
-def _pincer_dual_seed(
-    base1: float,
-    zero_pack: tuple,
-    scan_at: Callable[[tuple, tuple[int, int, int, int], float], PincerScanResult],
-    dual: DualState,
-    points: np.ndarray,
-    pp_box: tuple[int, int],
-    base_lams: np.ndarray,
-    seed_hooks: tuple[Callable[[np.ndarray], None], Callable[[], None], Callable[[], int], int],
-) -> None:
-    """When Base 1-swap finds `< limit` eligible FG loadouts, descend Pincer thresholds to jump straight into the top FG cluster."""
-    score_wins, expand_1swap, elig_count, limit = seed_hooks
-    if base1 <= 0.0:
-        return
-    sh_e, sh_g, u_mm, fg_box = zero_pack
-    if sh_e.shape[0] == 0:
-        return
-    for frac in (0.99, 0.96, 0.92, 0.87, 0.80, 0.72, 0.60, 0.45, 0.25):
-        if elig_count() >= limit:
-            return
-        t_try = base1 * frac
-        scan_res = scan_at((sh_e, sh_g, u_mm), fg_box, t_try).cut_inputs
-        act = np.flatnonzero(np.diag(scan_res[0]) > -1.0e17)
-        if act.size == 0:
-            continue
-        keys = pincer_keys(u_mm, scan_res, act)
-        _, _, winners = pincer_proposals(dual.signed.space, points, pp_box, dual.max_pre_pp, keys, base_lams[act])
-        wins = winner_ids(dual.signed.orig_ids, winners)
-        if wins:
-            before = elig_count()
-            score_wins(np.asarray(wins, dtype=np.int32))
-            if elig_count() > before:
-                expand_1swap()
+@jit(nopython=True, cache=True)
+def timing_seeds(space, ids, prices):
+    """Keep one high-value legal loadout per timing bucket for exact rescoring.
+
+    Clipping intermediate sums can merge signed paths. Only seed diversity
+    depends on these buckets, never feasibility or the proof floor.
+    """
+    items, starts, _, fixed = space
+    n = MAX_STAT + 1
+    best = np.full((10, n, n), -np.inf)
+    picks = np.empty((10, n, n, 9), np.int32)
+    best[0, min(MAX_STAT, max(0, fixed[3])), min(MAX_STAT, max(0, fixed[4]))] = 0.0
+    for slot in range(7):
+        for i in range(starts[slot], starts[slot + 1]):
+            row = items[i]
+            value = row[5] + prices[0] * row[0] + prices[1] * row[1] + prices[2] * row[2]
+            # Descending pick counts prevent a mini from being taken twice.
+            for depth in range(8 if slot == 6 else slot, slot - 1, -1):
+                for ft in range(n):
+                    for ff in range(n):
+                        if best[depth, ft, ff] == -np.inf:
+                            continue
+                        t = min(MAX_STAT, max(0, ft + row[3]))
+                        f = min(MAX_STAT, max(0, ff + row[4]))
+                        score = best[depth, ft, ff] + value
+                        if score > best[depth + 1, t, f]:
+                            best[depth + 1, t, f] = score
+                            for k in range(depth):
+                                picks[depth + 1, t, f, k] = picks[depth, ft, ff, k]
+                            picks[depth + 1, t, f, depth] = ids[i]
+    return picks[9].reshape(n * n, 9)[np.isfinite(best[9].ravel())]
 
 
 def _other_slot_minima(space: tuple) -> np.ndarray:

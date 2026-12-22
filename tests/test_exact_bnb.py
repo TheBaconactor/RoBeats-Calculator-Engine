@@ -1067,7 +1067,7 @@ def test_piece_timing_bounds_match_distinct_mini_and_gear_completions(ft_penalty
     assert ff[6, 120] == 68
 
 
-def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
+def test_fg_scoring_switches_evaluation_order_at_the_board_floor(monkeypatch):
     from types import SimpleNamespace
 
     from gear_optimizer.solver.exact_fg_scoring import _genomes_base_stats7, _score_and_record_fg
@@ -1084,7 +1084,7 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
     base = dict(zip(keys, [110, 110, 140], strict=True))
     fg = dict(zip(keys, [150, 100, 130], strict=True))
 
-    def run(board_floor):
+    def run(board_floor, *, streamed=False):
         calls = []
 
         def evaluate_batch(rows, floor, on_submitted):
@@ -1118,7 +1118,10 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
         assert len(state[0]) == 1
         score, key, genome, result, b_st = next(iter(state[0].values()))
         assert key == keys[0]
-        assert state[3][keys[1]] == (120 if board_floor else 111)
+        if streamed:
+            assert state[3] == {}
+        else:
+            assert state[3][keys[1]] == (120 if board_floor else 111)
         return calls, (score, key, genome, result.tobytes(), b_st.tobytes())
 
     calls_early, early_board = run(0)
@@ -1126,6 +1129,9 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
     assert calls_early == [("base", 3), ("fg", [111, 111, 141])]
     assert calls_late == [("fg", [120, 120, 120]), ("base", 2)]
     assert early_board == late_board
+
+    monkeypatch.setattr("gear_optimizer.solver.exact_fg_scoring._FG_SEED_CHUNK", len(genomes))
+    assert run(0, streamed=True) == (calls_early, early_board)
 
 
 def test_pincer_frontier_preserves_crossings_ties_and_distinct_timing_cells():
@@ -1405,3 +1411,32 @@ def _reference_context(dual, pincer, extract, evaluate, evaluate_fg):
         return base, stats, evaluate_fg(stats, np.maximum(floor, base[:, 0] + 1))
 
     return FgSearchContext(dual, scan, extract_reference, evaluate, evaluate_fg, bulk)
+
+
+@pytest.mark.parametrize("fixed_ft", [0, -200, 200])
+def test_timing_seeds_keep_best_legal_loadout_per_bucket(fixed_ft):
+    from gear_optimizer.solver.exact_regions import timing_seeds
+
+    starts = np.array([0, 2, 3, 4, 5, 6, 7, 12])
+    ids = np.array([1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11], dtype=np.int32)
+    items = np.zeros((12, 6), dtype=np.int64)
+    items[1, 3] = 5
+    items[2, 1] = 3
+    items[7:, 3:] = [[0, 0, 100], [5, 0, 6], [0, 3, 2], [0, 3, 4], [5, 3, 1]]
+    fixed = np.array([0, 0, 0, fixed_ft, 0, 0])
+    space = items[ids], starts, np.zeros((6, 6)), fixed
+    seeds = timing_seeds(space, ids, np.array([1., 2., 1., 0., 0.]))
+
+    def bucket_and_value(picks):
+        _, cm, _, ft, ff, value = items[list(picks)].sum(axis=0)
+        return (min(160, max(0, fixed_ft) + ft), ff), value + 2 * cm
+
+    expected = {}
+    for gear, minis in product((1, 2), combinations(range(7, 12), 3)):
+        bucket, value = bucket_and_value((gear, 0, 3, 4, 5, 6, *minis))
+        expected[bucket] = max(expected.get(bucket, 0), value)
+    assert len(seeds) == len(expected)
+    for row in seeds.tolist():
+        assert row[0] in (1, 2) and row[1:6] == [0, 3, 4, 5, 6]
+        assert 7 <= row[6] < row[7] < row[8] <= 11
+    assert dict(map(bucket_and_value, seeds)) == expected
