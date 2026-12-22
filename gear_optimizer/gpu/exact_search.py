@@ -148,8 +148,8 @@ def _eval_genomes_on_slot(
         m = min(_BATCH_GENOMES, n - off)
         sub = _as_c_i32(genomes[off : off + m])
         if on_submitted is None or off > 0:
-            base_eval_kernels.eval_genomes_fused_kernel(
-                slot, m, flags, sub, items_buf, *shortlist, *tl_bufs, min_floor, out[off : off + m],
+            base_eval_kernels.evaluate_kernel(
+                slot, m, flags, items_buf, *shortlist, *tl_bufs, min_floor, transfer=(sub, out[off : off + m]),
             )
         else:
             upload_kernels.load_population_kernel(sub, m)
@@ -566,8 +566,7 @@ def voronoi_pincer_scan(
         device.ensure_ready()
         device.ensure_pincer_base_dp(tl_key, tl_payload, slot=slot)
         st = device.slot_state(slot)
-        # Always pass `ti.ndarray` buffers to `voronoi_pincer_chunk_kernel` so Taichi compiles exactly 2 SPIR-V
-        # variants (`stride == 1` and `stride > 1`) at warmup and never recompiles mid-solve for numpy vs ti.ndarray.
+        # Use device buffers consistently to avoid compiling separate host-array variants.
         eff_dev = grt_dev = mm_dev = None
         if n_u > 0:
             if request.surface_id != 0 and st.pincer_surf_id == request.surface_id and st.pincer_eff is not None and st.pincer_n_u == n_u:
@@ -650,7 +649,7 @@ def voronoi_pincer_scan(
             fuse_alive = n_u if alive is not None else 0
             tail_alive = alive if alive is not None else _DUMMY_I32_1D
             pincer_kernels.pincer_scan_fused_kernel(
-                spec, stride_i == 1,
+                spec,
                 ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing), init_spans_val, do_compact, n_cm_coarse, 1 if use_gpu_spans else 0]),
                 dual_flat, spans_arg, eff_dev, grt_dev, mm_dev, eff_tmp, grt_tmp, mm_tmp, s_tmp,
                 sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing,
@@ -696,7 +695,7 @@ def voronoi_pincer_scan(
                     do_sub=do_sub_i, need_pre=need_pre_i, stride=stride_i,
                     cm_lo=min_cm, cm_step=cm_step, fm_lo=min_fm, fm_step=fm_step,
                 )
-                pincer_kernels.voronoi_pincer_chunk_kernel(spec, stride_i == 1, spans_arg, eff_dev, grt_dev, mm_dev)
+                pincer_kernels.voronoi_pincer_chunk_kernel(spec, spans_arg, eff_dev, grt_dev, mm_dev)
                 last_off, last_cnt = off, cnt
                 if alive is not None and off + cnt < n_u:
                     voronoi_kernels.read_voronoi_alive_kernel(cnt, alive[off : off + cnt])
@@ -855,7 +854,7 @@ def warmup() -> None:
     pincer_surf = (
         np.ones((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.int32),
     )
-    # Warm both compiled stride paths plus GPU-resident surface upload, span init, and compaction kernels.
+    # Exercise both grid sizes plus GPU-resident surface upload, span init, and compaction kernels.
     voronoi_pincer_scan(PincerScanRequest(
         song.timeline_key, payload, pincer_surf, pincer_dual, (0, 10, 0, 10),
         1.0, 0.0, 50.0, 0, 0, 6.0, 6.0, True, True, 1, True,

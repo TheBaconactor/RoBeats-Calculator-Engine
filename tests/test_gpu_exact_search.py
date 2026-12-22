@@ -304,7 +304,14 @@ def test_pincer_voronoi_ties_choose_first_point_across_chunks(monkeypatch):
     cost_e = np.zeros((fields.VORONOI_PINCER_COST_ROWS, k_max + 1), dtype=np.float64)
     cost_f = np.zeros((fields.VORONOI_PINCER_COST_ROWS, k_max + 1), dtype=np.float64)
     box = (10, 20, 30, 40)
-    for stride, do_sub, expected_wpt in ((1, False, [[0, 10, 30]]), (4, True, [[0, 13, 33]])):
+    # Alternate point, tile and upper-corner witnesses on the same compiled kernel.
+    for stride, do_sub, expected_wpt in (
+        (1, False, [[0, 10, 30]]),
+        (4, True, [[0, 13, 33]]),
+        (3, False, [[0, 12, 32]]),
+        (16, False, [[0, 20, 40]]),  # clamp a partial tile to the search box
+        (1, True, [[0, 10, 30]]),
+    ):
         params = (10_000.0, 0.0, 1.0e6, 0, 0, 0.0, 0.0, do_sub, False, stride, False)
         for chunk_size in (7, n_u):
             monkeypatch.setattr(exact_search, "MAX_PINCER_SURFACES", chunk_size)
@@ -338,6 +345,16 @@ def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():
     base_eval_kernels.evaluate_kernel(0, 16, flags, items_buf, *shortlist, *tl_bufs, 0)
     base_eval_kernels.evaluate_kernel(0, 16, flags, items_buf, *shortlist, *tl_bufs, 0)
     assert int(fields.ga_search_count[0]) == 0
+    # A host batch replaces the population. The next resident call must keep it.
+    packed = np.empty((16, 14), dtype=np.int32)
+    base_eval_kernels.evaluate_kernel(
+        0, 16, flags, items_buf, *shortlist, *tl_bufs, 0, transfer=(genomes[::-1].copy(), packed),
+    )
+    np.testing.assert_array_equal(packed, np.column_stack(fresh)[::-1])
+    base_eval_kernels.evaluate_kernel(0, 16, flags, items_buf, *shortlist, *tl_bufs, 0)
+    resident = np.empty_like(packed)
+    base_eval_kernels.read_evaluated_kernel(16, resident)
+    np.testing.assert_array_equal(resident, packed)
 
 
 def test_a_floored_evaluation_does_not_populate_the_base_memo():

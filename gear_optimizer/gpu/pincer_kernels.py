@@ -103,7 +103,6 @@ PincerPoint = ti.types.struct(
 @ti.func
 def _pincer_eval_tile(
     spec: VoronoiPincerSpec,
-    is_point: ti.template(),
     mode: ti.template(),
     point: PincerPoint,
     tile: ti.types.vector(4, ti.i32),
@@ -133,12 +132,9 @@ def _pincer_eval_tile(
         ft_f, ff_f = ti.cast(ft, ti.f32), ti.cast(ff, ti.f32)
         pft_f, pff_f = ti.cast(pre_ft, ti.f32), ti.cast(pre_ff, ti.f32)
         cm0_f = ti.cast(tile[0], ti.f32)
-        cm1_f = cm0_f
+        cm1_f = ti.cast(tile[1], ti.f32)
         fm0_f = ti.cast(tile[2], ti.f32)
-        fm1_f = fm0_f
-        if ti.static(not is_point):
-            cm1_f = ti.cast(tile[1], ti.f32)
-            fm1_f = ti.cast(tile[3], ti.f32)
+        fm1_f = ti.cast(tile[3], ti.f32)
         cm_bd = ti.i32(1) if (tile[0] <= 0 or tile[1] >= MAX_STAT) else ti.i32(0)
         fm_bd = ti.i32(1) if (tile[2] <= 0 or tile[3] >= MAX_STAT) else ti.i32(0)
         ft_bd = ti.i32(1) if (ft <= 0 or ft >= MAX_STAT) else ti.i32(0)
@@ -150,12 +146,8 @@ def _pincer_eval_tile(
             p1, p2, p3, p4 = fields.vor_p1[j], fields.vor_p2[j], fields.vor_p3[j], fields.vor_p4[j]
             if (cm_bd != 0 and p1 < 0.0) or (fm_bd != 0 and p2 < 0.0) or (ft_bd != 0 and p3 < 0.0) or (ff_bd != 0 and p4 < 0.0):
                 continue
-            cm_s, fm_s = cm0_f, fm0_f
-            if ti.static(not is_point):
-                if p1 < 0.0:
-                    cm_s = cm1_f
-                if p2 < 0.0:
-                    fm_s = fm1_f
+            cm_s = cm1_f if p1 < 0.0 else cm0_f
+            fm_s = fm1_f if p2 < 0.0 else fm0_f
             sub_j = p1 * cm_s + p2 * fm_s + p3 * ft_f + p4 * ff_f + fields.vor_m3[j] * pft_f + fields.vor_m4[j] * pff_f
             v_top = ti.min(fields.vor_v_elem[j, ke_cap], fields.vor_v_free[j, kf_cap])
             bv = v_top - sub_j
@@ -198,7 +190,6 @@ def _pincer_eval_tile(
 @ti.func
 def _pincer_scan_row(
     spec: VoronoiPincerSpec, eff: _F32_ROWS, great: _F32_ROWS, bounds: _I32_ROWS,
-    is_unit_stride: ti.template(),
     tid: ti.i32,
     mode: ti.template(),
     target_m: ti.i32,
@@ -206,13 +197,10 @@ def _pincer_scan_row(
     spans: ti.types.ndarray(dtype=ti.i32, ndim=2),
 ) -> ti.i32:
     """Evaluate one Pincer (u, cm-strip) row in scan, tie-break, or witness-extract mode."""
-    stride = ti.i32(1)
-    n_cm = spec.max_cm - spec.min_cm + 1
-    tile_span = ti.i32(8)
-    if ti.static(not is_unit_stride):
-        stride = spec.stride
-        n_cm = (spec.max_cm - spec.min_cm) // stride + 1
-        tile_span = 8 * stride
+    stride = spec.stride
+    n_cm = (spec.max_cm - spec.min_cm) // stride + 1
+    tile_span = 8 * stride
+    corner_only = stride > 1 and spec.do_sub == 0
     f_min, f_max = fields.ref_fm_field[spec.min_fm], fields.ref_fm_field[spec.max_fm]
     pos_c = ti.i32(1) if spec.c_pp >= 0.0 else ti.i32(0)
     sd_gains = ti.Vector([
@@ -220,12 +208,10 @@ def _pincer_scan_row(
     ])
     u = tid // n_cm
     cm0 = spec.min_cm + (tid - u * n_cm) * stride
-    cm1 = cm0
-    if ti.static(not is_unit_stride):
-        cm1 = ti.min(cm0 + stride - 1, spec.max_cm)
+    cm1 = ti.min(cm0 + stride - 1, spec.max_cm)
     found, row_ok = ti.i32(0), ti.i32(1)
     fm_start, fm_end = spec.min_fm, spec.max_fm
-    if ti.static(not is_unit_stride and mode == _WITNESS_SCAN):
+    if ti.static(mode == _WITNESS_SCAN):
         if spec.track_rows:
             span = spans[spec.u_offset + u, tid % n_cm]
             fm_start = ti.max(fm_start, span >> 8)
@@ -244,11 +230,8 @@ def _pincer_scan_row(
     sh = ti.Vector([eff[u_src, i] for i in ti.static(range(4))])
     sg = ti.Vector([great[u_src, i] for i in ti.static(range(4))])
     cv0 = fields.ref_cm_field[cm0]
-    cv1 = cv0
-    cv_g = cv0
-    if ti.static(not is_unit_stride):
-        cv1 = fields.ref_cm_field[cm1]
-        cv_g = cv0 if pos_c != 0 else cv1
+    cv1 = fields.ref_cm_field[cm1]
+    cv_g = cv0 if pos_c != 0 else cv1
     al, be = sh[0] * cv1 + sh[2], sh[1] * cv1 + sh[3]
     ga_r, gb_r = sg[0] * cv_g + sg[2], sg[1] * cv_g + sg[3]
     if row_ok != 0:
@@ -265,12 +248,11 @@ def _pincer_scan_row(
         b0_a, b0_b = b0_vec[0] * cv0 + b0_vec[2], b0_vec[1] * cv0 + b0_vec[3]
         row_lin = ti.Vector([al, be, ga_r, gb_r, b0_a, b0_b])
         corner_lin = row_lin
-        if ti.static(not is_unit_stride):
-            if spec.do_sub == 0:
-                corner_lin = ti.Vector([
-                    al, be, sg[0] * cv1 + sg[2], sg[1] * cv1 + sg[3],
-                    b0_vec[0] * cv1 + b0_vec[2], b0_vec[1] * cv1 + b0_vec[3],
-                ])
+        if corner_only:
+            corner_lin = ti.Vector([
+                al, be, sg[0] * cv1 + sg[2], sg[1] * cv1 + sg[3],
+                b0_vec[0] * cv1 + b0_vec[2], b0_vec[1] * cv1 + b0_vec[3],
+            ])
         row_fm_lo, row_fm_hi = MAX_STAT, -1
         prev_m, prev_sl = ti.i32(-1), ti.i32(-1)
         fm0 = spec.min_fm + ((fm_start - spec.min_fm) // tile_span) * tile_span
@@ -307,29 +289,23 @@ def _pincer_scan_row(
             if t_ok != 0:
                 fm_a = ti.max(fm0, fm_start)
                 while fm_a <= ti.min(fm1, fm_end) and found == 0:
-                    fm_b = fm_a
-                    if ti.static(not is_unit_stride):
-                        fm_b = ti.min(fm_a + stride - 1, fm1)
+                    fm_b = ti.min(fm_a + stride - 1, fm1)
                     tile = ti.Vector([cm0, cm1, fm_a, fm_b])
-                    tinfo = _pincer_tile_dual_k0(spec, is_unit_stride, ft, ff, row_lin, tile, sl_floor)
+                    # A unit-stride tile already has identical endpoints. Only a coarse
+                    # scan without subboxes needs a separate upper-corner witness.
+                    tinfo = _pincer_tile_dual_k0(spec, False, ft, ff, row_lin, tile, sl_floor)
                     if tinfo[0] >= 0.5:
+                        witness_tile, witness_info, cv = tile, tinfo, cv0
+                        if corner_only:
+                            witness_tile = ti.Vector([cm1, cm1, fm_b, fm_b])
+                            witness_info = _pincer_tile_dual_k0(spec, True, ft, ff, corner_lin, witness_tile, sl_floor)
+                            cv = cv1
                         res = ti.Vector([0, 0, -1, -1])
-                        if ti.static(is_unit_stride):
+                        if witness_info[0] >= 0.5:
                             res = _pincer_eval_tile(
-                                spec, True, mode, PincerPoint(tid, u, ft, ff, sl_floor, target_m, target_sl), tile, cv0, b0_vec, tinfo, sd_gains
+                                spec, mode, PincerPoint(tid, u, ft, ff, sl_floor, target_m, target_sl),
+                                witness_tile, cv, b0_vec, witness_info, sd_gains,
                             )
-                        else:
-                            if spec.do_sub == 0:
-                                c_tile = ti.Vector([cm1, cm1, fm_b, fm_b])
-                                c_tinfo = _pincer_tile_dual_k0(spec, True, ft, ff, corner_lin, c_tile, sl_floor)
-                                if c_tinfo[0] >= 0.5:
-                                    res = _pincer_eval_tile(
-                                        spec, True, mode, PincerPoint(tid, u, ft, ff, sl_floor, target_m, target_sl), c_tile, cv1, b0_vec, c_tinfo, sd_gains
-                                    )
-                            else:
-                                res = _pincer_eval_tile(
-                                    spec, False, mode, PincerPoint(tid, u, ft, ff, sl_floor, target_m, target_sl), tile, cv0, b0_vec, tinfo, sd_gains
-                                )
                         if res[1] != 0:
                             found = 1
                         if ti.static(mode == _WITNESS_SCAN):
@@ -338,10 +314,8 @@ def _pincer_scan_row(
                                 if res[2] != prev_m or res[3] != prev_sl:
                                     _record_chunk_witness(res[2], tid, res[3])
                                     prev_m, prev_sl = res[2], res[3]
-                            else:
-                                if ti.static(not is_unit_stride):
-                                    if spec.do_sub == 0:
-                                        pt_alive = _pincer_tile_step_up(spec, ft, ff, b0_vec, tile, tinfo)
+                            elif corner_only:
+                                pt_alive = _pincer_tile_step_up(spec, ft, ff, b0_vec, tile, tinfo)
                             if pt_alive != 0:
                                 if fm_a < row_fm_lo:
                                     row_fm_lo = fm_a
@@ -352,49 +326,46 @@ def _pincer_scan_row(
         if ti.static(mode == _WITNESS_SCAN):
             if row_fm_hi >= 0:
                 _update_scan_box(u, cm0, cm1, row_fm_lo, row_fm_hi)
-            if ti.static(not is_unit_stride):
-                if spec.track_rows:
-                    spans[spec.u_offset + u, tid % n_cm] = (row_fm_lo << 8) | ti.max(0, row_fm_hi)
+            if spec.track_rows:
+                spans[spec.u_offset + u, tid % n_cm] = (row_fm_lo << 8) | ti.max(0, row_fm_hi)
     return found
 
 
 @ti.func
 def _voronoi_pincer_chunk_body(
-    spec: VoronoiPincerSpec, is_unit_stride: ti.template(), spans: _I32_ROWS,
+    spec: VoronoiPincerSpec, spans: _I32_ROWS,
     eff: _F32_ROWS, great: _F32_ROWS, bounds: _I32_ROWS,
 ):
-    n_cm = spec.max_cm - spec.min_cm + 1
-    if ti.static(not is_unit_stride):
-        n_cm = (spec.max_cm - spec.min_cm) // spec.stride + 1
+    n_cm = (spec.max_cm - spec.min_cm) // spec.stride + 1
     n_tid = spec.n_u * n_cm
     _reset_chunk_witnesses(spec.n_j, spec.n_u)
     for tid in range(n_tid):
-        _pincer_scan_row(spec, eff, great, bounds, is_unit_stride, tid, _WITNESS_SCAN, 0, 0, spans)
+        _pincer_scan_row(spec, eff, great, bounds, tid, _WITNESS_SCAN, 0, 0, spans)
     for m in range(spec.n_j):
         c_sl = fields.vor_c_wsl[m]
         if c_sl > fields.vor_v_wsl[m]:
             w_tid = fields.vor_c_wtid[m]
             if fields.vor_c_wtie[m] < c_sl and w_tid < n_tid:
-                if _pincer_scan_row(spec, eff, great, bounds, is_unit_stride, w_tid, _WITNESS_EXTRACT, m, c_sl, spans) == 0:
+                if _pincer_scan_row(spec, eff, great, bounds, w_tid, _WITNESS_EXTRACT, m, c_sl, spans) == 0:
                     _flag_witness_tiebreak(m, c_sl)
             else:
                 _flag_witness_tiebreak(m, c_sl)
     for tid in range(n_tid * fields.vor_c_any_need[0]):
-        _pincer_scan_row(spec, eff, great, bounds, is_unit_stride, tid, _WITNESS_TIEBREAK, 0, 0, spans)
+        _pincer_scan_row(spec, eff, great, bounds, tid, _WITNESS_TIEBREAK, 0, 0, spans)
     for m in range(spec.n_j * fields.vor_c_any_need[0]):
         if fields.vor_c_need[m] != 0:
             w_tid = fields.vor_c_wtid[m]
             if w_tid < n_tid:
-                _pincer_scan_row(spec, eff, great, bounds, is_unit_stride, w_tid, _WITNESS_EXTRACT, m, fields.vor_c_wsl[m], spans)
+                _pincer_scan_row(spec, eff, great, bounds, w_tid, _WITNESS_EXTRACT, m, fields.vor_c_wsl[m], spans)
 
 
 @ti.kernel
 def voronoi_pincer_chunk_kernel(
-    spec: VoronoiPincerSpec, is_unit_stride: ti.template(), spans: _I32_ROWS,
+    spec: VoronoiPincerSpec, spans: _I32_ROWS,
     eff: _F32_ROWS, great: _F32_ROWS, bounds: _I32_ROWS,
 ):
     """Exact point-wise (`stride=1`) or sound tile-compacting (`stride>1`) GPU FG Pincer scan with deterministic witnesses."""
-    _voronoi_pincer_chunk_body(spec, is_unit_stride, spans, eff, great, bounds)
+    _voronoi_pincer_chunk_body(spec, spans, eff, great, bounds)
 
 
 @ti.kernel
@@ -643,7 +614,6 @@ def _compact_pincer_on_device(
 @ti.kernel
 def pincer_scan_fused_kernel(
     spec: VoronoiPincerSpec,
-    is_unit_stride: ti.template(),
     ctrl: ti.types.vector(8, ti.i32),  # n_j, do_sub, fuse_alive, do_timing, init_spans_val, do_compact, n_cm_coarse, use_gpu_spans
     dual_flat: ti.types.ndarray(dtype=ti.f32, ndim=1),
     spans: _I32_ROWS,
@@ -665,7 +635,7 @@ def pincer_scan_fused_kernel(
     init_c = n_cm_coarse if init_spans_val >= 0 else 0
     for u, c in ti.ndrange(init_u, init_c):
         spans[u, c] = init_spans_val
-    _voronoi_pincer_chunk_body(spec, is_unit_stride, spans, eff, great, bounds)
+    _voronoi_pincer_chunk_body(spec, spans, eff, great, bounds)
     _compact_pincer_on_device(
         spec, do_compact, use_gpu_spans, n_cm_coarse,
         eff, great, bounds, eff_dst, grt_dst, mm_dst, spans, spans_dst,

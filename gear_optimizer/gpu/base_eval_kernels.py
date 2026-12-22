@@ -372,17 +372,6 @@ def _evaluate_range(
     _scatter_results(slot, g_start, g_end, min_floor)
 
 
-@ti.kernel
-def evaluate_kernel(
-    slot: ti.i32, n_genomes: ti.i32, flags: GpuColorFlags,
-    items_dev: _I32_2D, combos: _COMBOS, tl_body: _I32_2D, tl_masks: _U32_2D, tl_shape: _F32_2D, min_floor: ti.i32,
-):
-    """Exact batch evaluation with per-slot memoization (`n_genomes < 0` evaluates the current swap wave)."""
-    g_lo = fields.swap_count[1] if n_genomes < 0 else 0
-    g_hi = fields.swap_count[0] if n_genomes < 0 else n_genomes
-    _evaluate_range(slot, g_lo, g_hi, flags, items_dev, combos, tl_body, tl_masks, tl_shape, min_floor)
-
-
 @ti.func
 def _result_row(genome: ti.i32) -> ti.types.vector(GA_RESULT_COLS, ti.i32):
     combo_idx = fields.chunk_best_results[genome, 1]
@@ -395,8 +384,8 @@ def _result_row(genome: ti.i32) -> ti.types.vector(GA_RESULT_COLS, ti.i32):
     return result
 
 
-@ti.kernel
-def read_evaluated_kernel(n_genomes: ti.i32, out: _I32_2D):
+@ti.func
+def _read_evaluated(n_genomes: ti.i32, out: _I32_2D):
     """Read back [score, FT, FF, PP, CM, FM, element, base_stats(7)] for the first n_genomes rows."""
     for g in range(n_genomes):
         result = _result_row(g)
@@ -408,20 +397,37 @@ def read_evaluated_kernel(n_genomes: ti.i32, out: _I32_2D):
 
 
 @ti.kernel
-def eval_genomes_fused_kernel(
+def read_evaluated_kernel(n_genomes: ti.i32, out: _I32_2D):
+    _read_evaluated(n_genomes, out)
+
+
+@ti.kernel
+def _evaluate_kernel(
     slot: ti.i32, n_genomes: ti.i32, flags: GpuColorFlags,
-    population: _I32_2D, items_dev: _I32_2D, combos: _COMBOS,
-    tl_body: _I32_2D, tl_masks: _U32_2D, tl_shape: _F32_2D, min_floor: ti.i32,
-    out: _I32_2D,
+    items_dev: _I32_2D, combos: _COMBOS, tl_body: _I32_2D, tl_masks: _U32_2D, tl_shape: _F32_2D, min_floor: ti.i32,
+    transfer_count: ti.i32, population: _I32_2D, out: _I32_2D,
 ):
-    """Fused load + exact evaluation + readback in one Vulkan command buffer and one host sync."""
-    for g, s in ti.ndrange(n_genomes, ti.static(MAX_SLOTS)):
+    """Compile the expensive search once for resident waves and host batches."""
+    for g, s in ti.ndrange(transfer_count, ti.static(MAX_SLOTS)):
         fields.population_indices[g, s] = population[g, s]
-    _evaluate_range(slot, 0, n_genomes, flags, items_dev, combos, tl_body, tl_masks, tl_shape, min_floor)
-    for g in range(n_genomes):
-        result = _result_row(g)
-        for j in ti.static(range(GA_RESULT_COLS)):
-            out[g, j] = result[j]
-        stats = fields.genome_base_stats[g]
-        for j in ti.static(range(7)):
-            out[g, GA_RESULT_COLS + j] = ti.cast(stats[j], ti.i32)
+    g_lo = fields.swap_count[1] if n_genomes < 0 else 0
+    g_hi = fields.swap_count[0] if n_genomes < 0 else n_genomes
+    _evaluate_range(slot, g_lo, g_hi, flags, items_dev, combos, tl_body, tl_masks, tl_shape, min_floor)
+    _read_evaluated(transfer_count, out)
+
+
+def evaluate_kernel(slot, n_genomes, flags, items_dev, combos, tl_body, tl_masks, tl_shape, min_floor, *, transfer=None):
+    """Optionally fuse a host population upload and result readback into one submission."""
+    if transfer is None:
+        # Zero-length transfer loops never access either buffer. Reuse a device array
+        # of the same rank and dtype so resident calls stay asynchronous.
+        population = out = items_dev
+        count = 0
+    else:
+        if n_genomes < 0:
+            raise ValueError("a resident swap wave cannot transfer a host population")
+        population, out = transfer
+        count = n_genomes
+    _evaluate_kernel(
+        slot, n_genomes, flags, items_dev, combos, tl_body, tl_masks, tl_shape, min_floor, count, population, out,
+    )
