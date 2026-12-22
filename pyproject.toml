@@ -61,7 +61,52 @@ indent-style = "space"
 skip-magic-trailing-comma = false
 
 [tool.pyright]
-include = ["gear_optimizer/core", "gear_optimizer/data", "gear_optimizer/pipeline"]
+include = [
+    "gear_optimizer/core",
+    "gear_optimizer/data",
+    "gear_optimizer/pipeline",
+    "gear_optimizer/service",
+    "gear_optimizer/store",
+    "gear_optimizer/trace",
+    "gear_optimizer/domain/frontier_types.py",
+    "gear_optimizer/domain/jobs.py",
+    "gear_optimizer/domain/fg_policy.py",
+    "gear_optimizer/domain/reverse.py",
+    "gear_optimizer/frontier/cache_scope.py",
+    "gear_optimizer/frontier/fg_cache_types.py",
+    "gear_optimizer/frontier/fg_cache_store.py",
+    "gear_optimizer/frontier/fg_prebuild.py",
+    "gear_optimizer/frontier/fg_cache.py",
+    "gear_optimizer/solver/base_stats.py",
+    "gear_optimizer/solver/loadout_selection.py",
+    "gear_optimizer/solver/gem_search.py",
+    "gear_optimizer/solver/exact_fg_scoring.py",
+    "gear_optimizer/solver/exact_regions.py",
+    "gear_optimizer/solver/search_inputs.py",
+    "gear_optimizer/solver/search_contracts.py",
+    "gear_optimizer/solver/exact_bnb.py",
+    "gear_optimizer/solver/exact_base.py",
+    "gear_optimizer/solver/exact_fg.py",
+    "gear_optimizer/solver/exact_dfs.py",
+    "gear_optimizer/solver/exact_cuts.py",
+    "gear_optimizer/solver/fg_scoring.py",
+    "gear_optimizer/solver/lagrangian_dual.py",
+    "gear_optimizer/solver/exact_dual.py",
+    "gear_optimizer/gpu/executor.py",
+    "gear_optimizer/gpu/exact_search.py",
+    "gear_optimizer/gpu/fg_scoring.py",
+    "gear_optimizer/gpu/fields.py",
+    "gear_optimizer/reverse/loadouts.py",
+    "gear_optimizer/reverse/lookup.py",
+    "gear_optimizer/reverse/sets.py",
+    "gear_optimizer/reverse/timelines.py",
+    "gear_optimizer/reverse/song_prep.py",
+    "gear_optimizer/reverse/worker.py",
+    "gear_optimizer/reverse/greats.py",
+    "gear_optimizer/reverse/partial_sets.py",
+    "gear_optimizer/reverse/ranking.py",
+    "gear_optimizer/reverse/invert.py",
+]
 exclude = ["tools", "Data", "bin", "artifacts"]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"

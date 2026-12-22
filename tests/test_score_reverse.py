@@ -15,14 +15,16 @@ import pytest
 
 from gear_optimizer.chart import load_chart
 from gear_optimizer.data.game_export import load_catalog
-from gear_optimizer.frontier.types import FgResponseSurface
+from gear_optimizer.domain.frontier_types import FgResponseSurface
 from gear_optimizer.gamedata import STATS, empty_stats, perfect_time_of, stat_curves
 from gear_optimizer.reverse.fever_reach import fever_surfaces
-from gear_optimizer.reverse.lookup import PlayInfo, lost_quarters, prepare_song, reverse_score, shared_lines, warm_song
+from gear_optimizer.reverse.timelines import PlayInfo, lost_quarters, warm_song
+from gear_optimizer.reverse.song_prep import prepare_song
+from gear_optimizer.reverse.lookup import reverse_score, shared_lines
 from gear_optimizer.score import best_timeline_score, factors, fg_surface_score
 from gear_optimizer.settings import paths
-from gear_optimizer.solver.fever_timeline import calculate_fever_timeline_surface_grid, fixed_timeline_cell
-from gear_optimizer.solver.timing_envelope import fever_axes, judgment_edges
+from gear_optimizer.domain.fever_timeline import calculate_fever_timeline_surface_grid, fixed_timeline_cell
+from gear_optimizer.domain.timing_envelope import fever_axes, judgment_edges
 from tools.verify.frame_play import Plan, frame_clock, play
 from tools.verify.fake_players import fake_player, gear_power, play_info
 
@@ -61,7 +63,7 @@ def test_catalog_suffix_and_team_masks_match_integer_sums(song):
 
 
 def test_chart_time_timelines_are_among_the_reachable(song):
-    """Every cell's timeline at chart time (solver.fever_timeline) is one the walk reaches."""
+    """Every cell's timeline at chart time (domain.fever_timeline) is one the walk reaches."""
     chart, surfaces = song.chart, fever_surfaces(song.chart, song.curves, 0)
     durations, thresholds = fever_axes(chart.total_notes, chart.long_notes, chart.last_note_time, song.curves)
     fills = np.ceil(thresholds).astype(np.int64)
@@ -226,6 +228,11 @@ def test_a_play_with_greats_is_found_from_its_play_info(song):
         assert fg_surface_score(scored, row.surface, chart.total_notes) == played.score
 
 
+def test_shared_lines_require_gear_power_before_search(song):
+    with pytest.raises(ValueError, match="Gear Power"):
+        shared_lines([(PlayInfo(4_666_274), song)])
+
+
 def test_rows_of_one_set_on_two_songs_share_its_stats(song):
     """A set a player wore on two charts of other colors: each row leaves many lines, both leave few, the truth among them."""
     other = prepare_song(load_chart(paths().chart_dir("Hard") / "Bermuda Triangle (Hard) by Camellia feat The8BitDrummer.txt"), load_catalog(paths().game_export), stat_curves())
@@ -273,6 +280,16 @@ def test_near_lines_a_cut_wider_search_cannot_beat_keep_their_sets(song):
         assert fg_surface_score(scored, row.surface, chart.total_notes) == played.score
 
 
+def _read_lookup_frame(line, expected_id):
+    header, sep, body = line.partition("\t")
+    assert sep, line
+    reply = json.loads(header)
+    assert reply.pop("id") == expected_id
+    if body.strip():
+        reply["reverse"] = json.loads(body)
+    return reply
+
+
 def test_the_lookup_worker_answers_each_line_and_outlives_a_bad_request(song):
     """The service's lookup process, its own process and GPU context: a request it cannot serve costs only that answer."""
     environment = {**os.environ, "EVOLUTION_DB_PATH": "/nonexistent"}
@@ -283,13 +300,14 @@ def test_the_lookup_worker_answers_each_line_and_outlives_a_bad_request(song):
         chart = str(paths().chart_dir("Easy") / CHART)
         requests = ({"chartPath": "/nonexistent.txt", "score": 1}, {"chartPath": chart, "prepare": True, "accuracy": 99.9}, {"chartPath": chart, "score": 4_666_274})
         answers = []
-        for request in requests:
-            worker.stdin.write(json.dumps(request) + "\n")
+        for token, request in enumerate(requests):
+            worker.stdin.write(json.dumps(dict(request, id=token)) + "\n")
             worker.stdin.flush()
-            answers.append(json.loads(worker.stdout.readline()))
+            answers.append(_read_lookup_frame(worker.stdout.readline(), token))
         assert not answers[0]["ok"] and not answers[0]["restart"]
         assert answers[1] == {"ok": True, "reverse": {"prepared": True}}
         assert answers[2]["ok"] and answers[2]["reverse"]["verdict"] == "sets"
+        assert isinstance(answers[2]["reverse"]["sets"][0]["surface"], list)
     finally:
         worker.stdin.close()
         worker.wait(timeout=30)
@@ -298,7 +316,8 @@ def test_the_lookup_worker_answers_each_line_and_outlives_a_bad_request(song):
 _WORKER_PROBE = """
 import json, sys
 import numba
-from gear_optimizer.reverse import gpu_lines, gpu_loadouts, worker
+from gear_optimizer.gpu import reverse_lines as gpu_lines, reverse_loadouts as gpu_loadouts
+from gear_optimizer.reverse import worker
 
 
 def compiled():
@@ -312,6 +331,7 @@ def compiled():
 class Requests:
     def __init__(self, lines):
         self.lines = lines
+        self.buffer = self
 
     def __iter__(self):
         self.before = compiled()
@@ -340,10 +360,13 @@ def test_the_lookup_worker_compiles_its_kernels_before_it_reads_a_request(song):
         for played, stats in ((great, STORED), (below, player.stats))
     ]
     done = subprocess.run(
-        [sys.executable, "-c", _WORKER_PROBE], input="".join(json.dumps(request) + "\n" for request in requests), capture_output=True, text=True,
+        [sys.executable, "-c", _WORKER_PROBE], input="".join(json.dumps(dict(request, id=i)) + "\n" for i, request in enumerate(requests)), capture_output=True, text=True,
         env={**os.environ, "EVOLUTION_DB_PATH": "/nonexistent"}, timeout=900,
     )
-    *answers, probe = map(json.loads, done.stdout.splitlines())
+    assert done.returncode == 0, done.stderr
+    *frames, last = done.stdout.splitlines()
+    answers = [_read_lookup_frame(line, i) for i, line in enumerate(frames)]
+    probe = json.loads(last)
     assert [answer["reverse"]["verdict"] for answer in answers] == ["sets", "sets", "sets"]
     assert any(row["mini_states"] for row in answers[2]["reverse"]["sets"])
     assert probe == {"idle": [], "late": []}
@@ -480,7 +503,7 @@ def test_a_force_great_plan_at_the_top_keeps_its_line_and_names_its_gear():
 
 def test_listed_casual_classes_deduplicate_across_timelines():
     from gear_optimizer.reverse.greats import HEAD_LISTED, casual_classes
-    from gear_optimizer.reverse.lookup import _casual_window
+    from gear_optimizer.reverse.timelines import _casual_window
 
     losses = np.array([60, 80, 100, 120], dtype=np.int64)
     timelines = [(10_000, losses), (10_200, losses), (10_400, losses)]

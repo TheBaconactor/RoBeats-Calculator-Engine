@@ -13,7 +13,7 @@ from numpy.lib import format as np_format
 from .fg_cache_patterns import intern_surface_row_words, pack_surface_patterns, surface_head_coeffs
 from .fg_cache_types import FgResponseFrontierCachePayload
 from .producer_surfaces import SurfaceRowsFirstFrontier, surface_rows_from_numba_rows
-from .types import FgResponseFrontierResult
+from gear_optimizer.domain.frontier_types import FgResponseFrontierResult
 
 _NPZ_FAST_COMPRESS_LEVEL = 1
 

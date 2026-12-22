@@ -8,10 +8,10 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from gear_optimizer.solver.scoring.fg_policy import FGSongInputs
+from gear_optimizer.domain.fg_policy import FGSongInputs
 from gear_optimizer.frontier.cache_scope import frontier_cache_is_ephemeral
-from gear_optimizer.frontier.producer_batch import early_exit_min_fill, song_arrays
-from gear_optimizer.frontier.types import FgResponseSurface
+from gear_optimizer.frontier.producer_batch import action_table, early_exit_min_fill, song_arrays
+from gear_optimizer.domain.frontier_types import FgResponseSurface
 from .activation_witness import (
     SongWitnessTemplate,
     section_prefix_witness,
@@ -26,17 +26,9 @@ _EMPTY_F32 = np.empty(0, dtype=np.float32)
 
 @lru_cache(maxsize=512)
 def _action_table_arrays(raw_fever_fill: float, non_fever_base: int, use_forced_great_timing: bool):
-    """Vectorized equivalent of producer_batch.action_table (ceil(raw_fever_fill + 0.5 * k))."""
-    k = np.arange(non_fever_base + 1, dtype=np.int64)
-    later_fill = np.ceil(raw_fever_fill + 0.5 * k).astype(np.int64)
-    if not use_forced_great_timing and later_fill.size > 1:
-        keep = np.empty(later_fill.shape[0], dtype=np.bool_)
-        keep[0] = True
-        keep[1:] = later_fill[1:] != later_fill[:-1]
-        k = k[keep]
-        later_fill = later_fill[keep]
-    first_fill = np.maximum(0, later_fill - 1)
-    return k, later_fill, first_fill, np.minimum(k, later_fill), np.minimum(k, first_fill)
+    columns = action_table(raw_fever_fill=raw_fever_fill, non_fever_base=non_fever_base,
+                           use_forced_great_timing=use_forced_great_timing)
+    return tuple(np.asarray(col, dtype=np.int64) for col in columns)
 
 
 _TRACE_EDGE_OPTIONS_CACHE_MAX_OPTIONS = 262_144

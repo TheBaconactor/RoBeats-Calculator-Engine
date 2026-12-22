@@ -45,11 +45,11 @@ from gear_optimizer.trace.note_graph import (  # noqa: E402
 from gear_optimizer.trace.physical_replay import (  # noqa: E402
     validate_force_greats_physical_replay,
 )
-from gear_optimizer.solver.timing_envelope import fever_fill_thresholds, time_song  # noqa: E402
+from gear_optimizer.domain.timing_envelope import fever_fill_thresholds, time_song  # noqa: E402
 from gear_optimizer.trace.reconstruct import (  # noqa: E402
     reconstruct_force_greats_response_trace,
 )
-from gear_optimizer.frontier.types import (  # noqa: E402
+from gear_optimizer.domain.frontier_types import (  # noqa: E402
     FgResponseSurface,
 )
 from tools.verify.game_sim import _synth_offset  # noqa: E402
@@ -95,18 +95,14 @@ def _chart_path(song_name_or_prefix: str) -> tuple[str, str]:
     return matches[0]
 
 
-def _load_loadout(db: str, song_name_or_prefix: str, rank: int) -> tuple[dict, str, int, int, str, str, int]:
-    """Return (force_details, exact_song_name, surface_fg_score, surface_base_score,
-    primary_color, secondary_color, perfect_time) at rank N. The color pair (`details_json` `pc`/`sc`) is
-    needed so the oracle gets BOTH chart colors -- feeding only the Selected Element manufactures a
-    single-color colorPointBonus and a spurious delta on two-color loadouts."""
+def _load_loadout(db: str, song_name_or_prefix: str, rank: int):
+    """Load one ranked record, its witness and its gear timing window."""
     from gear_optimizer.core.timing_modes import PRECISE
     from gear_optimizer.data.game_export import load_catalog
     from gear_optimizer.gamedata import perfect_time_of
     from gear_optimizer.settings import paths
     from gear_optimizer.store import schema
     from gear_optimizer.store.db import load_boards, load_traces, song_names
-    from gear_optimizer.store.legacy import fg_payload
 
     conn = schema.connect(db)
     try:
@@ -124,17 +120,13 @@ def _load_loadout(db: str, song_name_or_prefix: str, rank: int) -> tuple[dict, s
     finally:
         conn.close()
     perfect_time = perfect_time_of(best.gear, load_catalog(paths().game_export).gears)
-    return (fg_payload(best, trace), best.song, int(best.fg_score), int(best.score), best.primary, best.secondary,
-            perfect_time)
+    return best, trace, perfect_time
 
 
-def _visible_stats(fd: dict) -> tuple[dict, str]:
-    """Read the persisted post-gem visible stats exactly once. Returns (stats, selected color)."""
-    stats = dict(fd.get("Stats") or fd.get("BaseStats") or {})
-    if not stats:
-        raise SystemExit("loadout missing visible Stats/BaseStats")
-    sel = str(fd.get("Selected Element") or fd.get("SelectedElement") or "")
-    return stats, sel
+def _visible_stats(result) -> tuple[dict, str]:
+    """The native FG result stores post-gem stats. Never apply gems a second time."""
+    from gear_optimizer.gamedata import STATS
+    return dict(zip(STATS, result.stats, strict=True)), result.element
 
 
 def _statsdict_for_oracle(final: dict, primary: str, secondary: str = "") -> tuple[dict, list[str]]:
@@ -181,10 +173,10 @@ def _run_oracle(payload: dict) -> dict:
     return json.loads(proc.stdout)
 
 
-def _surface_sections(fd: dict) -> list[dict]:
+def _surface_sections(force: dict) -> list[dict]:
     """Compact per-section surface view from the persisted frontier_trace."""
     out = []
-    for e in fd["ForceGreats"]["frontier_trace"]:
+    for e in force["frontier_trace"]:
         out.append(
             {
                 "section": int(e.get("section", 0)),
@@ -208,7 +200,7 @@ def _surface_sections(fd: dict) -> list[dict]:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--db", required=True, help="SQLite DB with team_buff_fg_loadouts")
+    ap.add_argument("--db", required=True, help="Optimizer results database")
     ap.add_argument("--song", required=True, help="song name or unique prefix")
     ap.add_argument("--rank", type=int, default=0, help="0 = top by fg_score (default)")
     ap.add_argument("--dump-input", default=None, help="write the oracle input JSON here (debug)")
@@ -219,8 +211,10 @@ def main(argv=None) -> int:
     )
     args = ap.parse_args(argv)
 
-    fd, song_name, surface_fg, surface_base, primary_color, secondary_color, perfect_time = _load_loadout(
+    best, force, perfect_time = _load_loadout(
         args.db, args.song, args.rank)
+    song_name, surface_fg, surface_base = best.song, best.fg_score, best.score
+    primary_color, secondary_color = best.primary, best.secondary
     chart_fp, chart_name = _chart_path(song_name)
 
     song = time_song(load_chart(Path(chart_fp)), "precise")
@@ -230,8 +224,7 @@ def main(argv=None) -> int:
     n = int(len(ts))
 
     if args.reconstruct_current_trace:
-        force = fd["ForceGreats"]
-        surface_values = tuple(int(value) for value in fd["response_surface"])
+        surface_values = tuple(int(value) for value in best.fg.surface)
         if len(surface_values) != 11:
             raise ValueError("persisted response_surface must contain exactly 11 fields")
         force["frontier_trace"] = list(
@@ -253,7 +246,7 @@ def main(argv=None) -> int:
         )
 
     note_graph = force_greats_note_graph(
-        frontier_trace=fd["ForceGreats"]["frontier_trace"],
+        frontier_trace=force["frontier_trace"],
         total_notes=n,
         timestamps=ts,
         note_types=nt,
@@ -262,19 +255,19 @@ def main(argv=None) -> int:
         perfect_time=perfect_time,
     )
     physical_replay = validate_force_greats_physical_replay(
-        frontier_trace=fd["ForceGreats"]["frontier_trace"],
-        surface=FgResponseSurface(*[int(value) for value in fd["response_surface"]]),
+        frontier_trace=force["frontier_trace"],
+        surface=FgResponseSurface(*[int(value) for value in best.fg.surface]),
         timestamps=ts,
         note_types=nt,
         lanes=lanes,
-        fever_fill_denominator=float(fd["ForceGreats"]["raw_fever_fill"]),
-        real_fever_time=float(fd["ForceGreats"]["real_fever_time"]),
+        fever_fill_denominator=float(force["raw_fever_fill"]),
+        real_fever_time=float(force["real_fever_time"]),
         timing_mode="precise",
         perfect_time=perfect_time,
     )
     events = _events_from_note_graph(note_graph, nt)
 
-    final, sel_color = _visible_stats(fd)
+    final, sel_color = _visible_stats(best.fg)
     statsdict, colors = _statsdict_for_oracle(final, primary_color, secondary_color)
 
     taps = int((nt == 1).sum())
@@ -295,7 +288,7 @@ def main(argv=None) -> int:
     result = _run_oracle(payload)
 
     # --- Surface reference + phantom diff -------------------------------------------------------
-    surface_secs = _surface_sections(fd)
+    surface_secs = _surface_sections(force)
     surface_fever_idx = {node["note_index"] for node in note_graph if node["fever"]}
     game_secs = result["feverSections"]
 

@@ -204,13 +204,15 @@ def test_the_section_kernels_name_the_producer_kernels_they_compile_in() -> None
     or the cached section kernels keep running the old producer code."""
     from gear_optimizer.trace import section_kernels
 
-    source = (_REPO_ROOT / "gear_optimizer" / "frontier" / "producer_kernels.py").read_bytes().replace(b"\r\n", b"\n")
+    from gear_optimizer.frontier.cache import FRONTIER_PRODUCER_SOURCES
+    source = b"".join(p.read_bytes().replace(b"\r\n", b"\n") for p in FRONTIER_PRODUCER_SOURCES
+                      if p.name.startswith("producer_"))
     assert section_kernels._PRODUCER_KERNELS_SHA256 == hashlib.sha256(source).hexdigest()
 
 
 def test_the_cpu_layers_never_load_taichi() -> None:
-    imports = "import gear_optimizer.trace.note_graph, gear_optimizer.frontier.timeline_cache, gear_optimizer.store.legacy"
-    tiers = "import gear_optimizer.solver.team_buff_tiers, gear_optimizer.solver.scoring.exact_rescore"
+    imports = "import gear_optimizer.trace.note_graph, gear_optimizer.frontier.timeline_cache, gear_optimizer.store.db"
+    tiers = "import gear_optimizer.pipeline.team_buff_tiers, gear_optimizer.solver.scoring.exact_rescore"
     code = f"{imports}; {tiers}; import sys; assert 'taichi' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], cwd=_REPO_ROOT, check=True)
 
@@ -218,7 +220,12 @@ def test_the_cpu_layers_never_load_taichi() -> None:
 def test_runtime_numba_modules_route_through_jit_setup() -> None:
     """Every non-producer module using Numba must import jit_setup before numba so NUMBA_CACHE_DIR is active."""
     producer_exempt = {
-        Path("gear_optimizer/frontier/producer_kernels.py"),
+        Path("gear_optimizer/frontier/producer_activation.py"),
+        Path("gear_optimizer/frontier/producer_region.py"),
+        Path("gear_optimizer/frontier/producer_cone.py"),
+        Path("gear_optimizer/frontier/producer_body.py"),
+        Path("gear_optimizer/frontier/producer_state.py"),
+        Path("gear_optimizer/frontier/producer_dp.py"),
         Path("gear_optimizer/frontier/producer_precompute.py"),
         Path("gear_optimizer/frontier/producer_reducer.py"),
     }
@@ -241,3 +248,77 @@ def test_runtime_numba_modules_route_through_jit_setup() -> None:
                     if alias.name == "numba" and not saw_jit_setup:
                         offenders.append(f"{rel}: imports numba before gear_optimizer.core.jit_setup")
     assert not offenders, "Numba cache isolation bypassed:\n" + "\n".join(offenders)
+
+
+def _imports(path: Path, tree: ast.Module):
+    """Resolve relative and deferred imports, including from package import module."""
+    from importlib.util import resolve_name
+
+    package = ".".join(path.parent.relative_to(_REPO_ROOT).parts)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = resolve_name("." * node.level + (node.module or ""), package)
+            yield from (f"{base}.{alias.name}" for alias in node.names)
+
+
+def test_runtime_dependencies_flow_to_lower_layers():
+    levels = (
+        {"settings", "rules", "app_stop_control"},
+        {"gamedata"},
+        {"chart", "stats", "data", "ui"},
+        {"core"},
+        {"score"},
+        {"domain"},
+        {"frontier"},
+        {"store", "solver"},
+        {"trace", "gpu"},
+        {"pipeline", "reverse"},
+        {"app"},
+        {"cli"},
+        {"service"},
+        {"robeatsmeta_service"},
+    )
+    layer = {package: i for i, packages in enumerate(levels) for package in packages}
+    violations = []
+    root = _REPO_ROOT / "gear_optimizer"
+    for path in root.rglob("*.py"):
+        owner = path.relative_to(root).with_suffix("").parts[0]
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for target in _imports(path, tree):
+            parts = target.split(".")
+            dep = parts[1] if parts[0] == "gear_optimizer" and len(parts) > 1 else None
+            if dep in layer and dep != owner and layer[dep] >= layer[owner]:
+                violations.append(f"{path.name} imports {target}")
+            if owner != "gpu" and (parts[0] == "taichi" or parts[:3] == ["gear_optimizer", "gpu", "runtime"]):
+                violations.append(f"{path.name} bypasses the GPU API with {target}")
+            if owner != "store" and parts[0] == "sqlite3":
+                violations.append(f"{path.name} imports {target} outside store")
+            if owner != "settings" and target in ("os.environ", "os.getenv"):
+                violations.append(f"{path.name} imports {target} outside settings")
+        if owner != "settings":
+            os_names = {alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+                        for alias in node.names if alias.name == "os"}
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                        and node.value.id in os_names and node.attr in ("environ", "getenv")):
+                    violations.append(f"{path.name}:{node.lineno} accesses os.{node.attr} outside settings")
+    assert not violations, "\n".join(violations)
+
+
+def test_all_taichi_kernel_sources_participate_in_offline_cache_key(monkeypatch):
+    from gear_optimizer.gpu import runtime
+
+    gpu = _REPO_ROOT / "gear_optimizer" / "gpu"
+    expected = {p.resolve() for p in gpu.rglob("*.py") if "@ti.kernel" in p.read_text(encoding="utf-8")}
+    assert expected and gpu / "reverse_loadouts.py" in expected
+    hashed = set()
+
+    def track(path, mode):
+        hashed.add(Path(path).resolve())
+        return open(path, mode)
+
+    monkeypatch.setattr(runtime, "open", track, raising=False)
+    runtime._get_offline_cache_dir()
+    assert expected <= hashed

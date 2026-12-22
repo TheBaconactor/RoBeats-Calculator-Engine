@@ -12,7 +12,7 @@ from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.rules import GEM_BUDGET, STAT_GEM_GAIN_NORMAL
 from gear_optimizer.solver.ftff_combos import FtffShortlist, ftff_combo_arrays
 
-from . import fields, kernels
+from . import fields, upload_kernels, voronoi_kernels
 from .runtime import init_taichi, register_reset_hook, reset_taichi, ti
 from .scoring import float64_words
 
@@ -23,9 +23,8 @@ _pincer_dp_key: tuple | None = None
 # reusable shortlist combos buffer (grow-only, so new songs never reallocate or sync).
 _ga_uploads: dict[str, tuple[np.ndarray, ...]] = {}
 _shortlist_combos = None
-_shortlist_uploaded: tuple[np.ndarray, ...] | None = None
-_SHORTLIST_MIN_CAPACITY = 1 << 20  # 4 MB: covers most songs on first alloc; grows 1.5x for larger charts.
-_EMPTY_I32 = np.zeros(1, dtype=np.int32)
+_SHORTLIST_MIN_CAPACITY = 1 << 20  # 2 MiB: covers most songs on first alloc; grows 1.5x for larger charts.
+_EMPTY_I16 = np.zeros(1, dtype=np.int16)
 _VULKAN_RETRIES = 1
 
 
@@ -109,13 +108,12 @@ def ensure_ready() -> None:
 
 
 def _clear_device_state() -> None:
-    global _ready, _timeline_key, _pincer_dp_key, _shortlist_combos, _shortlist_uploaded
+    global _ready, _timeline_key, _pincer_dp_key, _shortlist_combos
     _ready = False
     _timeline_key = None
     _pincer_dp_key = None
     _ga_uploads.clear()
     _shortlist_combos = None
-    _shortlist_uploaded = None
 
 
 register_reset_hook(_clear_device_state)
@@ -146,7 +144,7 @@ def upload_timeline(key: tuple, payload: TimelineFrontierGridPayload) -> None:
 
     used = int(payload.frontier_pool_used)
     span = max(1, used)
-    kernels.upload_timeline_kernel(
+    upload_kernels.upload_timeline_kernel(
         int(payload.grid_head_len[0, 0, 0]),
         cell(payload.grid_frontier_count, np.int32),
         cell(payload.grid_frontier_offset, np.int32),
@@ -162,12 +160,16 @@ def upload_timeline(key: tuple, payload: TimelineFrontierGridPayload) -> None:
 def ensure_pincer_base_dp(key: tuple | None, payload: TimelineFrontierGridPayload | None) -> None:
     """Build GPU Base Pincer DP witness tables once per song directly from the resident timeline frontier."""
     global _pincer_dp_key
+    if key is None:
+        raise RuntimeError("Pincer DP requires a timeline key")
     if payload is not None:
         upload_timeline(key, payload)
-    if key is not None and key == _pincer_dp_key:
+    if not has_timeline(key):
+        raise RuntimeError("Pincer DP requires the requested timeline to be resident")
+    if key == _pincer_dp_key:
         return
-    kernels.pincer_base_dp_init_kernel()
-    kernels.pincer_base_dp_build_kernel()
+    voronoi_kernels.pincer_base_dp_init_kernel()
+    voronoi_kernels.pincer_base_dp_build_kernel()
     _pincer_dp_key = key
 
 
@@ -184,34 +186,27 @@ def upload_items(item_stats: np.ndarray, slot_start: np.ndarray, slot_count: np.
     )
     if _uploads_unchanged("items", arrays):
         return
-    kernels.upload_items_kernel(arrays[0], n_items, arrays[1], arrays[2], arrays[3])
+    upload_kernels.upload_items_kernel(arrays[0], n_items, arrays[1], arrays[2], arrays[3])
     _uploads_commit("items", arrays)
 
 
 def upload_shortlist(shortlist: FtffShortlist) -> tuple:
     """A song's FT/FF combo shortlist on the device: evaluate_kernel's trailing argument. Writes start/count into fixed
-    fields and copies combos asynchronously into a grow-only device buffer; unchanged read-only shortlists skip."""
-    global _shortlist_combos, _shortlist_uploaded
-    keys = tuple(
-        np.ascontiguousarray(values, dtype=np.int32)
-        for values in (shortlist.start, shortlist.count, shortlist.combos)
-    )
-    if (
-        _shortlist_combos is not None
-        and _shortlist_uploaded is not None
-        and all(a is b and not a.flags.writeable for a, b in zip(keys, _shortlist_uploaded, strict=True))
-    ):
+    fields and copies combos asynchronously into a grow-only device buffer; byte-identical shortlists skip."""
+    global _shortlist_combos
+    if shortlist.combos.dtype != np.int16:
+        raise TypeError("FT/FF shortlist indices must be int16")
+    keys = tuple(np.ascontiguousarray(values) for values in shortlist)
+    if _uploads_unchanged("shortlist", keys):
         return (_shortlist_combos,)
-    _shortlist_uploaded = None
     n_combos = len(keys[2])
     if _shortlist_combos is None or _shortlist_combos.shape[0] < n_combos:
         cap = max(
             n_combos,
             _SHORTLIST_MIN_CAPACITY if _shortlist_combos is None else _shortlist_combos.shape[0] * 3 // 2,
         )
-        _shortlist_combos = ti.ndarray(dtype=ti.i32, shape=(cap,))
-    combos_src = keys[2] if n_combos else _EMPTY_I32
-    kernels.upload_shortlist_kernel(keys[0], keys[1], combos_src, n_combos, _shortlist_combos)
-    if all(not a.flags.writeable for a in keys):
-        _shortlist_uploaded = keys
+        _shortlist_combos = ti.ndarray(dtype=ti.i16, shape=(cap,))
+    combos_src = keys[2] if n_combos else _EMPTY_I16
+    upload_kernels.upload_shortlist_kernel(keys[0], keys[1], combos_src, n_combos, _shortlist_combos)
+    _uploads_commit("shortlist", keys)
     return (_shortlist_combos,)

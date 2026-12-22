@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
 from gear_optimizer.core.gem_defs import build_gem_counts
 from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierScoringBundle
-from gear_optimizer.frontier.types import FgResponseFrontierSolveResult, FgResponseSurface
+from gear_optimizer.domain.frontier_types import FgResponseFrontierSolveResult, FgResponseSurface
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER
-from gear_optimizer.solver.base_stats import loadout_totals
+from gear_optimizer.solver.base_stats import loadout_totals, unpack_totals
 from gear_optimizer.solver.ftff_combos import ftff_combo_arrays
 from gear_optimizer.solver.gem_search import GemMemo, GemWinner, gem_winners
-from gear_optimizer.solver.timing_envelope import TimedSong
+from gear_optimizer.domain.timing_envelope import TimedSong
 from gear_optimizer.stats import apply_gems, gems
 
 
@@ -32,6 +32,23 @@ def required_response_stat_keys(base_stats: list[dict[str, Any]], *, budget: int
     seen[(ft_stats * axis + ff_stats).ravel()] = True
     cells = np.flatnonzero(seen).astype(np.int32)
     return np.stack((cells // axis, cells % axis), axis=1)
+
+
+def unique_stats(arr: np.ndarray, floors: np.ndarray | None) -> tuple[np.ndarray, np.ndarray | None]:
+    """First occurrences of seven-stat rows, each with its lowest requested floor."""
+    arr = np.ascontiguousarray(arr, dtype=np.int32)
+    keys = arr.view(np.dtype((np.void, arr.itemsize * 7))).ravel()
+    _, first, groups = np.unique(keys, return_index=True, return_inverse=True)
+    required = None if floors is None else np.asarray(floors, dtype=np.int64)
+    if len(first) == len(arr):
+        return arr, required
+    order = first.argsort()
+    unique = arr[first[order]]
+    if required is None:
+        return unique, None
+    reduced = required[first]
+    np.minimum.at(reduced, groups.ravel(), required)
+    return unique, reduced[order]
 
 
 def score_fg_base_components(
@@ -53,28 +70,11 @@ def score_fg_base_components(
     n = int(arr.shape[0])
     if n == 0:
         return {}
-    floors_arr = None if floors is None else np.asarray(floors, dtype=np.int64)
-    floor_list = None if floors_arr is None else floors_arr.tolist()
-    pos_of: dict[tuple[int, ...], int] = {}
-    keep_idx: list[int] = []
-    keep_floors: list[int] = []
-    for idx, row in enumerate(arr.tolist()):
-        key = tuple(row)
-        prev = pos_of.get(key)
-        if prev is None:
-            pos_of[key] = len(keep_idx)
-            keep_idx.append(idx)
-            if floor_list is not None:
-                keep_floors.append(floor_list[idx])
-        elif floor_list is not None and floor_list[idx] < keep_floors[prev]:
-            keep_floors[prev] = floor_list[idx]
-    all_unique = len(keep_idx) == n
-    unique_arr = arr if all_unique else arr[keep_idx]
-    unique_floors = floors_arr if all_unique else (None if floors_arr is None else np.asarray(keep_floors, dtype=np.int64))
+    unique_arr, unique_floors = unique_stats(arr, floors)
     inputs = song.fg_inputs
     total_notes = int(inputs.total_notes)
     active_budget = GEM_BUDGET if budget is None else budget
-    budgets = None if active_budget == GEM_BUDGET else np.full(len(pos_of), active_budget, dtype=np.int32)
+    budgets = None if active_budget == GEM_BUDGET else np.full(len(unique_arr), active_budget, dtype=np.int32)
     winners = gem_winners(
         unique_arr,
         (scoring_bundle.frontier_idx_by_stat, scoring_bundle.pool),
@@ -85,7 +85,7 @@ def score_fg_base_components(
         floors=unique_floors,
         memo=memo,
     )
-    return {key: winner for key, winner in zip(pos_of, winners, strict=True) if winner is not None}
+    return {key: winner for key, winner in zip(unpack_totals(unique_arr), winners, strict=True) if winner is not None}
 
 
 def bundle_without_surface(
@@ -122,12 +122,19 @@ def bundle_without_surface(
     ))
 
 
+class ReplayAxes(NamedTuple):
+    """Only these three timing tables are needed to replay a winning surface."""
+    raw_fill_by_ff: np.ndarray
+    non_fever_base_by_ff: np.ndarray
+    real_time_by_ft: np.ndarray
+
+
 def fg_solve_result(
     *,
     score_row: GemWinner,
     base_stats: dict[str, Any],
     selected_color: str,
-    scoring_bundle: FgResponseFrontierScoringBundle,
+    scoring_bundle: FgResponseFrontierScoringBundle | ReplayAxes,
 ) -> FgResponseFrontierSolveResult:
     """A loadout's FG solve result from its score row and its pre-gem stats (all 10)."""
     best_score, _surface, pp, cm, fm, element = score_row.inner_row

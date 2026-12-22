@@ -9,18 +9,21 @@ beside the results and loaded only on request (see store.db.load_traces).
 
 from __future__ import annotations
 
-import json
+import hashlib
 import zlib
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, fields
 from functools import lru_cache
 from typing import Any
+
+import orjson
 
 from ..core.team_buff import CANONICAL_TEAM_BUFF_TIERS
 from ..core.timing_modes import TIMING_MODES
 from ..gamedata import ELEMENTS, STATS
 from ..stats import GEM_KINDS
 
-# FgResponseSurface has 11 fields (frontier/types.py).
+# FgResponseSurface has 11 fields (domain/frontier_types.py).
 SURFACE_SIZE = 11
 
 
@@ -86,7 +89,7 @@ class Loadout:
             raise ValueError(f"loadout {self.loadout_hash} has an FG result without an FG score")
         if self.on_meta and self.meta is None:
             raise ValueError(f"loadout {self.loadout_hash} is on the meta board without a meta result")
-        if self.on_fg and (self.fg is None or self.fg_score <= self.score):
+        if self.on_fg and (self.fg is None or self.fg_score is None or self.fg_score <= self.score):
             raise ValueError(f"loadout {self.loadout_hash} is on the FG board without an FG result that beats its score")
 
 
@@ -110,7 +113,7 @@ def encode_meta(result: MetaResult) -> str:
 
 
 def decode_meta(text: str, updated: int, seq: int) -> MetaResult:
-    obj = json.loads(text)
+    obj = orjson.loads(text)
     return MetaResult(obj["element"], tuple(obj["gems"]), tuple(obj["stats"]), int(updated), int(seq))
 
 
@@ -119,24 +122,28 @@ def encode_fg(result: FgResult) -> str:
 
 
 def decode_fg(text: str, updated: int, seq: int) -> FgResult:
-    obj = json.loads(text)
+    obj = orjson.loads(text)
     return FgResult(
         obj["element"], tuple(obj["gems"]), tuple(obj["stats"]), tuple(obj["surface"]), int(updated), int(seq)
     )
 
 
 @lru_cache(maxsize=128)
-def _compressed(text: str) -> bytes:
+def _compressed(text: bytes) -> bytes:
     """The loadouts of a song repeat each other's traces."""
-    return zlib.compress(text.encode(), 6)
+    return zlib.compress(text, 6)
+
+
+def trace_hash(blob: bytes) -> bytes:
+    return hashlib.blake2b(blob, digest_size=16).digest()
 
 
 def encode_trace(trace: dict[str, Any] | None) -> bytes | None:
-    return None if trace is None else _compressed(_dumps(trace))
+    return None if trace is None else _compressed(orjson.dumps(trace))
 
 
 def decode_trace(blob: bytes | None) -> dict[str, Any] | None:
-    return None if blob is None else json.loads(zlib.decompress(blob))
+    return None if blob is None else orjson.loads(zlib.decompress(blob))
 
 
 def encode_names(gear: tuple[str, ...]) -> str:
@@ -148,12 +155,41 @@ def encode_groups(minis: tuple[tuple[str, ...], ...]) -> str:
 
 
 def decode_names(text: str) -> tuple[str, ...]:
-    return tuple(json.loads(text))
+    return tuple(orjson.loads(text))
 
 
 def decode_groups(text: str) -> tuple[tuple[str, ...], ...]:
-    return tuple(tuple(group) for group in json.loads(text))
+    return tuple(tuple(group) for group in orjson.loads(text))
 
 
 def _dumps(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    return orjson.dumps(value).decode()
+
+
+@dataclass(frozen=True, slots=True)
+class Row:
+    """A stored loadout with its encoded replay witnesses (carried byte for byte through merges)."""
+
+    loadout: Loadout
+    meta_trace: bytes | None
+    fg_trace: bytes | None
+
+
+def leaderboard_payload(rows: Iterable[Row], witnesses: Mapping[bytes, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Both trace references follow the winning row selected by the board merge."""
+    traces = {}
+
+    def reference(blob: bytes | None) -> str | None:
+        if blob is None:
+            return None
+        key = trace_hash(blob).hex()
+        if key not in traces:
+            traces[key] = witnesses[blob] if witnesses is not None else decode_trace(blob)
+        return key
+
+    loadouts = [
+        {**{field.name: getattr(row.loadout, field.name) for field in fields(Loadout)},
+         "meta_trace_hash": reference(row.meta_trace), "fg_trace_hash": reference(row.fg_trace)}
+        for row in rows
+    ]
+    return {"loadouts": loadouts, "traces": traces}

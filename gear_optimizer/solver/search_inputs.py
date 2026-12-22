@@ -6,7 +6,7 @@ import numpy as np
 
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.solver.ftff_combos import FtffShortlist
-from gear_optimizer.solver.timing_envelope import TimedSong
+from gear_optimizer.domain.timing_envelope import TimedSong
 
 
 @dataclass

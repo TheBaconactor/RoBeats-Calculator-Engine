@@ -14,7 +14,7 @@ from gear_optimizer.rules import (
     STAT_GEM_GAIN_FEVER,
     STAT_GEM_GAIN_NORMAL,
 )
-from gear_optimizer.frontier.types import SurfacePool
+from gear_optimizer.domain.frontier_types import SurfacePool
 from gear_optimizer.solver.gem_search import gem_winners
 
 @dataclass(frozen=True, slots=True)

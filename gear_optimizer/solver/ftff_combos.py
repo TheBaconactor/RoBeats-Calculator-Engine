@@ -17,6 +17,11 @@ from numba.cpython.unsafe.numbers import leading_zeros, trailing_zeros
 from gear_optimizer.rules import ELEMENT_GEM_GAIN, GEM_BUDGET, MAX_STAT, STAT_GEM_ELEMENT_GAIN, STAT_GEM_GAIN_FEVER
 
 
+# Only the indices are narrow. Offsets address the entire packed list across all stat keys.
+if (GEM_BUDGET + 1) * (GEM_BUDGET + 2) // 2 - 1 > np.iinfo(np.int16).max:
+    raise ValueError("FT/FF combo indices exceed the signed 16-bit shortlist format")
+
+
 @lru_cache(maxsize=8)
 def ftff_combo_arrays(total_budget: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
@@ -36,7 +41,7 @@ def ftff_combo_arrays(total_budget: int) -> tuple[np.ndarray, np.ndarray, np.nda
 
 class FtffShortlist(NamedTuple):
     """ftff_shortlist's result: key ft * (MAX_STAT + 1) + ff owns combos[start[key] : start[key] + count[key]],
-    ascending indices into the combo table of GEM_BUDGET (ftff_combo_arrays)."""
+    ascending int16 indices into the combo table of GEM_BUDGET (ftff_combo_arrays)."""
 
     start: np.ndarray
     count: np.ndarray
@@ -93,7 +98,7 @@ def ftff_shortlist(payload, *, reach: np.ndarray, color_flags: dict[str, int]) -
     if not used or not bool(reach_flat.any()):
         start = np.zeros(total_keys, dtype=np.int32)
         count = np.zeros(total_keys, dtype=np.int32)
-        combos = np.empty(0, dtype=np.int32)
+        combos = np.empty(0, dtype=np.int16)
         for values in (start, count, combos):
             values.setflags(write=False)
         return FtffShortlist(start, count, combos)
@@ -303,7 +308,7 @@ def _emit_shortlist(reach_flat, min_y, active_yo):
         start[k] = pos
         pos += count[k]
 
-    combos = np.empty(kept, dtype=np.int32)
+    combos = np.empty(kept, dtype=np.int16)
     cursor = np.empty(lattice, dtype=np.int32)
     for x_key in range(side):
         max_a = min((MAX_STAT - x_key) // g, GEM_BUDGET)

@@ -36,6 +36,19 @@ def test_calls_run_in_order_on_the_owner_thread_which_finalizes_the_gpu_on_stop(
     assert not executor.is_running
 
 
+def test_reverse_lookup_rejects_a_second_gpu_owner(gpu, monkeypatch):
+    executor = GpuExecutor()
+    monkeypatch.setattr(gpu_executor, "_executor", executor)
+    executor.start()
+    try:
+        with pytest.raises(RuntimeError, match="GPU owner thread"):
+            gpu_executor.assert_lookup_owner()
+        executor.call(gpu_executor.assert_lookup_owner)
+    finally:
+        executor.stop()
+    gpu_executor.assert_lookup_owner()
+
+
 def test_on_submitted_runs_on_owner_thread_with_caller_contextvars(gpu, tmp_path):
     from gear_optimizer.frontier.cache_scope import frontier_cache_is_ephemeral, temporary_frontier_cache_scope
 
@@ -179,6 +192,23 @@ def test_under_the_service_a_stuck_call_is_fatal_and_stops_the_process(gpu, monk
         executor.stop()
 
 
+def test_callback_timeout_does_not_trigger_the_service_watchdog(gpu, monkeypatch):
+    monkeypatch.setenv("ROBEATSMETA_OPTIMIZER_SERVICE_MODE", "1")
+    monkeypatch.setattr(gpu_executor, "_stop_this_process", lambda message: pytest.fail(message))
+
+    def fail(*, message):
+        raise TimeoutError(message)
+
+    executor = GpuExecutor()
+    executor.start()
+    try:
+        with pytest.raises(TimeoutError, match="upstream timeout"):
+            executor.call(fail, message="upstream timeout")
+        assert executor.call(lambda: 42) == 42
+    finally:
+        executor.stop()
+
+
 def test_standalone_runs_wait_for_a_slow_call(gpu, monkeypatch):
     monkeypatch.setattr(gpu_executor, "_CALL_TIMEOUT_S", 0.05)
     monkeypatch.setattr(gpu_executor, "_stop_this_process", lambda message: pytest.fail(message))
@@ -276,13 +306,15 @@ def test_an_abort_stops_eval_and_voronoi_scan(eval_calls):
         voronoi_scan(dummy, np.zeros((1, 2)), (np.zeros(2), np.zeros((2, 5))), (0, 1, 0, 1), (1.0, False), lambda: True)
     assert is_stop_abort_exception(v_failure.value)
 
+    from gear_optimizer.solver.search_contracts import PincerDual, PincerScanRequest
     p_surf = (np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.int32))
     p_dual = (
         np.zeros((2, 5)), np.zeros((2, 5)), np.zeros((2, GEM_BUDGET + 1)), np.zeros((2, GEM_BUDGET + 1)),
         np.zeros((VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)), np.zeros((VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)),
     )
     with pytest.raises(RuntimeError) as p_failure:
-        voronoi_pincer_scan((None, None), p_surf, p_dual, (0, 1, 0, 1), (1.0, 0.0, 1.0, 0, 0, 6.0, 6.0, False, False, 1, False), lambda: True)
+        voronoi_pincer_scan(PincerScanRequest(("test",), None, p_surf, PincerDual(*p_dual), (0, 1, 0, 1),
+                                               1.0, 0.0, 1.0, 0, 0, 6.0, 6.0, False, False, 1, False), lambda: True)
     assert is_stop_abort_exception(p_failure.value)
 
 
@@ -297,10 +329,12 @@ def test_voronoi_scan_refuses_vertices_past_capacity():
     with pytest.raises(ValueError, match="vertices"):
         voronoi_scan(dummy, np.zeros((1, n)), (np.zeros(n), np.zeros((n, 5))), (0, 1, 0, 1), (1.0, False), lambda: False)
 
+    from gear_optimizer.solver.search_contracts import PincerDual, PincerScanRequest
     p_surf = (np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.float32), np.zeros((1, 4), dtype=np.int32))
     p_dual = (
         np.zeros((n, 5)), np.zeros((n, 5)), np.zeros((n, GEM_BUDGET + 1)), np.zeros((n, GEM_BUDGET + 1)),
         np.zeros((VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)), np.zeros((VORONOI_PINCER_COST_ROWS, VORONOI_PINCER_K + 1)),
     )
     with pytest.raises(ValueError, match="vertices"):
-        voronoi_pincer_scan((None, None), p_surf, p_dual, (0, 1, 0, 1), (1.0, 0.0, 1.0, 0, 0, 6.0, 6.0, False, False, 1, False), lambda: False)
+        voronoi_pincer_scan(PincerScanRequest(("test",), None, p_surf, PincerDual(*p_dual), (0, 1, 0, 1),
+                                               1.0, 0.0, 1.0, 0, 0, 6.0, 6.0, False, False, 1, False), lambda: False)

@@ -13,7 +13,7 @@ import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.core.time_quantize import quantize_to_int_ms
-from gear_optimizer.solver.timing_envelope import HELD_TAIL_WINDOW_SCALE, judgment_bounds
+from gear_optimizer.domain.timing_envelope import HELD_TAIL_WINDOW_SCALE, judgment_bounds
 
 # The combo ramp: these first notes keep chart order, because their combo position is score-bearing.
 _HEAD_NOTES = 100

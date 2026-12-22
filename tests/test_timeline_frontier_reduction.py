@@ -9,7 +9,7 @@ def _load_case(chart_path: Path):
     from gear_optimizer.chart import load_chart
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.settings import paths
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
 
     return time_song(load_chart(chart_path), "precise"), stat_curves()
 
@@ -20,7 +20,7 @@ def test_epilogue_base_producer_emits_exact_game_surface(monkeypatch, tmp_path) 
     from gear_optimizer.trace.physical_replay import (
         validate_base_physical_replay,
     )
-    from gear_optimizer.solver.scoring.exact_rescore import score_stats_exact_with_timeline_trace
+    from gear_optimizer.trace.timeline import score_stats_exact_with_timeline_trace
     from tools.verify.game_sim import IntendedNote, NoteChart, presses_from_intended, simulate
 
     monkeypatch.setenv("TIMELINE_FRONTIER_CACHE_DIR", str(tmp_path / "timeline"))
@@ -128,7 +128,7 @@ def test_alive_base_producer_preserves_score_sensitive_head_positions(monkeypatc
     from gear_optimizer.trace.physical_replay import (
         validate_base_physical_replay,
     )
-    from gear_optimizer.solver.scoring.exact_rescore import score_stats_exact_with_timeline_trace
+    from gear_optimizer.trace.timeline import score_stats_exact_with_timeline_trace
 
     monkeypatch.setenv("TIMELINE_FRONTIER_CACHE_DIR", str(tmp_path / "timeline"))
     chart_path = (
@@ -183,7 +183,7 @@ def test_base_physical_replay_orders_tied_same_lane_tail_head_by_input_order(
     from gear_optimizer.trace.physical_replay import (
         validate_base_physical_replay,
     )
-    from gear_optimizer.solver.scoring.exact_rescore import score_stats_exact_with_timeline_trace
+    from gear_optimizer.trace.timeline import score_stats_exact_with_timeline_trace
 
     monkeypatch.setenv("TIMELINE_FRONTIER_CACHE_DIR", str(tmp_path / "timeline"))
     chart_path = (

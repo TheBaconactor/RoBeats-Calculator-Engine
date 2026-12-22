@@ -51,10 +51,11 @@ def _all_done(tasks, kw):
 
 
 def test_the_queue_goes_to_the_configured_workers_capped_by_its_size(monkeypatch, tmp_path):
-    run = RunSettings(workers=8, loop_forever=True)
+    run = RunSettings(workers=8, gpu_leases=3, loop_forever=True)
     app, calls = _app(monkeypatch, tmp_path, run, [_tasks(3), _tasks(9)], _all_done)
     assert app.run() == 0
     assert [call["workers"] for call in calls] == [3, 8]
+    assert all(call["gpu_leases"] == 3 for call in calls)
 
 
 def test_without_a_workers_setting_the_machine_decides(monkeypatch, tmp_path):

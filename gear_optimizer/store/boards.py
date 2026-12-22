@@ -12,7 +12,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from ..domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
-from .records import FgResult, Loadout, MetaResult
+from .records import FgResult, Loadout, MetaResult, Row as Row
 
 META_ORDER = "score DESC, fg_score DESC, meta_updated DESC, meta_seq"
 FG_ORDER = "fg_score DESC, score DESC, fg_updated DESC, fg_seq"
@@ -22,23 +22,6 @@ FG_ORDER = "fg_score DESC, score DESC, fg_updated DESC, fg_seq"
 class Boards:
     meta: list[Loadout]
     fg: list[Loadout]
-
-
-@dataclass(frozen=True, slots=True)
-class Row:
-    """A stored loadout with its encoded replay witnesses (carried byte for byte through merges)."""
-
-    loadout: Loadout
-    meta_trace: bytes | None
-    fg_trace: bytes | None
-
-
-def served_rows(boards: Boards, limit: int = LOADOUTS_PER_SONG_LIMIT) -> tuple[list[Loadout], list[Loadout]]:
-    """The rows best_loadouts serves, in the version 18 reader's orders (its query plans'): the meta board's best
-    `limit` by score, then FG score, then entry; the FG board's best `limit` by FG score, then loadout hash."""
-    meta = sorted(boards.meta, key=lambda x: (-x.score, -(x.fg_score or 0), x.meta.seq))[:limit]
-    fg = sorted(boards.fg, key=lambda x: (-x.fg_score, x.loadout_hash))[:limit]
-    return meta, fg
 
 
 @dataclass(slots=True)
@@ -61,7 +44,7 @@ def merge(rows: Iterable[Row], results: Sequence[Row], *, now: int, next_seq: tu
     with their meta and FG results (either may be None; board membership is ignored).
 
     Meta side: a new loadout takes the result's meta result; a higher score replaces a stored one. FG side: an
-    FG result is stored when new, and replaces a stored FG result with an equal or lower FG score. Every touched side is stamped
+    FG result is stored when new, and replaces a stored FG result with an equal or lower FG score. Every changed side is stamped
     `now`; a newly stored result gets the next entry number of the database (`next_seq`: the next (meta, FG)
     numbers, so entries number in insertion order across songs). Then each board takes the
     LOADOUTS_PER_SONG_LIMIT best scores (the earliest entries among equal scores; the FG board only FG results
@@ -108,6 +91,8 @@ def _merge_meta(work: dict[str, _Work], result: Row, now: int, seqs: _Seqs) -> N
         current = work[new.loadout_hash] = _Work(new, None, 0, None, None, None, None, None, None)
     if current.meta is None:
         seq, seqs.meta = seqs.meta, seqs.meta + 1
+    elif current.score is None:
+        raise ValueError("meta result without a score")
     elif new.score > current.score:
         seq = current.meta.seq
     else:
@@ -118,9 +103,6 @@ def _merge_meta(work: dict[str, _Work], result: Row, now: int, seqs: _Seqs) -> N
         m = new.meta
         current.meta = MetaResult(m.element, m.gems, m.stats, now, seq)
         current.meta_trace = result.meta_trace
-    else:
-        m = current.meta
-        current.meta = MetaResult(m.element, m.gems, m.stats, now, m.seq)
     current.fg_seen = max(current.fg_seen, new.fg_score or 0)
 
 
@@ -131,8 +113,11 @@ def _merge_fg(work: dict[str, _Work], result: Row, now: int, seqs: _Seqs) -> Non
     current = work.get(new.loadout_hash)
     if current is None:
         current = work[new.loadout_hash] = _Work(new, None, 0, None, None, None, None, None, None)
+    assert new.fg_score is not None
     if current.fg is None:
         seq, seqs.fg = seqs.fg, seqs.fg + 1
+    elif current.fg_score is None:
+        raise ValueError("FG result without a score")
     elif new.fg_score >= current.fg_score:
         seq = current.fg.seq
     else:
@@ -142,24 +127,30 @@ def _merge_fg(work: dict[str, _Work], result: Row, now: int, seqs: _Seqs) -> Non
             current.source = new
         current.paired = new.score
         f = new.fg
-        current.fg = FgResult(f.element, f.gems, f.stats, f.surface, now, seq)
+        previous = current.fg
+        if previous is None or new.fg_score != current.fg_score or current.fg_trace != result.fg_trace or (
+            f.element, f.gems, f.stats, f.surface
+        ) != (previous.element, previous.gems, previous.stats, previous.surface):
+            current.fg = FgResult(f.element, f.gems, f.stats, f.surface, now, seq)
         current.fg_trace = result.fg_trace
         current.fg_score = new.fg_score if current.fg_score is None else max(current.fg_score, new.fg_score)
-    else:
-        f = current.fg
-        current.fg = FgResult(f.element, f.gems, f.stats, f.surface, now, f.seq)
 
 
 def _normalize(works: Iterable[_Work]) -> list[Row]:
     """Rank both boards to the limit and construct surviving rows once; a loadout on neither board is dropped."""
     active = [w for w in works if w.meta is not None or w.fg is not None]
-    meta = sorted((w for w in active if w.meta is not None), key=lambda w: (-w.score, w.meta.seq))
-    fg = sorted(
-        (w for w in active if w.fg is not None and w.fg_score > (w.score if w.meta is not None else w.paired)),
-        key=lambda w: (-w.fg_score, w.fg.seq),
-    )
-    on_meta = {w.source.loadout_hash for w in meta[:LOADOUTS_PER_SONG_LIMIT]}
-    on_fg = {w.source.loadout_hash for w in fg[:LOADOUTS_PER_SONG_LIMIT]}
+    meta, fg = [], []
+    for w in active:
+        score = w.score if w.meta is not None else w.paired
+        assert score is not None
+        if w.meta is not None:
+            meta.append((-score, w.meta.seq, w.source.loadout_hash))
+        if w.fg is not None:
+            assert w.fg_score is not None
+            if w.fg_score > score:
+                fg.append((-w.fg_score, w.fg.seq, w.source.loadout_hash))
+    on_meta = {h for _, _, h in sorted(meta)[:LOADOUTS_PER_SONG_LIMIT]}
+    on_fg = {h for _, _, h in sorted(fg)[:LOADOUTS_PER_SONG_LIMIT]}
     out: list[Row] = []
     for w in active:
         s = w.source
@@ -169,6 +160,7 @@ def _normalize(works: Iterable[_Work]) -> list[Row]:
         if in_meta or in_fg:
             score = w.score if w.meta is not None else w.paired
             fg_score = w.fg_score if w.fg is not None else (w.fg_seen or None)
+            assert score is not None
             loadout = Loadout(
                 mode=s.mode,
                 song=s.song,
@@ -188,3 +180,17 @@ def _normalize(works: Iterable[_Work]) -> list[Row]:
             )
             out.append(Row(loadout, w.meta_trace if w.meta is not None else None, w.fg_trace))
     return out
+
+
+def ranked_rows(rows: Sequence[Row]) -> list[Row]:
+    """Meta order first, then the remaining FG board in rank order."""
+    meta, fg = [], []
+    for row in rows:
+        x = row.loadout
+        if x.on_meta:
+            assert x.meta is not None
+            meta.append(((-x.score, -(x.fg_score or 0), -x.meta.updated, x.meta.seq), row))
+        elif x.on_fg:
+            assert x.fg is not None and x.fg_score is not None
+            fg.append(((-x.fg_score, -x.score, -x.fg.updated, x.fg.seq), row))
+    return [x for board in (meta, fg) for _, x in sorted(board, key=lambda pair: pair[0])]

@@ -1,0 +1,74 @@
+"""Typed host/device operations for the exact search. Arrays stay local to the leased process."""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from gear_optimizer.domain.frontier_types import TimelineFrontierGridPayload
+from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierScoringBundle
+from .ftff_combos import FtffShortlist
+
+Box = tuple[int, int, int, int]
+Surfaces = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+@dataclass(frozen=True, slots=True)
+class PincerDual:
+    lams: np.ndarray
+    mus: np.ndarray
+    element_caps: np.ndarray
+    free_caps: np.ndarray
+    element_cost: np.ndarray
+    free_cost: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class PincerScanRequest:
+    key: tuple
+    payload: TimelineFrontierGridPayload
+    surfaces: Surfaces
+    dual: PincerDual
+    box: Box
+    threshold: float
+    c_pp: float
+    margin: float
+    min_ft: int
+    min_ff: int
+    w_ov_m_ff: float
+    w_ov_m_ft: float
+    do_sub: bool
+    want_alive: bool
+    stride: int
+    do_timing: bool
+    row_spans: np.ndarray | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PincerScanResult:
+    slacks: np.ndarray
+    witnesses: np.ndarray
+    pre: np.ndarray
+    caps: np.ndarray
+    limits: np.ndarray
+    minima: np.ndarray
+    box: Box
+    alive: np.ndarray | None
+    subboxes: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+
+    @property
+    def cut_inputs(self):
+        return self.slacks, self.witnesses, self.pre, self.caps
+
+
+@dataclass(frozen=True, slots=True)
+class FgExtractRequest:
+    bundle: FgResponseFrontierScoringBundle
+    key: tuple
+    payload: TimelineFrontierGridPayload
+    shortlist: FtffShortlist
+    notes: tuple[int, int]
+    cmfm: Box
+    ftff: Box
+    dual: tuple[np.ndarray, np.ndarray]
+    threshold: float
+    c_pp: float

@@ -630,7 +630,7 @@ pair is not yet cached. Runs the algorithm from Section 4.
 
 ### Integration Point
 
-The cleanest integration is in `gear_optimizer/solver/fever_timeline.py`, adding an
+The cleanest integration is in `gear_optimizer/domain/fever_timeline.py`, adding an
 alternative code path alongside `calculate_fever_timeline_indices`:
 
 ```python

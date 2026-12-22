@@ -138,6 +138,7 @@ class RunSettings:
     memory_soft_limit_gb: float = 0.0  # 0: no absolute cap
     memory_soft_limit_percent: float | None = None  # None: the platform default; <= 0 disables
     workers: int = 0  # solve processes; 0: cpu_affinity.solve_worker_count()
+    gpu_leases: int = 0  # 0: size from the worker and memory budgets
 
 
 # (section, key as configparser lowercases it) -> (RunSettings field, value type)
@@ -152,6 +153,7 @@ _CONFIG_KEYS: dict[tuple[str, str], tuple[str, type]] = {
     ("IterationEngine", "memorysoftlimitgb"): ("memory_soft_limit_gb", float),
     ("IterationEngine", "memorysoftlimitpercent"): ("memory_soft_limit_percent", float),
     ("IterationEngine", "workers"): ("workers", int),
+    ("IterationEngine", "gpuleases"): ("gpu_leases", int),
 }
 
 
@@ -188,8 +190,8 @@ def read_run_settings(path: Path | None = None) -> RunSettings:
                 continue  # an empty text value means the default (e.g. `Difficulty =` is All)
             values[name] = _parse_value(raw, kind, where=f"{config_file}: [{section}] {key}")
     settings = RunSettings(**values)
-    if settings.song_repeats < 1 or settings.song_queue_limit < 0 or settings.workers < 0:
-        raise ValueError(f"{config_file}: SongRepeats must be >= 1, SongQueueLimit and Workers >= 0")
+    if settings.song_repeats < 1 or min(settings.song_queue_limit, settings.workers, settings.gpu_leases) < 0:
+        raise ValueError(f"{config_file}: SongRepeats must be >= 1, SongQueueLimit, Workers and GpuLeases >= 0")
     return settings
 
 
@@ -235,3 +237,42 @@ def service_settings() -> ServiceSettings:
         run_dir=_env("ROBEATSMETA_OPTIMIZER_SERVICE_RUN_DIR"),
         catalog_data_dir=_env("ROBEATSMETA_OPTIMIZER_CATALOG_DATA_DIR"),
     )
+
+
+def configure_taichi(device: str | None = None) -> None:
+    os.environ.setdefault("TI_ENABLE_PYBUF", "0")
+    if os.name == "nt":
+        # Taichi 1.7's advanced IR pass on the Pincer kernel can exceed the
+        # ten-minute startup deadline. Keep IEEE math and the Vulkan backend.
+        os.environ.setdefault("TI_ADVANCED_OPTIMIZATION", "0")
+    if device is not None:
+        os.environ["TAICHI_VULKAN_VISIBLE_DEVICE"] = device
+
+
+def configure_worker_blas() -> None:
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+
+def numba_cache_dir() -> str:
+    """NUMBA_CACHE_DIR overrides the local cache for kernels compiled with nogil."""
+    directory = os.environ.get("NUMBA_CACHE_DIR", "").strip()
+    if not directory:
+        root = Path(__file__).resolve().parents[1] / "bin" / "numba_cache" / "nogil"
+        root.mkdir(parents=True, exist_ok=True)
+        directory = os.environ["NUMBA_CACHE_DIR"] = str(root)
+    return directory
+
+
+LISTENER_FD_ENV = "ROBEATSMETA_SERVICE_LISTENER_FD"
+
+
+def service_child_env() -> dict[str, str]:
+    return dict(os.environ)
+
+
+def inherited_listener() -> str:
+    return os.environ.pop(LISTENER_FD_ENV, "")
+
+
+def pass_listener(fd: int) -> None:
+    os.environ[LISTENER_FD_ENV] = str(fd)

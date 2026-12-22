@@ -6,25 +6,36 @@ objects), so a long kernel on one thread does not stall the process's other thre
 """
 from __future__ import annotations
 
-import os
-from pathlib import Path
+from contextlib import contextmanager
 from typing import Callable, TypeVar
 
 _F = TypeVar("_F", bound=Callable[..., object])
 
-_CACHE_DIR = os.environ.get("NUMBA_CACHE_DIR", "").strip()
-if not _CACHE_DIR:
-    _default = Path(__file__).resolve().parents[2] / "bin" / "numba_cache" / "nogil"
-    _default.mkdir(parents=True, exist_ok=True)
-    _CACHE_DIR = os.environ["NUMBA_CACHE_DIR"] = str(_default)
+from gear_optimizer.settings import numba_cache_dir
+
+_CACHE_DIR = numba_cache_dir()
 
 import numba  # noqa: E402  (reads NUMBA_CACHE_DIR when first imported)
 
-numba.config.CACHE_DIR = _CACHE_DIR  # numba may have been imported before this module
+setattr(numba.config, "CACHE_DIR", _CACHE_DIR)  # numba may have been imported before this module
 
 
-def jit(nopython: bool = True, cache: bool = True, nogil: bool = True, inline: str = "never") -> Callable[[_F], _F]:
-    return numba.jit(nopython=nopython, cache=cache, nogil=nogil, inline=inline)
+prange = numba.prange
 
 
-__all__ = ["jit"]
+@contextmanager
+def bounded_threads(count: int):
+    """Limit this thread's parallel regions while other GPU leases are active."""
+    previous = numba.get_num_threads()
+    numba.set_num_threads(min(previous, count))
+    try:
+        yield
+    finally:
+        numba.set_num_threads(previous)
+
+
+def jit(nopython: bool = True, cache: bool = True, nogil: bool = True, inline: str = "never", *, parallel: bool = False) -> Callable[[_F], _F]:
+    return numba.jit(nopython=nopython, cache=cache, nogil=nogil, inline=inline, parallel=parallel)
+
+
+__all__ = ["bounded_threads", "jit", "prange"]

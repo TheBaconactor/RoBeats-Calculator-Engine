@@ -7,7 +7,7 @@ from collections.abc import Mapping
 import numpy as np
 
 from gear_optimizer.chart import Chart
-from gear_optimizer.solver.timing_envelope import TimedSong, time_song
+from gear_optimizer.domain.timing_envelope import TimedSong, time_song
 
 
 def make_chart(

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from gear_optimizer.gamedata import stat_curves
-from gear_optimizer.solver.timing_envelope import fever_durations
+from gear_optimizer.domain.timing_envelope import fever_durations
 
 
 ROOT = Path(__file__).resolve().parents[1]

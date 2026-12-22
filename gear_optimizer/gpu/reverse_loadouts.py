@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from gear_optimizer.gpu.executor import assert_lookup_owner
 from gear_optimizer.gpu.runtime import init_taichi, ti
 
 _LEVELS = 9  # six gear slots followed by three selections from the mini pool
@@ -40,6 +41,7 @@ def catalog(values, starts, previous, shifts, words):
     """All gear and mini suffixes, plus a bit per feasible TeamBuff at the root."""
     if shifts.shape[1] > 32:
         raise ValueError("reverse lookup supports at most 32 distinct team rows")
+    assert_lookup_owner()
     init_taichi()
     n, residues = len(values), len(previous)
     layers = np.zeros((n, _LEVELS + 1, residues, 2 * words), dtype=np.uint32)

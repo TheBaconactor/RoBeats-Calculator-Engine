@@ -7,8 +7,8 @@ raw song INPUTS plus a hand-typed version string. The version string is the ONLY
 represents the producing CODE: if the DP logic changes but nobody bumps the string, stale payloads
 built by the old logic keep validating against the new code -- a silent correctness bug. That is
 exactly what shipped the Bopeebo base under-report (a floor-aware DP change with no version bump left
-v7 nominal grids in service). See ``timeline._FRONTIER_DISK_CACHE_VERSION`` /
-``fg_cache_types.FG_RESPONSE_CACHE_VERSION``.
+v7 nominal grids in service). See ``timeline_cache.timeline_version`` /
+``fg_cache_types.response_version``.
 
 WHAT
 ----
@@ -52,7 +52,7 @@ def _strip_docstrings(tree: ast.AST) -> None:
         first = body[0]
         if (
             isinstance(first, ast.Expr)
-            and isinstance(getattr(first, "value", None), ast.Constant)
+            and isinstance(first.value, ast.Constant)
             and isinstance(first.value.value, str)
         ):
             node.body = body[1:] or [ast.Pass()]  # keep the body syntactically non-empty

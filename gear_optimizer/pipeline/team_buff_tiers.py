@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from heapq import nsmallest
-from typing import Any
+from typing import Any, Mapping
 
 from gear_optimizer.chart import Chart
 from gear_optimizer.core.gem_defs import build_gem_counts
@@ -29,36 +29,31 @@ from gear_optimizer.core.team_buff import (
     normalize_team_buff_sequence,
     team_buff_effect,
 )
-from gear_optimizer.core.utils import get_selected_element
+from gear_optimizer.data.game_export import Catalog, load_catalog
+from gear_optimizer.data.loadout_equivalence import representative_mini_names
+from gear_optimizer.domain.timing_envelope import TimedSong
 from gear_optimizer.frontier.fg_cache import release_fg_response_song_memory
 from gear_optimizer.frontier.fg_cache_keys import fg_response_frontier_bundle_cache_key
-from gear_optimizer.frontier.fg_cache_types import require_response_surface
-from gear_optimizer.data.game_export import load_catalog
-from gear_optimizer.gamedata import Gear, Mini, SongMini, StatCurves, empty_stats, song_minis
+from gear_optimizer.gamedata import STATS, Gear, SongMini, StatCurves, empty_stats, song_minis
 from gear_optimizer.settings import paths
-from gear_optimizer.stats import total
+from gear_optimizer.solver.scoring.fever_solver import solve_best_fever_combination_batch
+from gear_optimizer.solver.song_config import baseline_fixed_stats
+from gear_optimizer.stats import GEM_KINDS, total
+from gear_optimizer.store.records import Loadout, Traces
 from gear_optimizer.trace.fixed_timing import build_fixed_timing_fg_replays
 from gear_optimizer.trace.materialize import FgTraceMaterializationCache
 from gear_optimizer.trace.reconstruct import UnplayableTrace
-
-from .scoring.exact_rescore import score_stats_exact_with_timeline_trace
-from .scoring.fever_solver import solve_best_fever_combination_batch
-from .song_config import baseline_fixed_stats
-from .timing_envelope import TimedSong
+from gear_optimizer.trace.timeline import score_stats_exact_with_timeline_trace
 
 logger = logging.getLogger(__name__)
-
-
-def _item_names(items: list) -> list[str]:
-    """Stored items as names: an entry's gear and minis are catalog or custom-pool items, or names."""
-    return [item if isinstance(item, str) else item.name for item in items]
 
 
 @dataclass(frozen=True, slots=True)
 class _ReplayEntry:
     """A stored entry the tiers re-solve, parsed once."""
 
-    entry: dict
+    entry: Loadout
+    witness: Traces | None
     loadout_hash: str
     gear: list[str]
     minis: list[str]
@@ -94,74 +89,47 @@ def _tier_fixed_stats(song_stats: dict, tier: str, base_color: str, target_color
     return song_stats | {stat: song_stats[stat] + target.get(stat, 0) - base.get(stat, 0) for stat in base | target}
 
 
-def _entry_loadout_items(entry: dict, chart: Chart) -> list[Gear | SongMini]:
-    """The loadout's 6 gear + 3 minis, the minis as ``chart``'s song sees them (Mini Ascension).
-
-    The serving paths pass entries whose ``gear``/``minis`` are already items (catalog items, or a job's custom-pool
-    items, which only the job knows); stored entries keep item NAME STRINGS, which resolve through the catalog.
-    Fails loud when the loadout does not resolve to exactly 6 gear + 3 minis.
-    """
-    gear = [item for item in entry["gear"][:6] if isinstance(item, Gear)]
-    minis = [item for item in entry["minis"][:3] if isinstance(item, (Mini, SongMini))]
+def _entry_loadout_items(entry: Loadout, chart: Chart, catalog: Catalog) -> list[Gear | SongMini]:
+    """Resolve the six slots and three representatives against the actual job catalog."""
+    names = representative_mini_names([list(group) for group in entry.minis])
+    gear = [catalog.gears[name] for name in entry.gear if name in catalog.gears]
+    minis = [catalog.minis[name] for name in names if name in catalog.minis]
     if len(gear) != 6 or len(minis) != 3:
-        catalog = load_catalog(paths().game_export)
-        gear = [catalog.gears[name] for name in _item_names(entry["gear"]) if name in catalog.gears]
-        minis = [catalog.minis[name] for name in _item_names(entry["minis"]) if name in catalog.minis]
-    if len(gear) != 6 or len(minis) != 3:
-        raise ValueError(
-            f"tier re-solve needs 6 gear + 3 minis, got {len(gear)} gear + {len(minis)} minis "
-            f"(loadout {entry['loadout_hash']!r})"
-        )
-    return gear + [
-        song_minis([mini], chart.name, chart.primary, chart.secondary)[0] if isinstance(mini, Mini) else mini
-        for mini in minis
-    ]
+        raise ValueError(f"tier re-solve needs 6 gear + 3 minis for loadout {entry.loadout_hash!r}")
+    return [*gear, *song_minis(minis, chart.name, chart.primary, chart.secondary)]
 
 
-def _replay_entries(entries: list[dict], song: TimedSong, *, replay_fg: bool) -> list[_ReplayEntry]:
-    """The stored entries with stats, parsed once. The store writes force None for meta-only rows; an FG row without its
-    response surface is invalid state."""
+def _replay_entries(entries: list[Loadout], song: TimedSong, *, replay_fg: bool, catalog: Catalog,
+                    traces: Mapping[str, Traces] | None) -> list[_ReplayEntry]:
     chart = song.chart
     rows = []
     for entry in entries:
-        details = entry.get("details") or {}
-        if not details.get("Stats"):
-            continue
-        force = entry.get("force")
-        if force is not None:
-            require_response_surface(force)
         if song.mode == "non-precise" and chart.secondary:
-            # The non-precise re-solve selects the song's primary for the whole batch, as the native optimizer does for
-            # meta loadouts; a loadout stored with another selected element would silently diverge from native.
-            stored = get_selected_element(force) or get_selected_element(details)
-            if stored and stored != chart.primary:
-                raise ValueError(
-                    f"non-precise re-solve invariant violated: loadout {entry['loadout_hash']!r} persists selected "
-                    f"element {stored!r} != song primary {chart.primary!r}; the forced-primary re-solve would diverge "
-                    "from native. The re-solve must honor the per-loadout selected element before this can serve."
-                )
-        score = entry.get("score", 0)
-        items = _entry_loadout_items(entry, chart)
+            for result in (entry.meta if entry.on_meta else None, entry.fg if entry.on_fg else None):
+                if result is not None and result.element != chart.primary:
+                    raise ValueError(f"non-precise re-solve invariant violated for {entry.loadout_hash!r}: "
+                                     f"stored element {result.element!r} differs from primary {chart.primary!r}")
+        items = _entry_loadout_items(entry, chart, catalog)
         item_totals = total(empty_stats(), *(item.stats for item in items))
-        rows.append(
-            _ReplayEntry(entry, entry["loadout_hash"], _item_names(entry["gear"]), _item_names(entry["minis"]),
-                         item_totals, score, entry.get("fg_base_score", score), entry.get("fg_score", 0),
-                         replay_fg and force is not None, sum(gear.perfect_time for gear in items[:6]))
-        )
+        witness = traces.get(entry.loadout_hash) if traces is not None else None
+        rows.append(_ReplayEntry(entry, witness, entry.loadout_hash, list(entry.gear), [m.name for m in items[6:]],
+                                 item_totals, entry.score, entry.score, entry.fg_score or 0,
+                                 replay_fg and entry.on_fg, sum(item.perfect_time for item in items if isinstance(item, Gear))))
     return rows
 
 
-def _carried_fg_score(row: _ReplayEntry) -> int:
-    """The baseline-tier carry's FG score: the stored fg_score, which every producer sets to the force payload's
-    positive exact score. A non-positive one beside a valid force is inconsistent; ranking it would silently drop the
-    row (fg_score > 0), so it fails loud."""
-    if row.source_fg_score <= 0:
-        raise ValueError(
-            f"baseline-tier FG carry: loadout {row.loadout_hash!r} carries a valid force payload but a non-positive "
-            f"fg_score ({row.source_fg_score}); refusing to silently drop the row. The persisted fg_score IS the exact "
-            "surface score and a valid FG force always scores > 0 -- re-canonicalize the source entry."
-        )
-    return row.source_fg_score
+def _carried_force(row: _ReplayEntry) -> dict:
+    """Reuse the native T5 result only when its replay witness is present."""
+    fg = row.entry.fg
+    if fg is None or row.witness is None or row.witness.fg is None:
+        raise ValueError(f"missing stored FG witness for {row.loadout_hash!r}")
+    gems = dict(zip(GEM_KINDS, fg.gems, strict=True))
+    stats = dict(zip(STATS, fg.stats, strict=True))
+    return {"Score": row.source_fg_score, "BaseScore": row.source_score,
+            "Selected Element": fg.element, "Stats": stats, "BaseStats": stats,
+            "FT": gems.pop("Fever Time"), "FF": gems.pop("Fever Fill Rate"), "GemCounts": gems,
+            "response_surface": list(fg.surface),
+            "ForceGreats": {"final_score": row.source_fg_score, **row.witness.fg}}
 
 
 def _resolve_tiers(
@@ -180,7 +148,7 @@ def _resolve_tiers(
     all_solves = solve_best_fever_combination_batch(all_pre_gem, song, curves, selected_color=primary)
 
     fg_rows = [i for i, row in enumerate(rows) if row.has_fg]
-    fg_batch_pre_gem: list[dict] = []
+    fg_batch_pre_gem: list[Mapping[str, Any]] = []
     fg_batch_pt: list[int] = []
     fg_batch_targets: list[tuple[int, int]] = []
     tier_forces: list[list[dict | None]] = [[None] * row_count for _ in range(tier_count)]
@@ -188,8 +156,8 @@ def _resolve_tiers(
     for t_idx, (_tier, _fixed, carry_fg) in enumerate(tier_specs):
         if carry_fg:
             for i in fg_rows:
-                tier_forces[t_idx][i] = rows[i].entry["force"]
-                tier_fg_scores[t_idx][i] = _carried_fg_score(rows[i])
+                tier_forces[t_idx][i] = _carried_force(rows[i])
+                tier_fg_scores[t_idx][i] = rows[i].source_fg_score
         else:
             offset = t_idx * row_count
             for i in fg_rows:
@@ -216,19 +184,15 @@ def _resolve_tiers(
 
 
 def _tier_details(
-    entry: dict,
     base: dict,
     song: TimedSong,
     curves: StatCurves,
     perfect_time: int,
     base_trace_memo: dict[tuple, dict[str, Any]],
 ) -> dict:
-    """A served row's details at a tier: the stored details with the tier's re-solved Stats, GemCounts, FT and FF (never
-    the stored T5 allocation, its compact st/gc/gk copies or its witness) and a TimelineFrontier recomputed for those
-    Stats. non-precise rows carry no TimelineFrontier: the consumer draws the chart-time timeline from Stats."""
-    stale = ("TimelineFrontier", "st", "gc", "gk")
-    details = {key: value for key, value in entry["details"].items() if key not in stale} | base
-    details["Stats"], details["GemCounts"] = dict(base["Stats"]), dict(base["GemCounts"])
+    """Only the freshly solved allocation and its own witness belong to a tier."""
+    details = {**base, "SelectedElement": song.chart.primary,
+               "PrimaryColor": song.chart.primary, "SecondaryColor": song.chart.secondary}
     if song.mode != "non-precise":
         replay = score_stats_exact_with_timeline_trace(
             details["Stats"], song, curves, perfect_time, memo=base_trace_memo
@@ -259,7 +223,7 @@ def _served_rows(
     for i in meta_top + [i for i in fg_top if i not in in_meta]:
         row = rows[i]
         try:
-            details = _tier_details(row.entry, result.bases[i], song, curves, row.perfect_time, base_trace_memo)
+            details = _tier_details(result.bases[i], song, curves, row.perfect_time, base_trace_memo)
         except UnplayableTrace as exc:
             logger.warning("%s: no tier row for loadout %s, its Base play is unplayable: %s", song.chart.name,
                            row.loadout_hash, exc)
@@ -287,7 +251,9 @@ def _served_rows(
 
 def build_team_buff_tier_db_batches(
     *,
-    entries: list[dict],
+    entries: list[Loadout],
+    traces: Mapping[str, Traces] | None = None,
+    catalog: Catalog | None = None,
     song: TimedSong,
     curves: StatCurves,
     limit: int = 51,
@@ -310,7 +276,8 @@ def build_team_buff_tier_db_batches(
     if not entries or n <= 0:
         return {}
     replay_fg = str(replay_surface or "both").strip().lower() != "meta"
-    rows = _replay_entries(entries, song, replay_fg=replay_fg)
+    rows = _replay_entries(entries, song, replay_fg=replay_fg, traces=traces,
+                           catalog=catalog or load_catalog(paths().game_export))
     base_color, target_color = _team_colors(song.chart, base_team_color_override, target_team_color_override)
     song_stats = baseline_fixed_stats(song.chart)
     trace_cache = FgTraceMaterializationCache()

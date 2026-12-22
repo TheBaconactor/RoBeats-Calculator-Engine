@@ -59,10 +59,11 @@ def _windows_logical_cpu_efficiency_classes() -> list[tuple[int, int]] | None:
     return sorted(core_eff_by_logical.items())
 
 
-def _performance_core_mask() -> tuple[int, list[int]] | None:
+def _performance_core_mask(cores=None) -> tuple[int, list[int]] | None:
     """(affinity_mask, p_core_logical_indices) for the highest-EfficiencyClass cores, or None if not
     a hybrid CPU / detection failed."""
-    cores = _windows_logical_cpu_efficiency_classes()
+    if cores is None:
+        cores = _windows_logical_cpu_efficiency_classes()
     if not cores:
         return None
     max_eff = max(eff for _, eff in cores)
@@ -151,11 +152,12 @@ def pin_solve_worker(index: int, workers: int) -> None:
     if sys.platform != "win32":
         return
     try:
-        found = _performance_core_mask()
+        cores = _windows_logical_cpu_efficiency_classes() or ()
+        found = _performance_core_mask(cores)
         if found is None:
             return
         p_mask = found[0]
-        all_mask = sum(1 << lp for lp, _ in _windows_logical_cpu_efficiency_classes() or ())
+        all_mask = sum(1 << lp for lp, _ in cores)
         _apply_affinity_mask(p_mask if index < -(-3 * workers // 4) else all_mask & ~p_mask)
     except Exception:  # Windows API boundary: pinning is an optimization and never blocks a worker
         logger.warning("CPU: pinning solve worker %d failed; running unpinned", index, exc_info=True)

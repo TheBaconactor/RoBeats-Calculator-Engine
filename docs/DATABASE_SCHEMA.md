@@ -1,16 +1,16 @@
 # Database Schema
 
 RoBeats Calculator Engine stores retained results in SQLite. `gear_optimizer/store` owns the format:
-`records` (typed rows), `tables` (the DDL, schema version 20), `schema` (connections, migration), `boards` (board
-order and the merge of new results), `db` (reads and writes), `v19` (the migration from the previous format).
+`records` (typed rows), `tables` (the DDL, schema version 21), `schema` (connections, migration), `boards` (board
+order and the merge of new results), `db` (reads and writes), `v20` (migration from inline storage).
 
 ## Path and lifecycle
 
 - `EVOLUTION_DB_PATH` overrides the database location for the current process; the default is
   `<engine>/evolution.db`.
-- `schema.connect(path, write=True)` enables WAL, creates schema version 20 on an empty database and
-  migrates a version 19 database (`store.v19.migrate`, one transaction). Any other version fails loudly.
-- `schema.connect(path)` opens a read-only connection and requires version 20.
+- `schema.connect(path, write=True)` enables WAL, creates schema version 21 on an empty database and
+  upgrades versions 19 and 20 in a transaction. The migration preserves compressed replay bytes, then runs VACUUM to reclaim space. Ensure free disk space for the temporary copy. A v19 file contains Precise rows.
+- `schema.connect(path)` opens a read-only connection and requires version 21.
 
 Runtime databases are generated state and must not be committed.
 
@@ -56,9 +56,8 @@ CREATE TABLE loadouts (
     fg_updated INTEGER,            -- Force Greats result: NULL columns = none
     fg_seq INTEGER,
     fg_result TEXT,                -- JSON {element, gems[6], stats[10], surface[11]}
-    meta_trace BLOB,               -- zlib JSON: the timeline frontier replay witness
-    fg_trace BLOB,                 -- zlib JSON: the Force Greats replay witness (also kept without an FG
-                                   -- result for loadouts whose FG row version 18 had pruned)
+    meta_trace_hash BLOB REFERENCES traces(trace_hash),
+    fg_trace_hash BLOB REFERENCES traces(trace_hash),
     PRIMARY KEY (timing_mode, song_name, team_buff, loadout_hash),
     FOREIGN KEY (timing_mode, song_name) REFERENCES songs (timing_mode, name),
     ...
@@ -67,7 +66,23 @@ CREATE TABLE loadouts (
 
 Gems follow `stats.GEM_KINDS` and stats `gamedata.STATS`. `*_updated` is the unix second of the last write
 of that result; `*_seq` numbers results in the order they were stored, across the whole database.
-The traces come last so board scans never read them; `store.db.load_traces` loads them on request.
+### `traces`
+
+Each distinct replay is stored once. The key is a 16-byte BLAKE2b digest of
+the zlib-compressed JSON. Board reads omit payloads. `db.load_traces`
+loads selected witnesses. Two partial indexes support deletion of displaced
+traces once both reference columns are clear.
+
+```sql
+CREATE TABLE traces (
+    trace_hash BLOB PRIMARY KEY CHECK(length(trace_hash) = 16),
+    payload BLOB NOT NULL
+) STRICT;
+```
+
+SQL consumers needing the previous inline `meta_trace` and `fg_trace` columns
+can read the `loadouts_v20` view. Queries against `loadouts` itself must use
+the hash columns and join `traces` when payloads are needed.
 
 ## Boards
 
@@ -88,7 +103,7 @@ entry numbers (`loadouts_meta_seq`, `loadouts_fg_seq`) so a write finds the next
 from gear_optimizer.core.timing_modes import PRECISE
 from gear_optimizer.store import db, schema
 
-conn = schema.connect(path)                                   # read-only, version 20
+conn = schema.connect(path)                                   # read-only, version 21
 boards = db.load_boards(conn, PRECISE, song, "T5")            # typed Loadout lists in board order
 traces = db.load_traces(conn, PRECISE, song, "T5", [x.loadout_hash for x in boards.meta])
 for loadout in db.iter_board(conn, "fg", mode=PRECISE, tier="T5"):  # catalog streams, song by song
@@ -96,10 +111,10 @@ for loadout in db.iter_board(conn, "fg", mode=PRECISE, tier="T5"):  # catalog st
 ```
 
 Writes merge a solve's results (typed rows) into a song's boards in one transaction (`db.store_results`):
-a run's worker builds them as it stores a song (`pipeline/canonical.py`, `pipeline/storing.py`). A clean
-official solve runs into its own result database and is then promoted into the catalog with `db.promote` (every
-attached result, in the result database's board order). `store.legacy` keeps the version 18 shaped views for the POST /optimize response and
-the website (`best_loadouts`, `promote_entries` for job databases).
+a run's worker builds them as it stores a song (`pipeline/canonical.py`, `pipeline/storing.py`). The merger compares hashes and updates only affected rows. Identical results keep their
+timestamps and sequence numbers. A processed song still updates its timestamp.
+The service promotes clean official solves directly from memory with `db.promote_rows`.
+See [the HTTP contract](ARCHITECTURE.md#http-service) for the native JSON shape.
 
 ## Raw SQL
 

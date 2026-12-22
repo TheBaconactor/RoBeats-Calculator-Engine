@@ -2,6 +2,8 @@
 limit (a run's solve worker leaves after its song and a new worker takes its place; the service's worker leaves after
 its request)."""
 
+import ctypes
+import ctypes.util
 import logging
 import os
 import sys
@@ -138,3 +140,30 @@ def detect_total_physical_memory():
         MEMORY_WATCHDOG_TOTAL_RAM_BYTES = int(psutil.virtual_memory().total)
         print(f"[MemoryGuard] Detected physical RAM: {_bytes_to_gb(MEMORY_WATCHDOG_TOTAL_RAM_BYTES):.2f} GB")
     return MEMORY_WATCHDOG_TOTAL_RAM_BYTES
+
+
+_LIBC = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True) if sys.platform == "darwin" else None
+
+
+def _sysctl_uint(name: str) -> int:
+    if _LIBC is None:
+        raise OSError("sysctl requires macOS")
+    value = ctypes.c_uint64(0)
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    if _LIBC.sysctlbyname(name.encode("ascii"), ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        raise OSError(ctypes.get_errno(), f"sysctlbyname failed: {name}")
+    return int(value.value)
+
+
+def available_bytes() -> int:
+    if sys.platform == "darwin":
+        # psutil's macOS "available" counts inactive anonymous pages, which only come back by compressing or swapping.
+        # Count what the kernel frees without either: free, file-backed and purgeable pages.
+        pages = (
+            _sysctl_uint("vm.page_free_count")
+            + _sysctl_uint("vm.page_pageable_external_count")
+            + _sysctl_uint("vm.page_purgeable_count")
+        )
+        return pages * _sysctl_uint("hw.pagesize")
+
+    return int(psutil.virtual_memory().available)

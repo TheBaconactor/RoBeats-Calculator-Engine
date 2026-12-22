@@ -18,6 +18,7 @@ from gear_optimizer.chart import load_chart
 from gear_optimizer.core.cpu_affinity import frontier_prebuild_cpu_count, frontier_prebuild_worker_count
 from gear_optimizer.core.recycling_process_pool import BoundedRecyclingProcessPool
 from gear_optimizer.gamedata import StatCurves
+from gear_optimizer.core.memory import available_bytes
 from gear_optimizer.frontier.cache import (
     FrontierCacheBuildResult,
     FrontierCacheManifestPlan,
@@ -34,7 +35,7 @@ from gear_optimizer.frontier.fg_cache_store import (
     FG_RESPONSE_FRONTIER_CACHE,
     purge_stale_version_cache_files,
 )
-from gear_optimizer.solver.timing_envelope import time_song
+from gear_optimizer.domain.timing_envelope import time_song
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ def _fg_prebuild_song_weight_gb(note_count: int) -> float:
 
 
 def _fg_prebuild_available_ram_gb() -> float:
-    return psutil.virtual_memory().available / 1e9
+    return available_bytes() / 1e9
 
 
 def _fg_prebuild_pool_worker_processes() -> list:

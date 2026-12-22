@@ -241,7 +241,7 @@ class TimedSong:
 
     @cached_property
     def fg_inputs(self):
-        from .scoring.fg_policy import fg_song_inputs
+        from .fg_policy import fg_song_inputs
 
         return fg_song_inputs(self)
 

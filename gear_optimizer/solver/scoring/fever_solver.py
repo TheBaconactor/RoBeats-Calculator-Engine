@@ -20,8 +20,8 @@ from ..base_stats import STAT_NAMES, loadout_totals
 from ..gem_search import GemMemo, gem_winners
 from gear_optimizer.frontier.cache_scope import frontier_cache_is_ephemeral
 from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
-from gear_optimizer.frontier.types import SurfacePool
-from ..timing_envelope import TimedSong
+from gear_optimizer.domain.frontier_types import SurfacePool
+from gear_optimizer.domain.timing_envelope import TimedSong
 
 
 _base_pool_local = threading.local()

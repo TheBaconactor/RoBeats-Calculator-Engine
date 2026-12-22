@@ -26,11 +26,17 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from gear_optimizer.domain.reverse import CLASS_COLUMNS
+from gear_optimizer.gpu.runtime import finalize_taichi as finalize_taichi
+from gear_optimizer.gpu.executor import assert_lookup_owner
 from gear_optimizer.gpu.runtime import init_taichi, register_reset_hook, ti
-from gear_optimizer.gpu.scoring import FLOAT32_ERROR, float64_bits, float64_floor, float64_of, float64_product, float64_words, shape_value
+from gear_optimizer.gpu.scoring import (
+    FLOAT32_ERROR,
+    float64_words,
+    floored_product,
+    shape_value,
+)
 from gear_optimizer.rules import MAX_STAT
-
-from .greats import CLASS_COLUMNS
 
 _AXIS = MAX_STAT + 1
 _TILE = 8
@@ -148,12 +154,7 @@ def _allocate() -> None:
 def _floored(base: ti.i32, value: ti.f32, bits: _Vec2u, more: ti.f32, more_bits: _Vec2u) -> ti.i32:
     """floor(base x value x more) in the game's float64 and order; more is 1 for floor(base x value)."""
     rough: ti.f32 = ti.cast(base, ti.f32) * value * more
-    whole: ti.f32 = ti.floor(rough)
-    out = ti.cast(whole, ti.i32)
-    if ti.abs(rough - whole - 0.5) >= 0.5 - (rough * FLOAT32_ERROR):
-        exact = float64_product(float64_of(base), float64_bits(bits))
-        out = float64_floor(float64_product(exact, float64_bits(more_bits)))
-    return out
+    return floored_product(base, rough, bits, more_bits, ti.u32(1))
 
 
 @ti.func
@@ -711,6 +712,7 @@ register_reset_hook(_clear_gpu_lines_state)
 def _start() -> None:
     """The fields, once per process; on macOS on the main thread, as gpu.runtime asks."""
     global _ready
+    assert_lookup_owner()
     if not _ready:
         init_taichi()
         _allocate()

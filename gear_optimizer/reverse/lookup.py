@@ -1,695 +1,42 @@
-"""Infer stat lines and released loadouts for one score using the chart, catalog and visible Play Info.
-
-The GPU inverts the score equation. A bounded item search visits the most likely lines first.
-Every suggested set must reproduce the score with its own stats and fever timeline.
-"""
+"""Score verdicts, plausibility and shared-line queries."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from dataclasses import dataclass, field, replace
-from functools import cached_property
-from itertools import islice
-from math import ceil, comb, floor
+from dataclasses import dataclass, replace
+from math import ceil
 
 import numpy as np
 
-from gear_optimizer.chart import Chart
-from gear_optimizer.core.jit_setup import jit
-from gear_optimizer.core.team_buff import TEAM_BUFF_TIER_ORDER, team_buff_effect
-from gear_optimizer.data.game_export import Catalog
-from gear_optimizer.frontier.fg_cache_patterns import surface_head_coeffs
-from gear_optimizer.frontier.types import FgResponseSurface
-from gear_optimizer.gamedata import ELEMENTS, Mini, SongMini, StatCurves, empty_stats, perfect_time_of, song_minis, worn_mini_stats
-from gear_optimizer.rules import GEM_BUDGET, MAX_STAT
-from gear_optimizer.score import HEAD_NOTES, Factors, factors, fg_surface_score
-from gear_optimizer.solver.fever_timeline import calculate_fever_timeline_surface_grid
-from gear_optimizer.solver.timing_envelope import fever_axes
-from gear_optimizer.stats import GEM_KINDS, apply_gems, named_loadout_stats, total
+from gear_optimizer.gamedata import perfect_time_of
+from gear_optimizer.gpu.reverse_lines import MAX_CLASSES, LineQuery
+from gear_optimizer.rules import GEM_BUDGET
 
-from . import loadouts, partial_sets
-from .fever_reach import FeverSurfaces, event_times, fever_span, fever_surfaces, great_times, pattern_words, walk_cell, walk_scratch
-from .gpu_lines import MAX_CLASSES, MAX_ROWS, LineQuery, SongTables, SurfaceTables, line_rows, scan_order, surface_tables
-from .greats import (
-    CLASS_COLUMNS,
-    HEAD_LISTED,
-    ROW_COLUMNS,
-    band_surfaces,
-    casual_classes,
-    cell_lines,
-    cell_sums,
-    explanation_costs,
-    great_points_fit,
-    head_witness,
-)
+from . import loadouts
+from .fever_reach import event_times, fever_span
+from .greats import casual_classes
 from .invert import score_ceiling
-from .partial_sets import PartialSpace, guess_set, partial_space
-from .ranking import gap_cost, line_costs, select_lines
 from .replay import play_offsets
+from .sets import _LINE_BASES, FoundSet, StatLine, _sets_of, _stat_lines, stat_keys
+from .song_prep import _AXIS, _TIME_GEM_COUNTS, _WIDEST_PERFECT_TIME, ReverseSong
+from .timelines import (
+    _GREATS_SEARCHED,
+    _NO_CLASSES,
+    PlayInfo,
+    _casual_cell,
+    _casual_timelines,
+    _casual_window,
+    _classes_of,
+    _timelines_of,
+    lost_quarters,
+)
 
-_AXIS = MAX_STAT + 1
-_STAT_PRICE_SHARES = (1.0, 0.7)
-_POINTS_PRICES = (0.6, 1.5)
-_SHARPENING_ROUNDS = 6
-_BOUND_STEPS = 100
-# Budget in (surface, CM, FM, base) tuples. Near the ceiling, planned fever timings can occur late.
-_LINE_BASES = 5_000_000
-_TOP_LINE_BASES = 90_000_000
 _SHARED_BASES = 100_000_000
-_SETS_PER_LINE = 16
-# Per line, weigh sets in widening bands of shortfall from the best items at its prices.
-_SETS_WEIGHED = 64
-_FIRST_BAND = 0.005
-_SHORTFALL_COST = 0.5
-_SCRATCH_ROWS = 1 << 15
-_PREFERRED_TIER = "T5"
-# Beyond the walk limit, search a band around the last walked timelines.
-_GREATS_SEARCHED = 16
-_GREATS_WALKED = 8
-# Gear triple probes and bucket matches per search and per line.
-_GUESS_LINE_WORK = 24_000
-_GUESS_WORK = 8 * _GUESS_LINE_WORK
-_BAND_NOTES = 8
-# The most quarters only Greats can cost: an Okay costs three.
-_ONLY_GREATS = 2
-# The loadouts rescored exactly, most plausible first, and the rows of a line each one tries.
-_SETS_TRIED = 512
-_ROWS_PER_SET = 32
-# Search near chart-time fever first, widening if too few lines match.
-_NEAR_NOTES = 2
-_WIDE_UNDER = 4096
-_HEAD_CHANCE = 0.01  # and leaves out head Greats beyond what chance gives this share of plays
-_PLAN_HEIGHT = 0.95
-_UNNAMED_AT_TOP = 50.0  # up there a line no released max-level set reaches comes last: gear below max does not get there
-# Lines of a search that may hold loadouts; items a search may try, a target may try, and what opening a target counts for: 5 ns
-# an item.
-_LINES_HELD = 1024
-_SEARCH_ITEMS = 8_000_000
-_PLAN_SEARCH_ITEMS = 80_000_000  # at a song's top few lines have a loadout, and the one a plan wears can lie anywhere among them
-_ITEMS_PER_TARGET = 500_000
-_ITEMS_PER_SETUP = 3_000
-# The widest Perfect window any build can wear (gems trade stats for Perfect Time): no honest play is judged wider. A
-# Perfect Time gem adds at most 2. The counts of them the ceiling is worked out for, ascending.
-_WIDEST_PERFECT_TIME = MAX_STAT
 _TIME_PER_GEM = 2
-_TIME_GEM_COUNTS = (1, 2, 4, 8, 16, 32)
-# Fever notes one off-Perfect note may move in the honest ceiling: 2.5 x the most on 3,005 stored dev rows (26). And an
-# unreleased item's plausible share over its slot's strongest: an owner decision.
+# An Okay costs three quarters, so losses of up to two can only be Greats.
+_ONLY_GREATS = 2
+# Allow 2.5 times the largest observed shift in fever notes (26 across 3,005 stored developer rows).
 _FEVER_NOTES_PER_NOTE = 64
 _PLAUSIBLE_SHARE = 0.25
-_MULTIPLIER_ROUNDING = 0.005
-# The game saves accuracy to 5 decimals and prints that to 2 (PlayerSongPlay.lua:251, SongDisplayElement.lua:656).
-_ACCURACY_ROUNDING = 0.0055
-_NO_CLASSES = np.empty((0, CLASS_COLUMNS), dtype=np.int64)  # a clean play's
-_LOG_FACTORIAL = np.concatenate(([0.0], np.cumsum(np.log(np.arange(1, _GREATS_SEARCHED + 2)))))
-
-
-# --- a song, prepared once ---------------------------------------------------
-
-
-@jit(nopython=True, cache=True)
-def _cell_relief(cell_start, cells, prices):
-    """Per surface and vertex, the most a cell of the surface gives back at the vertex's FT and FF prices."""
-    relief = np.empty((cell_start.shape[0] - 1, prices.shape[0]))
-    for u in range(relief.shape[0]):
-        for j in range(relief.shape[1]):
-            best = -1.0e18
-            for k in range(cell_start[u], cell_start[u + 1]):
-                best = max(best, -prices[j, 3] * (cells[k] // _AXIS) - prices[j, 4] * (cells[k] % _AXIS))
-            relief[u, j] = best
-    return relief
-
-
-@dataclass(frozen=True, eq=False)
-class ReverseSong:
-    """A song prepared for lookups: its loadouts and their ceiling over every TeamBuff, each cell's timeline at chart time, and
-    what its lookups walked so far, each kept once."""
-
-    chart: Chart
-    curves: StatCurves
-    gears: dict
-    minis: dict[str, SongMini]
-    catalog_minis: dict[str, Mini]  # the catalog's minis, for a guess's minis below max
-    space: loadouts.LoadoutSpace
-    fixed: tuple[loadouts.FixedStats, ...]
-    fixed_rows: np.ndarray
-    tables: loadouts.ValueTables
-    partial: PartialSpace  # what partial_sets' guess reads
-    vertex_values: np.ndarray
-    vertex_prices: np.ndarray
-    top: float  # the most any line under the ceiling scores
-    line_shape: np.ndarray  # per cell, its chart-time timeline's shape
-    chart_fever: np.ndarray  # and its body fever
-    chart_head: np.ndarray  # and its head mask
-    naked: Factors  # a play's factors with no gear: its Casual score's
-    gpu: SongTables
-    walks: dict[tuple[int, int], FeverSurfaces]  # _walked
-    timelines: dict[tuple, Timelines] = field(default_factory=dict)  # _timelines_of
-    casual: dict[tuple, list | None] = field(default_factory=dict)  # _casual_timelines
-
-    @property
-    def notes(self) -> tuple[int, int]:
-        return min(self.chart.total_notes, HEAD_NOTES), max(0, self.chart.total_notes - HEAD_NOTES)
-
-    @property
-    def multipliers(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        return self.curves.f64["Combo Multiplier"], self.curves.combo_ramp, self.curves.f64["Fever Multiplier"]
-
-    @property
-    def score_tables(self) -> tuple[np.ndarray, ...]:
-        return self.line_shape, self.gpu.combo, self.gpu.fever, self.gpu.points
-
-    @cached_property
-    def vertices(self) -> tuple[np.ndarray, ...]:
-        """Each vertex prices the same catalog for every line and every search of this song."""
-        rows = (loadouts.shortfalls(self.space.items, self.space.starts, price, self.fixed_rows, self.gpu.points) for price in self.vertex_prices)
-        return self.vertex_values, self.vertex_prices, *map(np.stack, zip(*rows))
-
-    def search(self, targets: np.ndarray, power: int, budget: int, limit: int, per_line: int, step: float) -> tuple[np.ndarray, int, bool]:
-        found = np.empty((limit * per_line, 18), dtype=np.int64)
-        space = self.space.items, self.space.starts, self.space.gems
-        query = targets, power, budget, _ITEMS_PER_TARGET, _ITEMS_PER_SETUP, per_line, step
-        done, reached, complete = loadouts.search_targets(space, tuple(self.tables), self.fixed_rows, self.gpu.points, self.vertices, query, found)
-        return found[:done], reached, complete
-
-    def loadout_gaps(self, found: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        gaps, greats = np.empty(len(found)), np.empty(len(found), dtype=np.int64)
-        loadouts.gem_gaps(found, (self.space.items, self.space.gems), self.fixed_rows, self.score_tables, self.gpu.single_color, gaps, greats)
-        return gaps, greats
-
-    @cached_property
-    def widest(self) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], np.ndarray, list[float]]:
-        """What the widest Perfect window needs, built when a prepare or a lookup first asks: its walk as score_ceiling reads
-        it, its surfaces' relief, and the ceiling of a build with each count of _TIME_GEM_COUNTS Perfect Time gems."""
-        surfaces = _walked(self, _WIDEST_PERFECT_TIME)
-        arrays = surfaces.coeffs, surfaces.pattern, surfaces.body_fever
-        relief = _cell_relief(surfaces.cell_start, surfaces.cells, self.vertex_prices)
-        losses = loadouts.time_gem_losses(self.space, self.vertex_prices)
-        return arrays, relief, [
-            score_ceiling(arrays, self.multipliers[::2], self.notes, (self.vertex_values - gems * losses, self.vertex_prices, relief), 0.0, np.inf)[0]
-            for gems in _TIME_GEM_COUNTS
-        ]
-
-
-def prepare_song(chart: Chart, catalog: Catalog, curves: StatCurves) -> ReverseSong:
-    surfaces = fever_surfaces(chart, curves, 0)
-    arrays = surfaces.coeffs, surfaces.pattern, surfaces.body_fever
-    space = loadouts.loadout_space(catalog, chart.name, chart.primary, chart.secondary)
-    items = space.items, space.starts, space.gems
-    fixed = sorted(loadouts.fixed_stats(space, TEAM_BUFF_TIER_ORDER), key=lambda row: row.tier != _PREFERRED_TIER)
-    fixed_rows = np.stack([row.row for row in fixed])
-    points = curves.f64["Perfect Points"]
-    combo, fever = curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"]
-    notes = min(chart.total_notes, HEAD_NOTES), max(0, chart.total_notes - HEAD_NOTES)
-    # The ceiling's first vertices: a grid of prices, up to those a stat cannot pass while a gem buys it.
-    caps = loadouts.prices_at_gems(space)
-    grid = np.meshgrid(_POINTS_PRICES, *(caps[d] * np.asarray(_STAT_PRICE_SHARES) for d in range(1, 5)), indexing="ij")
-    prices = np.stack([axis.ravel() for axis in grid], axis=1)
-    used = np.zeros(5)
-    gifts = np.asarray([[2.0 * row.row[5] + row.row[6] + price * row.row[0] for row in fixed] for price in prices[:, 0]])
-    values = loadouts.BOUND_ROUNDING + gifts.max(axis=1) + np.asarray([
-        loadouts.relaxed_best(*items, vertex, used) + loadouts.points_conjugate(points, vertex[0])[0] for vertex in prices
-    ])
-    relief = _cell_relief(surfaces.cell_start, surfaces.cells, prices)
-    # More vertices at the song's best lines: the lowest prices there stay tight for the lines around them, where most lookups
-    # land (a cutting plane over the whole song).
-    for _ in range(_SHARPENING_ROUNDS):
-        _best, (u, cm, fm, _base) = score_ceiling(arrays, (combo, fever), notes, (values, prices, relief), 0.0, np.inf)
-        cells = surfaces.cells[surfaces.cell_start[u] : surfaces.cell_start[u + 1]]
-        stats = np.column_stack((np.full(cells.shape, cm), np.full(cells.shape, fm), cells // _AXIS, cells % _AXIS))
-        bounds = (values[None, :] - stats @ prices[:, 1:].T).min(axis=1)
-        cell = cells[int(np.argmax(bounds))]
-        at = np.asarray([0.0, cm, fm, cell // _AXIS, cell % _AXIS])
-        vertex = prices[np.argmin(values - prices[:, 1:] @ at[1:])].copy()
-        bound = loadouts.lowest_at(items, fixed_rows, points, at, vertex, _BOUND_STEPS)
-        values = np.append(values, bound + float(vertex[1:] @ at[1:]))
-        prices = np.vstack((prices, vertex))
-        relief = np.hstack((relief, _cell_relief(surfaces.cell_start, surfaces.cells, vertex[None, :])))
-    top = score_ceiling(arrays, (combo, fever), notes, (values, prices, relief), 0.0, np.inf)[0]
-    shapes, chart_fever, chart_head = _chart_timelines(chart, curves)
-    return ReverseSong(
-        chart, curves, dict(catalog.gears),
-        {mini.name: mini for mini in song_minis(catalog.minis.values(), chart.name, chart.primary, chart.secondary)}, dict(catalog.minis),
-        space, tuple(fixed), fixed_rows, loadouts.value_tables(space, fixed_rows), partial_space(catalog, space, fixed_rows, chart.name),
-        values, prices, top, shapes, chart_fever, chart_head, factors(empty_stats(), curves, chart.primary, chart.secondary),
-        SongTables(combo, curves.combo_ramp, fever, points, values, prices[:, 1:3], *notes, chart.primary == chart.secondary),
-        {(0, 0): surfaces},
-    )
-
-
-def _chart_timelines(chart: Chart, curves: StatCurves) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Per (Fever Time, Fever Fill) cell its chart-time timeline: the bound shape a set plain-scores by, body fever, head mask."""
-    durations, thresholds = fever_axes(chart.total_notes, chart.long_notes, chart.last_note_time, curves)
-    fever, normal = np.zeros((_AXIS, _AXIS), np.int32), np.zeros((_AXIS, _AXIS), np.int32)
-    words = np.zeros((_AXIS, _AXIS, 4), np.uint32)
-    extra = np.zeros((_AXIS, _AXIS), np.int32), np.zeros((_AXIS, _AXIS), np.int32)
-    calculate_fever_timeline_surface_grid(chart.timestamps, chart.total_notes, durations, np.ceil(thresholds).astype(np.int64), (fever, normal, words, *extra))
-    head = min(chart.total_notes, HEAD_NOTES)
-    coeffs = surface_head_coeffs(np.concatenate((words.reshape(-1, 4), np.zeros((_AXIS * _AXIS, 4), np.uint32)), axis=1), head_len=head).astype(np.float64)
-    body_fever = fever.reshape(-1).astype(np.float64)
-    body_normal = normal.reshape(-1).astype(np.float64)
-    ramp_fever, ramp_normal = coeffs[:, 3] * 0.01, coeffs[:, 2] * 0.01
-    shapes = np.column_stack((body_fever + ramp_fever, body_normal + ramp_normal, coeffs[:, 1] - ramp_fever, coeffs[:, 0] - ramp_normal))
-    return shapes, fever.reshape(-1).astype(np.int64), words.reshape(-1, 4)
-
-
-# --- the timelines a search walks ----------------------------------------------
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class Timelines:
-    """The surfaces a search walks, likeliest first: by the fewest notes their body fever lies off a cell's chart-time timeline, so
-    a search its budget cuts keeps the timelines a play is likeliest to have taken. tables: the GPU's tables of them, each one's
-    head mask and body fever among them; bands: per surface the first and last + 1 walked surface in its band, whose cells are
-    cells[cell_start[w] : cell_start[w + 1]], sorted by FT + FF."""
-
-    tables: SurfaceTables
-    bands: np.ndarray
-    cell_start: np.ndarray
-    cells: np.ndarray
-
-
-def _walked(song: ReverseSong, perfect_time: int, greats: int = 0) -> FeverSurfaces:
-    """The timelines of a play at this Perfect Time with at most this many Greats: walked the first time a lookup needs them."""
-    if (perfect_time, greats) not in song.walks:
-        song.walks[perfect_time, greats] = fever_surfaces(song.chart, song.curves, perfect_time, greats)
-    return song.walks[perfect_time, greats]
-
-
-def _near_chart_time(song: ReverseSong, surfaces: FeverSurfaces, same_head: bool) -> FeverSurfaces:
-    """The surfaces with only the cells whose chart-time timeline they lie within _NEAR_NOTES of; same_head: and share its head."""
-    owner = np.repeat(np.arange(surfaces.cell_start.shape[0] - 1), np.diff(surfaces.cell_start))
-    near = np.abs(surfaces.body_fever[owner] - song.chart_fever[surfaces.cells]) <= _NEAR_NOTES
-    if same_head:
-        near &= (surfaces.words[surfaces.pattern[owner], :4] == song.chart_head[surfaces.cells]).all(axis=1)
-    alive = np.bincount(owner[near], minlength=surfaces.body_fever.shape[0])
-    kept = alive > 0
-    return replace(surfaces, pattern=surfaces.pattern[kept], body_fever=surfaces.body_fever[kept], cell_start=np.concatenate(([0], np.cumsum(alive[kept]))), cells=surfaces.cells[near])
-
-
-def _timelines_of(song: ReverseSong, greats: int, near: bool, perfect_time: int = 0) -> Timelines:
-    """The timelines of a play with this many Greats at this Perfect Time, built the first time a lookup needs them: walked for
-    few Greats, past _GREATS_WALKED the band around those walked for that many; near: only those near a cell's chart-time
-    timeline, up to _GREATS_WALKED Greats with its head."""
-    walked_for, past = min(greats, _GREATS_WALKED), greats > _GREATS_WALKED
-    key = perfect_time, walked_for, past, near
-    if key not in song.timelines:
-        surfaces = _walked(song, perfect_time, walked_for)
-        if near:
-            surfaces = _near_chart_time(song, surfaces, not past)
-        relief = _cell_relief(surfaces.cell_start, surfaces.cells, song.vertex_prices)
-        sums = cell_sums(surfaces.cell_start, surfaces.cells)
-        walk = surfaces.pattern, surfaces.body_fever, surfaces.cell_start, surfaces.cells, song.chart_fever
-        pattern, body, wide_relief, wide_sums, bands, off = band_surfaces(walk, relief, sums, _BAND_NOTES if past and not near else 0, song.notes[1])
-        first = np.argsort(off, kind="stable")
-        tables = surface_tables((surfaces.words, surfaces.coeffs), (pattern[first], body[first]), wide_sums[first], wide_relief[first], song.notes[1])
-        owner = np.repeat(np.arange(surfaces.cell_start.shape[0] - 1), np.diff(surfaces.cell_start))
-        by_sum = np.lexsort((surfaces.cells // _AXIS + surfaces.cells % _AXIS, owner))
-        song.timelines[key] = Timelines(tables, bands[first], surfaces.cell_start, surfaces.cells[by_sum])
-    return song.timelines[key]
-
-
-def warm_song(song: ReverseSong, accuracy: float | None) -> None:
-    """Ahead of a lookup, the walks it may need at this accuracy: the widest Perfect window's, which its verdict reads, and
-    each Great count's timelines near chart time and on every timeline (_sets_of), so the lookup itself only searches. It
-    changes no answer: lookups walk the same timelines, once per song."""
-    song.widest  # cached: built here, the first time
-    lost = lost_quarters(PlayInfo(1, accuracy), song.chart.total_notes)
-    for greats in range(lost[0], min(lost[1], _GREATS_SEARCHED) + 1):
-        for near in (True, False) if greats else (False,):
-            _timelines_of(song, greats, near)
-
-
-# --- a play, and what its Casual score tells of its Greats -------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class PlayInfo:
-    """A play as the Top Scores menu shows it, the tool's whole input: a row's accuracy (percent), score, mode and Gear
-    Multiplier (score / Casual score, two decimals), and what its View button adds: the Casual Mode Score and Gear Power."""
-
-    score: int
-    accuracy: float | None = None
-    casual_score: int | None = None
-    gear_multiplier: float | None = None
-    gear_power: int | None = None
-    match_mode: str = "Compete"
-
-
-def lost_quarters(play: PlayInfo, notes: int) -> tuple[int, int]:
-    """The lowest and highest quarters of a note a play's accuracy can have lost: a Great costs one, an Okay three, a Miss
-    four, and the two decimals leave a range. A bare score is taken as a clean play."""
-    if play.accuracy is None:
-        return 0, 0
-    middle = (100.0 - play.accuracy) / 100.0 * notes * 4.0
-    spread = _ACCURACY_ROUNDING / 100.0 * notes * 4.0
-    return max(0, ceil(middle - spread)), max(0, floor(middle + spread))
-
-
-def _casual_window(play: PlayInfo) -> tuple[float, float] | None:
-    """The Casual score a play shows: exactly, or within the rounding of its Gear Multiplier."""
-    if play.casual_score is not None:
-        return float(play.casual_score), float(play.casual_score)
-    if play.gear_multiplier is None:
-        return None
-    low = play.score / (play.gear_multiplier + _MULTIPLIER_ROUNDING)
-    if play.gear_multiplier <= _MULTIPLIER_ROUNDING:
-        return low, np.inf
-    return low, play.score / (play.gear_multiplier - _MULTIPLIER_ROUNDING)
-
-
-def _casual_cell(song: ReverseSong) -> tuple[float, float]:
-    """Cell (0, 0), where a play's Casual score is played: its Perfect-only fill and its fever ms."""
-    durations, thresholds = fever_axes(song.chart.total_notes, song.chart.long_notes, song.chart.last_note_time, song.curves)
-    return float(thresholds[0]), float(durations[0]) * 1000.0
-
-
-def _great_losses(scored: Factors, head: int, fever: float = 1.0) -> np.ndarray:
-    """What a Great costs a set at each head note, in fever at that multiplier."""
-    ramp = scored.ramp[:head]
-    return np.floor(scored.base * ramp * fever).astype(np.int64) - np.floor(float(scored.great_base) * ramp * fever).astype(np.int64)
-
-
-def _casual_timelines(song: ReverseSong, greats: int, perfect_time: int = 0) -> list[tuple[int, np.ndarray]] | None:
-    """Per Casual timeline of a play with this many Greats: its score with no Greats, what a Great costs at each head note.
-    Past _GREATS_WALKED the band around the timelines walked for those, as in _timelines_of. None when the walk's tables
-    cannot hold them. Worked out once per song, walk, band and Perfect Time."""
-    key = min(greats, _GREATS_WALKED), _BAND_NOTES if greats > _GREATS_WALKED else 0, perfect_time
-    if key not in song.casual:
-        song.casual[key] = _casual_walk(song, *key)
-    return song.casual[key]
-
-
-def _casual_walk(song: ReverseSong, walked: int, band: int, perfect_time: int) -> list[tuple[int, np.ndarray]] | None:
-    chart, naked = song.chart, song.naked
-    head, body = song.notes
-    out = np.empty((_SCRATCH_ROWS, 5), dtype=np.int64)
-    ends = np.full((chart.total_notes, 6), -1, dtype=np.int64)
-    threshold, duration = _casual_cell(song)
-    scratch = walk_scratch(chart.total_notes, walked, _SCRATCH_ROWS)
-    written = walk_cell(event_times(chart, perfect_time), great_times(chart, perfect_time), (threshold, walked), duration, scratch, out, ends)
-    if written < 0:
-        return None
-    normal, inside = _great_losses(naked, head), _great_losses(naked, head, naked.fever)
-    fever_gain = floor(naked.base * naked.combo * naked.fever) - floor(naked.base * naked.combo)  # of a body note in fever
-    timelines = []
-    for words, (lowest, highest, bits) in zip(pattern_words(out[:written, 0], out[:written, 1]).tolist(), out[:written, 2:5].tolist()):
-        in_fever = np.unpackbits(np.asarray(words[:4], dtype="<u4").view(np.uint8), bitorder="little")[:head].astype(bool)
-        losses = np.where(in_fever, inside, normal)
-        clean = fg_surface_score(naked, FgResponseSurface(*words, 0, 0, 0), chart.total_notes)
-        for body_fever in range(max(lowest - band, 0), min(highest + band, body) + 1):
-            if band or bits < 0 or (bits >> (body_fever - lowest)) & 1:
-                timelines.append((clean + body_fever * fever_gain, losses))
-    return timelines
-
-
-def _classes_of(play: PlayInfo, song: ReverseSong, greats: int) -> np.ndarray | None:
-    """Where a play's Greats can lie, empty for a clean play; None when the row cannot tell: Greats need the Casual score and Gear
-    Power, what tells a line's Greats apart. Head Greats are listed note by note only where some timeline has head fever."""
-    if greats == 0:
-        return _NO_CLASSES
-    window = _casual_window(play)
-    casual = None if window is None or play.gear_power is None else _casual_timelines(song, greats)
-    if casual is None:
-        return None
-    head_fever = np.any(_walked(song, 0, min(greats, _GREATS_WALKED)).words[:, :4])
-    return casual_classes(window, casual, greats, HEAD_LISTED if head_fever else 0)
-
-
-# --- the stat lines of a score ---------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class FoundLines:
-    """Lines in item search order. The span of each line indexes its supporting rows in held."""
-
-    timelines: Timelines
-    query: LineQuery
-    targets: np.ndarray
-    plays: np.ndarray
-    costs: np.ndarray
-    offsets: np.ndarray
-    max_level_weight: float  # how strongly a full loadout predicts this score
-    rows: np.ndarray
-    held: np.ndarray
-    spans: np.ndarray
-    complete: bool
-    surfaces: dict = field(default_factory=dict)
-
-
-def _stat_lines(song: ReverseSong, timelines: Timelines, query: LineQuery) -> FoundLines:
-    """The lines of a query, the plausible first: a play near chart time, gems a player would leave alone."""
-    points = song.curves.f64["Perfect Points"]
-    packed, complete = line_rows(song.gpu, timelines.tables, query)
-    # Restore deterministic order by (surface, CM, FM, base) and the scan within each GPU thread.
-    thread = (packed[:, 0].astype(np.int64) << 36) | (packed[:, 1].astype(np.int64) << 20) | packed[:, 2]
-    packed = packed[scan_order(packed, thread, query.classes, points)]
-    rows = np.empty((packed.shape[0], ROW_COLUMNS), dtype=np.int64)
-    rows[:, 0], rows[:, 1], rows[:, 2], rows[:, 3] = packed[:, 0], packed[:, 1] >> 8, packed[:, 1] & 255, packed[:, 2]
-    rows[:, 4], rows[:, 5], rows[:, 6], rows[:, 7] = packed[:, 3] >> 16, packed[:, 4], packed[:, 5], packed[:, 3] & 65535
-    held, written = cell_lines(
-        rows,
-        query.power,
-        points,
-        (timelines.bands, timelines.cell_start, timelines.cells),
-        (song.vertex_values, song.vertex_prices),
-        MAX_ROWS,
-    )
-    complete = complete and written <= MAX_ROWS
-    keys = held[:, 1] * _AXIS**4 + held[:, 2] * _AXIS**3 + held[:, 3] * _AXIS**2 + held[:, 4] * _AXIS + held[:, 7] + 1
-    keys = keys * (1 << 16) + held[:, 5]
-    ordered = np.argsort(keys, kind="stable")
-    held, keys = held[ordered], keys[ordered]
-    first = np.flatnonzero(np.concatenate(([True], keys[1:] != keys[:-1])))[: None if keys.shape[0] else 0]
-    targets = np.column_stack((rows[held[first, 0], 0], held[first, 1:8]))
-    spans = np.column_stack((first, np.concatenate((first[1:], [keys.shape[0]]))[: first.shape[0]]))
-    plays = np.empty(targets.shape[0])
-    explanation_costs(held, rows, query.classes, (song.chart_fever, timelines.tables.body_fever, *song.notes[::-1], _LOG_FACTORIAL), spans, plays)
-    costs, offsets, weight = line_costs(targets, song.space.gems, song.score_tables, plays, query.greats, query.power, query.score / song.top)
-    shuffled = np.random.default_rng(0).permutation(costs.shape[0])
-    plausible = shuffled[np.argsort(costs[shuffled], kind="stable")]
-    return FoundLines(timelines, query, targets[plausible], plays[plausible], costs[plausible], offsets[plausible], weight, rows, held, spans[plausible], complete)
-
-
-# --- the sets that reach a line ------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class FoundSet:
-    """A released set that reproduces the score on its surface. The gem gap measures the best one-gem improvement."""
-
-    gear: tuple[str, ...]
-    minis: tuple[str, ...]
-    gems: dict[str, int]
-    element: str
-    team_buff: str
-    team_color: str
-    stats: dict[str, int]
-    surface: FgResponseSurface
-    gem_gap: float
-    cost: float = 0.0  # ranking cost of the loadout, lower first
-    hits: dict[int, float] | None = None  # the play's hit offsets in ms, per note off its chart time (replay.play_offsets)
-    mini_states: tuple[tuple[int, int, int], ...] = ()  # per mini (rank, level, ascension) of a guessed set; none at max
-
-
-@dataclass(frozen=True, slots=True)
-class StatLine:
-    """Final stats that give the score; cost: how far-fetched the likeliest play behind them is, lower first; named: a released
-    max-level set reaches them."""
-
-    combo_multiplier: int
-    fever_multiplier: int
-    fever_time: int
-    fever_fill_rate: int
-    perfect_points: int  # negative when the row shows no Gear Power
-    base: int
-    cost: float
-    named: bool
-
-
-def _head_of(song: ReverseSong, line: tuple[int, int, int, int], worn: Factors, words: list[int]) -> list[int] | None:
-    """The head notes a class loses its head Greats on, exact to the point, or None: a class that holds only their sum finds
-    notes outside fever by a walk. line: (class's head Greats, its lowest and highest Casual loss, the score they lose)."""
-    held, casual_low, casual_high, wanted = line
-    head = song.notes[0]
-    gear = _great_losses(worn, head)
-    gear[np.unpackbits(np.asarray(words, dtype="<u4").view(np.uint8), bitorder="little")[:head].astype(bool)] = -1
-    out = np.empty(held, dtype=np.int64)
-    return out.tolist() if head_witness(gear, _great_losses(song.naked, head), held, (wanted, casual_low, casual_high), out) else None
-
-
-def _played_surface(song: ReverseSong, scored: Factors, row: np.ndarray, lines: FoundLines) -> FgResponseSurface | None:
-    """The surface of a row at a loadout's own stats, if its class gives the score: a play's timeline and Greats."""
-    u, c, fevered = int(row[0]), int(row[4]), int(row[7])
-    tables, classes = lines.timelines.tables, lines.query.classes
-    words = tables.words[u].tolist()
-    body_fever = int(tables.body_fever[u])
-    if classes.shape[0] == 0:
-        return FgResponseSurface(*words, 0, 0, 0, 0, body_fever, 0, 0)
-    clean = fg_surface_score(scored, FgResponseSurface(*words, 0, 0, 0, 0, body_fever, 0, 0), song.chart.total_notes)
-    spec = classes[c].tolist()
-    held, body = spec[0], spec[1]
-    body_loss = fevered * (floor(scored.base * scored.combo * scored.fever) - floor(float(scored.great_base) * scored.combo * scored.fever))
-    body_loss += (body - fevered) * (floor(scored.base * scored.combo) - floor(float(scored.great_base) * scored.combo))
-    notes = [note for note in spec[4:7] if note >= 0]
-    if held and spec[4] < 0:
-        notes = _head_of(song, (held, spec[7], spec[8], clean - lines.query.score - body_loss), scored, words)
-    if notes is None:
-        return None
-    great_words = [0, 0, 0, 0]
-    for note in notes:
-        great_words[note >> 5] |= 1 << (note & 31)
-    return FgResponseSurface(*words, *great_words, body_fever, body, fevered)
-
-
-def _played_set(song: ReverseSong, worn: FoundSet, lines: FoundLines, t: int) -> FoundSet | None:
-    """A set with its surface, if a row of line t gives the score at the set's own stats and Great points: every loadout of a
-    line with the same Great points has the same surfaces, found once."""
-    chart = song.chart
-    scored = factors(worn.stats, song.curves, chart.primary, chart.secondary)
-    rows = lines.rows[lines.held[lines.spans[t, 0] : lines.spans[t, 1], 0]]
-    fitting = rows if lines.query.classes.shape[0] == 0 else rows[rows[:, 5] == scored.great_base]
-    for row in fitting[:_ROWS_PER_SET]:
-        key = (*row.tolist(), scored.great_base)
-        if key not in lines.surfaces:
-            lines.surfaces[key] = _played_surface(song, scored, row, lines)
-        surface = lines.surfaces[key]
-        if surface is not None and fg_surface_score(scored, surface, chart.total_notes) == lines.query.score:
-            return replace(worn, surface=surface)
-    return None
-
-
-def _named_set(song: ReverseSong, found: np.ndarray, lines: FoundLines, gem_gap: float) -> FoundSet | None:
-    """A search's loadout (a loadouts.search_targets row), if a row of its line gives the score at the loadout's own Great points."""
-    gear = tuple(song.space.names[i] for i in found[:6].tolist())
-    minis = tuple(song.space.names[i] for i in found[6:9].tolist())
-    pp, cm, fm, ft, ff, element_gems, element_row = found[9:16].tolist()
-    colors = {loadouts.PRIMARY: song.space.primary, loadouts.SECONDARY: song.space.secondary}
-    element = colors.get(element_row, next(color for color in ELEMENTS if color not in colors.values()))
-    gems = dict(zip(GEM_KINDS, (pp, cm, fm, ft, ff, element_gems)))
-    fixed = song.fixed[found[17]]
-    stats = named_loadout_stats(team_buff_effect(fixed.tier, fixed.team_color), gear, minis, song.gears, song.minis, gems, element)
-    return _played_set(song, FoundSet(gear, minis, gems, element, fixed.tier, fixed.team_color, stats, None, gem_gap), lines, int(found[16]))
-
-
-def _guessed_set(song: ReverseSong, lines: FoundLines, t: int, budget: int) -> tuple[FoundSet | None, int]:
-    """partial_sets' guess at line t, one no max-level set reaches, within `budget` gear probes and matches, and how many it visited;
-    None without the line's Perfect Points stat (a row with no Gear Power) or a guess that fits."""
-    chart, space, line = song.chart, song.partial, lines.targets[t]
-    stat = int(line[7])
-    if stat < 0:
-        return None, 0
-    elements = int(line[5]) - int(song.curves.f64["Perfect Points"][stat])
-    row, used = guess_set(space, np.asarray([stat, *line[1:5].tolist(), elements], dtype=np.int64), budget)
-    if row is None:
-        return None, used
-    gear = tuple(space.names[i] for i in row[partial_sets.GEAR].tolist() if i >= 0)
-    minis = tuple(space.mini_names[i] for i in row[partial_sets.MINIS].tolist() if i >= 0)
-    worn = tuple(zip(row[partial_sets.RANKS].tolist(), row[partial_sets.LEVELS].tolist(), row[partial_sets.ASCENSIONS].tolist()))[:len(minis)]
-    gems = dict(zip(GEM_KINDS, (*row[partial_sets.GEMS].tolist(), int(row[partial_sets.ELEMENT_GEMS]))))
-    element = chart.primary if row[partial_sets.ELEMENT_ROW] == loadouts.PRIMARY else song.space.secondary
-    fixed = song.fixed[int(row[partial_sets.FIXED])]
-    items = [song.gears[name].stats for name in gear] + [worn_mini_stats(song.catalog_minis[name], state, chart.name, chart.primary, chart.secondary) for name, state in zip(minis, worn)]
-    stats = apply_gems(total(team_buff_effect(fixed.tier, fixed.team_color), *items), gems, element)
-    guess = FoundSet(gear, minis, gems, element, fixed.tier, fixed.team_color, stats, None, 0.0, mini_states=worn)
-    return _played_set(song, guess, lines, t), used
-
-
-def _ranked_sets(song: ReverseSong, lines: FoundLines, t: int, cost: float, found: np.ndarray, gaps: np.ndarray, shortfall: float) -> Iterator[FoundSet]:
-    """Compare sets across lines by color rank, one-gem improvement and item shortfall at the line's prices."""
-    target = lines.targets[t]
-    items = found[:, :9]
-    given = song.vertices[2][target[6], items].sum(axis=1) / target[5]
-    penalty = song.space.color_cost[items].sum(axis=1) + 1000 * gaps + 100 * given
-    for r in np.argsort(gaps + shortfall * given, kind="stable").tolist():
-        made = _named_set(song, found[r], lines, float(gaps[r]))
-        if made is not None:
-            yield replace(made, cost=float(penalty[r]) if lines.query.power >= 0 else cost)
-
-
-def _shortlist(lines: FoundLines, ids: np.ndarray, gaps: np.ndarray, reached: int, at_top: bool) -> Iterator[tuple[int, float, int, int]]:
-    """IDs are ordered by line then gap. A real set carries more evidence when few lines have one."""
-    first = np.flatnonzero(np.diff(ids, prepend=-1))
-    changed = ids[first]
-    actual = gap_cost(lines.plays[changed], gaps[first], lines.query.greats)
-    updated = actual + lines.offsets[changed] - np.log((reached + 1.0) / (len(changed) + 1.0))
-    weight = lines.max_level_weight
-    updated = weight * updated + (1 - weight) * lines.costs[changed]
-    chosen, costs = select_lines(lines.costs, changed, updated, _UNNAMED_AT_TOP if at_top else 0.0, _SETS_TRIED)
-    return zip(chosen.tolist(), costs.tolist(), np.searchsorted(ids, chosen), np.searchsorted(ids, chosen, side="right"))
-
-
-def _sets_of(play: PlayInfo, song: ReverseSong, greats: int, limit: int) -> tuple[list[FoundSet], list[StatLine], int, bool]:
-    """The likeliest lines of a full combo with this many Greats and the sets that reach them: sets, lines, how many lines there
-    are, and whether every line was searched."""
-    power = -1 if play.gear_power is None else play.gear_power
-    at_top = play.score >= _PLAN_HEIGHT * song.top
-    bases = _TOP_LINE_BASES if at_top else _LINE_BASES
-    classes = every = _classes_of(play, song, greats)
-    # Planned fever shifts near the ceiling require a wide search even for a few Greats.
-    near = greats > 0 and not at_top
-    if near and every is not None:
-        share = song.notes[0] / max(song.chart.total_notes, 1)
-        chance = np.cumsum([comb(greats, held) * share**held * (1.0 - share) ** (greats - held) for held in range(greats + 1)])
-        classes = every[every[:, 0] <= int(np.searchsorted(chance, 1.0 - _HEAD_CHANCE))]
-    if classes is None or classes.shape[0] > MAX_CLASSES:
-        return [], [], 0, False
-    lines = _stat_lines(song, _timelines_of(song, greats, near), LineQuery(play.score, power, greats, classes, bases))
-    if near and lines.targets.shape[0] < _WIDE_UNDER and every.shape[0] <= MAX_CLASSES:
-        wider = _stat_lines(song, _timelines_of(song, greats, False), LineQuery(play.score, power, greats, every, bases))
-        if wider.targets.shape[0] >= lines.targets.shape[0]:
-            lines, near = wider, False
-    if lines.targets.shape[0] == 0:
-        return [], [], 0, lines.complete and not near
-    budget = _PLAN_SEARCH_ITEMS if at_top else _SEARCH_ITEMS
-    found, reached, complete = song.search(lines.targets, power, budget, _LINES_HELD, _SETS_PER_LINE, np.inf)
-    gaps, great_points = song.loadout_gaps(found)
-    if greats:
-        fits = np.empty(found.shape[0], dtype=bool)
-        great_points_fit(found, great_points, lines.held, lines.rows, lines.spans, fits)
-        found, gaps = found[fits], gaps[fits]
-    tries = np.lexsort((gaps, found[:, 16]))
-    named: dict[int, list[FoundSet]] = {}
-    listed: dict[int, float] = {}
-    for t, cost, start, stop in _shortlist(lines, found[tries, 16], gaps[tries], reached, at_top):
-        if start < stop:
-            idx = tries[start:stop]
-            matches = _ranked_sets(song, lines, t, cost, found[idx], gaps[idx], 0.0)
-            first = next(matches, None)
-            if first is None:
-                continue
-            step = _FIRST_BAND * float(lines.targets[t, 5])
-            best, _, _ = song.search(lines.targets[t : t + 1], power, _ITEMS_PER_TARGET, 1, _SETS_WEIGHED, step)
-            best[:, 16] = t
-            ranked = _ranked_sets(song, lines, t, cost, best, song.loadout_gaps(best)[0], _SHORTFALL_COST)
-            named[t] = list(islice(ranked, _SETS_PER_LINE)) or [first, *matches]
-            if not greats and power > 0:
-                # A low-cost full build supports its stat line. Count the strongest witness once,
-                # independent of how many interchangeable sets the bounded search happened to list.
-                cost -= lines.max_level_weight * max(0.0, 25.0 - min(row.cost for row in named[t])) / 4.0
-        listed[t] = cost
-        if len(listed) >= limit:
-            break
-    # Far below the ceiling, a max-level match on another line need not explain the likeliest stats.
-    budget = _GUESS_LINE_WORK if named and lines.max_level_weight < 1 else 0
-    if not at_top and not named:
-        budget = _GUESS_WORK
-    for t in listed:
-        if budget <= 0 or t in named:
-            break
-        guess, used = _guessed_set(song, lines, t, min(budget, _GUESS_LINE_WORK))
-        budget -= used
-        if guess is not None:
-            named[t] = [replace(guess, cost=listed[t])]
-            break
-    stat_lines = [
-        StatLine(*lines.targets[t, 1:5].tolist(), int(lines.targets[t, 7]), int(lines.targets[t, 5]), listed[t], t in named)
-        for t in listed
-    ]
-    return [row for t in listed for row in named.get(t, ())], stat_lines, lines.targets.shape[0], lines.complete and complete and not near
-
-
-# --- the verdict ------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
@@ -764,6 +111,8 @@ def _no_clean_line(play: PlayInfo, song: ReverseSong) -> str | None:
     """Why no honest clean play gives this score, if none does: no stats under the ceiling reach it on any timeline of the
     widest Perfect window a build at this score wears, at its Gear Power. This holds for any level of gear: it asks for
     stat lines, not sets."""
+    if play.gear_power is None or play.accuracy is None or play.match_mode != "Compete":
+        return None
     perfect_time = _honest_time(play, song)
     query = LineQuery(int(play.score), play.gear_power, 0, _NO_CLASSES, _LINE_BASES)
     lines = _stat_lines(song, _timelines_of(song, 0, False, perfect_time), query)
@@ -823,7 +172,7 @@ def reverse_score(play: PlayInfo, song: ReverseSong, *, limit: int = 8) -> Rever
         found[at] = replace(row, hits=plays[play_key])
     listed = sorted(listed, key=lambda line: line.cost)[:limit]
     evidence = _casual_evidence(play, song, lost)
-    if evidence is None and not found and lost[1] == 0 and count == 0 and finished and play.gear_power is not None and play.accuracy is not None and play.match_mode == "Compete":
+    if evidence is None and not found and lost[1] == 0 and count == 0 and finished:
         evidence = _no_clean_line(play, song)
     if evidence is None and 0 < lost[0] == lost[1] <= _ONLY_GREATS:
         evidence = _no_great_place(play, song, lost[0])
@@ -846,6 +195,8 @@ def reverse_score(play: PlayInfo, song: ReverseSong, *, limit: int = 8) -> Rever
 def _row_keys(play: PlayInfo, song: ReverseSong) -> tuple[np.ndarray, bool]:
     """Every (CM, FM, FT, FF, Perfect Points) that gives a row at its Gear Power, under the ceiling, as one number each, and whether
     they are all."""
+    if play.gear_power is None:
+        raise ValueError("Shared stat lines require Gear Power for every play")
     lost = lost_quarters(play, song.chart.total_notes)
     keys = []
     every_line = lost[1] <= _GREATS_SEARCHED
@@ -856,8 +207,7 @@ def _row_keys(play: PlayInfo, song: ReverseSong) -> tuple[np.ndarray, bool]:
         elif greats == 0 or classes.shape[0]:
             lines = _stat_lines(song, _timelines_of(song, greats, False), LineQuery(int(play.score), play.gear_power, greats, classes, _SHARED_BASES))
             every_line = every_line and lines.complete
-            found = lines.targets
-            keys.append(found[:, 1] * _AXIS**4 + found[:, 2] * _AXIS**3 + found[:, 3] * _AXIS**2 + found[:, 4] * _AXIS + found[:, 7])
+            keys.append(stat_keys(lines.targets))
     return (np.unique(np.concatenate(keys)) if keys else np.empty(0, dtype=np.int64)), every_line
 
 

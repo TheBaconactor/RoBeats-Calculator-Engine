@@ -102,7 +102,8 @@ def test_shortlist_keeps_what_the_definition_keeps(primary, secondary, seed, sta
     shortlist = ftff_shortlist(payload, reach=reach, color_flags=flags)
 
     assert not shortlist.count[~reach.ravel()].any()
-    assert shortlist.start.dtype == shortlist.count.dtype == shortlist.combos.dtype == np.int32
+    assert shortlist.start.dtype == shortlist.count.dtype == np.int32
+    assert shortlist.combos.dtype == np.int16
     assert np.array_equal(shortlist.start[1:], (shortlist.start + shortlist.count)[:-1])
     element = ELEMENT_GEM_GAIN * (2 * flags["is_p_ov"] + flags["is_s_ov"])
     gains = (STAT_GEM_ELEMENT_GAIN * (2 * flags["is_p_ft"] + flags["is_s_ft"]),

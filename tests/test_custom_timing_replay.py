@@ -22,7 +22,7 @@ from gear_optimizer.solver.scoring.exact_rescore import (
     score_stats_fixed_timing_exact_batch,
     score_stats_timing_exact_batch,
 )
-from gear_optimizer.solver.timing_envelope import time_song
+from gear_optimizer.domain.timing_envelope import time_song
 from tests.songs_support import make_chart
 
 

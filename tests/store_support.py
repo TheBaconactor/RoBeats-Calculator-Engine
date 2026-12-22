@@ -203,3 +203,24 @@ def boards(rows: Iterable[Row]) -> tuple[list[Loadout], list[Loadout]]:
     meta = sorted((x for x in loadouts if x.on_meta), key=meta_key)
     fg = sorted((x for x in loadouts if x.on_fg), key=fg_key)
     return meta, fg
+
+
+def replay_catalog(song, gear_rows):
+    """Native FG fixtures with an explicit job catalog."""
+    from dataclasses import replace
+    from tests.items_support import make_gear, make_mini
+    from gear_optimizer.data.game_export import Catalog
+    from gear_optimizer.gamedata import GEAR_SLOTS
+
+    gear, minis, entries = {}, {}, []
+    for name, stats in gear_rows.items():
+        slots = tuple(f"{name}-{slot}" for slot in GEAR_SLOTS)
+        names = tuple(f"{name}-M{i}" for i in range(3))
+        for i, (slot, item) in enumerate(zip(GEAR_SLOTS, slots, strict=True)):
+            gear[item] = make_gear(item, slot, **(stats if not i else {}))
+        minis.update({m: make_mini(m) for m in names})
+        fg = fg_result(element=song.chart.primary)
+        x = loadout(name, song=song.chart.name, mode=song.mode, score=1, fg_score=2, fg=fg)
+        entries.append(replace(x, gear=slots, minis=tuple((n,) for n in names), primary=song.chart.primary,
+                               secondary=song.chart.secondary))
+    return entries, Catalog(gear, minis)

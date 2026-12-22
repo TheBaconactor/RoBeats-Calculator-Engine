@@ -25,7 +25,11 @@ from gear_optimizer.frontier.timeline_cache import build_timeline_payload
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.pipeline.pools import initialize_pools
 from gear_optimizer.solver.base_stats import COLOR_TO_STAT_INDEX
-from gear_optimizer.solver.exact_bnb import ExactCallbacks, select_top_effective, solve_base_exact, solve_fg_exact
+from gear_optimizer.solver.exact_bnb import ExactCallbacks, FgSearchContext
+from gear_optimizer.solver.search_contracts import PincerScanResult
+from gear_optimizer.solver.loadout_selection import select_top_effective
+from gear_optimizer.solver.exact_base import solve_base_exact
+from gear_optimizer.solver.exact_fg import solve_fg_exact
 from gear_optimizer.solver.fg_scoring import score_fg_base_components
 from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_keys
 from gear_optimizer.solver.gem_search import GemMemo, gem_winners
@@ -86,7 +90,12 @@ def _cpu_eval_factory(inputs: SearchInputs):
         base7 = np.ascontiguousarray(totals10[:, cols], dtype=np.int32)
         floors = np.full(genomes.shape[0], min_floor, dtype=np.int64) if min_floor > 0 else None
         winners = gem_winners(
-            base7, pool, colors=(chart.primary, chart.secondary, chart.primary), curves=curves, notes=notes, floors=floors
+            base7,
+            pool,
+            colors=(chart.primary, chart.secondary, chart.primary),
+            curves=curves,
+            notes=notes,
+            floors=floors,
         )
         res = np.zeros((genomes.shape[0], 7), dtype=np.int32)
         for i, w in enumerate(winners):
@@ -120,7 +129,14 @@ def _synthetic_inputs(
         timestamps = tuple(np.round(ts, 3).tolist())
     else:
         timestamps = tuple(np.round(np.linspace(0.2, 24.0, n_notes), 3).tolist())
-    song = make_song(timestamps, mode=mode, name=f"ExactBnB Synthetic {seed}", difficulty="Hard", primary=primary, secondary=secondary)
+    song = make_song(
+        timestamps,
+        mode=mode,
+        name=f"ExactBnB Synthetic {seed}",
+        difficulty="Hard",
+        primary=primary,
+        secondary=secondary,
+    )
     curves = stat_curves()
 
     rows = [np.zeros(10, dtype=np.int32)]
@@ -169,7 +185,9 @@ def _synthetic_inputs(
         slot_start=slot_start,
         slot_count=slot_count,
         base_fixed_stats_arr=fixed,
-        ftff_shortlist=ftff_shortlist(payload, reach=reachable_ftff_keys(item_stats, slot_start, slot_count, fixed), color_flags=c_flags),
+        ftff_shortlist=ftff_shortlist(
+            payload, reach=reachable_ftff_keys(item_stats, slot_start, slot_count, fixed), color_flags=c_flags
+        ),
     )
     gear_rank = np.arange(item_stats.shape[0], dtype=np.int32)
     mini_sig = np.arange(item_stats.shape[0], dtype=np.int32)
@@ -180,7 +198,9 @@ def _synthetic_inputs(
 
 def _all_legal_genomes(inputs: SearchInputs) -> np.ndarray:
     gear_choices = [
-        [0] if inputs.slot_count[s] == 0 else list(range(int(inputs.slot_start[s]), int(inputs.slot_start[s] + inputs.slot_count[s])))
+        [0]
+        if inputs.slot_count[s] == 0
+        else list(range(int(inputs.slot_start[s]), int(inputs.slot_start[s] + inputs.slot_count[s])))
         for s in range(6)
     ]
     n_m = int(inputs.slot_count[6])
@@ -211,10 +231,16 @@ def _eligible_fg_map(
     return out
 
 
-def _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank: np.ndarray, mini_sig: np.ndarray) -> dict[tuple[int, ...], int]:
+def _collect_exact_fg_eligible(
+    exact_base, exact_fg, gear_rank: np.ndarray, mini_sig: np.ndarray
+) -> dict[tuple[int, ...], int]:
     out = _eligible_fg_map(
-        exact_base.selection.genomes, exact_base.selection.scores, exact_base.selection.base_stats,
-        exact_fg.fg_rows, gear_rank, mini_sig,
+        exact_base.selection.genomes,
+        exact_base.selection.scores,
+        exact_base.selection.base_stats,
+        exact_fg.fg_rows,
+        gear_rank,
+        mini_sig,
     )
     out_g, out_r, out_s = exact_fg.outside_loadouts
     if out_g.shape[0] > 0:
@@ -237,11 +263,19 @@ def _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank: np.ndarray, mini
         (7, "Rush", "Chill", "precise", False, False, 3, 51),
     ],
 )
-def test_exact_bnb_matches_bruteforce_top_k(seed, primary, secondary, mode, high_custom_stat, empty_slot0, n_minis, limit):
+def test_exact_bnb_matches_bruteforce_top_k(
+    seed, primary, secondary, mode, high_custom_stat, empty_slot0, n_minis, limit
+):
     gear_counts = (2, 2, 2, 2, 1, 1) if limit == 51 else None
     inputs, gear_rank, mini_sig = _synthetic_inputs(
-        primary, secondary, seed=seed, mode=mode, high_custom_stat=high_custom_stat,
-        empty_slot0=empty_slot0, n_minis=n_minis, gear_counts=gear_counts,
+        primary,
+        secondary,
+        seed=seed,
+        mode=mode,
+        high_custom_stat=high_custom_stat,
+        empty_slot0=empty_slot0,
+        n_minis=n_minis,
+        gear_counts=gear_counts,
     )
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
     evaluate = _cpu_eval_factory(inputs)
@@ -249,7 +283,10 @@ def test_exact_bnb_matches_bruteforce_top_k(seed, primary, secondary, mode, high
     all_genomes = _all_legal_genomes(inputs)
     bf_res, bf_st = evaluate(all_genomes, 0, None)
     bf_sel = select_top_effective(all_genomes, bf_res, bf_st, gear_rank, mini_sig, limit)
-    bf_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(bf_sel.genomes.tolist(), bf_sel.scores.tolist(), strict=True)}
+    bf_by_eff = {
+        _eff_key(g, gear_rank, mini_sig): int(sc)
+        for g, sc in zip(bf_sel.genomes.tolist(), bf_sel.scores.tolist(), strict=True)
+    }
 
     submitted_calls: list[int] = []
     callbacks = ExactCallbacks(
@@ -257,11 +294,19 @@ def test_exact_bnb_matches_bruteforce_top_k(seed, primary, secondary, mode, high
         voronoi_scan=cpu_voronoi_scanner(inputs.curves),
     )
     exact = solve_base_exact(
-        inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit,
-        on_submitted=lambda: submitted_calls.append(1), callbacks=callbacks,
+        inputs,
+        payload,
+        (gear_rank, mini_sig),
+        evaluate,
+        limit=limit,
+        on_submitted=lambda: submitted_calls.append(1),
+        callbacks=callbacks,
     )
     assert submitted_calls == [1]
-    got_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(exact.selection.genomes.tolist(), exact.selection.scores.tolist(), strict=True)}
+    got_by_eff = {
+        _eff_key(g, gear_rank, mini_sig): int(sc)
+        for g, sc in zip(exact.selection.genomes.tolist(), exact.selection.scores.tolist(), strict=True)
+    }
     _assert_ranked_leaderboard_matches(got_by_eff, bf_by_eff, limit)
 
 
@@ -273,15 +318,24 @@ def test_exact_top51_search_matches_unpruned_pool_enumeration(tmp_path):
         if slot == "Hat":
             stats["Fever Time"], stats["Fever Fill Rate"] = 135, 15
         gears[f"{slot} Gear"] = make_gear(f"{slot} Gear", slot=slot, **stats)
-    weak_hat = dict(gears["Hat Gear"].stats) | {"Perfect Points": 8, "Combo Multiplier": 4, "Fever Multiplier": 3, "Rush": 5, "Chill": 2}
+    weak_hat = dict(gears["Hat Gear"].stats) | {
+        "Perfect Points": 8,
+        "Combo Multiplier": 4,
+        "Fever Multiplier": 3,
+        "Rush": 5,
+        "Chill": 2,
+    }
     gears["Weak Hat"] = make_gear("Weak Hat", slot="Hat", **weak_hat)
     gears["Third Hat"] = make_gear("Third Hat", slot="Hat", **(weak_hat | {"Perfect Points": 7}))
     minis = [
         make_song_mini(
             f"Mini {k}",
             **{
-                "Perfect Points": 20 + k, "Combo Multiplier": 10 + k, "Fever Multiplier": 8 + k,
-                "Rush": 20 + k, "Chill": 8 + k,
+                "Perfect Points": 20 + k,
+                "Combo Multiplier": 10 + k,
+                "Fever Multiplier": 8 + k,
+                "Rush": 20 + k,
+                "Chill": 8 + k,
             },
         )
         for k in range(6)
@@ -289,7 +343,9 @@ def test_exact_top51_search_matches_unpruned_pool_enumeration(tmp_path):
 
     ts = np.concatenate([np.linspace(0.2, 4.0, 6), np.linspace(4.2, 5.16, 8)])
     timestamps = tuple(np.round(ts, 3).tolist())
-    song = make_song(timestamps, mode="precise", name="Exact Pool Oracle", difficulty="Hard", primary="Rush", secondary="Chill")
+    song = make_song(
+        timestamps, mode="precise", name="Exact Pool Oracle", difficulty="Hard", primary="Rush", secondary="Chill"
+    )
     curves = stat_curves()
     payload = build_timeline_payload(song, curves)
     flags = build_color_flags("Rush", "Chill", "Rush")
@@ -300,8 +356,13 @@ def test_exact_top51_search_matches_unpruned_pool_enumeration(tmp_path):
         registry = ItemRegistry(gear_pool, mini_pool, slots)
         arrays = registry.to_gpu_arrays()
         inputs = SearchInputs(
-            timed_song=song, curves=curves, color_flags=flags, item_stats=arrays["item_stats"],
-            slot_start=arrays["slot_start"], slot_count=arrays["slot_count"], base_fixed_stats_arr=fixed,
+            timed_song=song,
+            curves=curves,
+            color_flags=flags,
+            item_stats=arrays["item_stats"],
+            slot_start=arrays["slot_start"],
+            slot_count=arrays["slot_count"],
+            base_fixed_stats_arr=fixed,
             ftff_shortlist=ftff_shortlist(
                 payload,
                 reach=reachable_ftff_keys(arrays["item_stats"], arrays["slot_start"], arrays["slot_count"], fixed),
@@ -331,7 +392,9 @@ def test_exact_top51_search_matches_unpruned_pool_enumeration(tmp_path):
     oracle_pool["Hat"] += [gears["Weak Hat"], gears["Third Hat"]]
     oracle_inputs, oracle_registry, oracle_gear_rank, oracle_mini_sig = built_inputs(oracle_pool, minis)
     production_pool, production_minis = initialize_pools(gears, minis, "Rush", slots, s_color="Chill")
-    production_inputs, production_registry, production_gear_rank, production_mini_sig = built_inputs(production_pool, production_minis)
+    production_inputs, production_registry, production_gear_rank, production_mini_sig = built_inputs(
+        production_pool, production_minis
+    )
     limit = 51
 
     oracle_evaluate = _cpu_eval_factory(oracle_inputs)
@@ -346,15 +409,24 @@ def test_exact_top51_search_matches_unpruned_pool_enumeration(tmp_path):
 
     production_evaluate = _cpu_eval_factory(production_inputs)
     callbacks = ExactCallbacks(
-        seed_and_polish=cpu_seed_and_polish(production_inputs, production_evaluate, production_gear_rank, production_mini_sig, limit),
+        seed_and_polish=cpu_seed_and_polish(
+            production_inputs, production_evaluate, production_gear_rank, production_mini_sig, limit
+        ),
         voronoi_scan=cpu_voronoi_scanner(curves),
     )
     exact_base = solve_base_exact(
-        production_inputs, payload, (production_gear_rank, production_mini_sig), production_evaluate, limit=limit, callbacks=callbacks
+        production_inputs,
+        payload,
+        (production_gear_rank, production_mini_sig),
+        production_evaluate,
+        limit=limit,
+        callbacks=callbacks,
     )
     got_base = {
         named_key(production_registry, genome): int(score)
-        for genome, score in zip(exact_base.selection.genomes.tolist(), exact_base.selection.scores.tolist(), strict=True)
+        for genome, score in zip(
+            exact_base.selection.genomes.tolist(), exact_base.selection.scores.tolist(), strict=True
+        )
     }
     _assert_ranked_leaderboard_matches(got_base, bf_base, limit)
 
@@ -371,19 +443,34 @@ def test_exact_top51_search_matches_unpruned_pool_enumeration(tmp_path):
 
     def cpu_fg(bc, floors):
         return score_fg_base_components(
-            base_components=bc, song=song, curves=curves, selected_color="Rush", scoring_bundle=bundle, floors=floors, memo=fg_memo
+            base_components=bc,
+            song=song,
+            curves=curves,
+            selected_color="Rush",
+            scoring_bundle=bundle,
+            floors=floors,
+            memo=fg_memo,
         )
 
     exact_fg = solve_fg_exact(
-        production_inputs, exact_base.selection, (bundle, payload), limit=limit,
-        context=(
-            exact_base.dual, cpu_voronoi_pincer_scanner(curves, payload), cpu_fg_pincer_extractor(curves),
-            production_evaluate, cpu_fg,
+        production_inputs,
+        exact_base.selection,
+        (bundle, payload),
+        limit=limit,
+        context=_reference_context(
+            exact_base.dual,
+            cpu_voronoi_pincer_scanner(curves, payload),
+            cpu_fg_pincer_extractor(curves),
+            production_evaluate,
+            cpu_fg,
         ),
     )
     got_fg = keyed_eligible(
-        exact_base.selection.genomes, exact_base.selection.scores, exact_base.selection.base_stats,
-        exact_fg.fg_rows, production_registry,
+        exact_base.selection.genomes,
+        exact_base.selection.scores,
+        exact_base.selection.base_stats,
+        exact_fg.fg_rows,
+        production_registry,
     )
     outside_genomes, outside_results, outside_stats = exact_fg.outside_loadouts
     for key, score in keyed_eligible(
@@ -412,8 +499,12 @@ def test_exact_fg_eligible_leaderboard_matches_bruteforce(tmp_path, seed, primar
     all_genomes = _all_legal_genomes(inputs)
     bf_res, bf_st = evaluate(all_genomes, 0, None)
     bf_fg_rows = score_fg_base_components(
-        base_components=bf_st, song=inputs.timed_song, curves=inputs.curves,
-        selected_color=primary, scoring_bundle=bundle, memo=GemMemo(),
+        base_components=bf_st,
+        song=inputs.timed_song,
+        curves=inputs.curves,
+        selected_color=primary,
+        scoring_bundle=bundle,
+        memo=GemMemo(),
     )
     bf_elig = _eligible_fg_map(all_genomes, bf_res[:, 0], bf_st, bf_fg_rows, gear_rank, mini_sig)
     assert len(bf_elig) > 0  # non-vacuous eligible FG leaderboard
@@ -426,14 +517,24 @@ def test_exact_fg_eligible_leaderboard_matches_bruteforce(tmp_path, seed, primar
     )
     exact_base = solve_base_exact(inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks)
     fg_memo = GemMemo()
-    cpu_fg = lambda bc, fl: score_fg_base_components(
-        base_components=bc, song=inputs.timed_song, curves=inputs.curves,
-        selected_color=primary, scoring_bundle=bundle, floors=fl, memo=fg_memo,
-    )
+
+    def cpu_fg(bc, fl):
+        return score_fg_base_components(
+            base_components=bc,
+            song=inputs.timed_song,
+            curves=inputs.curves,
+            selected_color=primary,
+            scoring_bundle=bundle,
+            floors=fl,
+            memo=fg_memo,
+        )
 
     exact_fg = solve_fg_exact(
-        inputs, exact_base.selection, (bundle, payload),
-        limit=limit, context=(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg),
+        inputs,
+        exact_base.selection,
+        (bundle, payload),
+        limit=limit,
+        context=_reference_context(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg),
     )
     got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
@@ -444,7 +545,9 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     eligible FG loadout (`Base(C) < FG(C) < Base(#K)`). The solver must never prune C by Base `#K`."""
     ts = np.concatenate([np.linspace(0.2, 12.0, 22), np.linspace(12.25, 16.5, 38)])
     timestamps = tuple(np.round(ts, 3).tolist())
-    song = make_song(timestamps, mode="precise", name="FG Counterexample", difficulty="Hard", primary="Rush", secondary="Chill")
+    song = make_song(
+        timestamps, mode="precise", name="FG Counterexample", difficulty="Hard", primary="Rush", secondary="Chill"
+    )
     curves = stat_curves()
     payload = build_timeline_payload(song, curves)
     with temporary_frontier_cache_scope(tmp_path):
@@ -453,7 +556,9 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
 
     # Probe the song's real FG frontier to find a (ft, ff) cell where FG > Base and one where FG == Base.
     p_idx, s_idx = COLOR_TO_STAT_INDEX["Rush"], COLOR_TO_STAT_INDEX["Chill"]
-    probes = np.asarray([[80, 60, 60, 120, 80, ft, ff] for ft in range(0, 161, 10) for ff in range(0, 161, 10)], dtype=np.int32)
+    probes = np.asarray(
+        [[80, 60, 60, 120, 80, ft, ff] for ft in range(0, 161, 10) for ff in range(0, 161, 10)], dtype=np.int32
+    )
     fg_probe = score_fg_base_components(
         base_components=probes, song=song, curves=curves, selected_color="Rush", scoring_bundle=bundle, memo=GemMemo()
     )
@@ -465,9 +570,16 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
         if int(fg_probe[tuple(row)].inner_row[0]) > int(bw.inner_row[0])
     )
     # Find a high-element cell where FG == Base so top-2 Base loadouts are strictly non-eligible.
-    hi_probes = np.asarray([[80, 60, 60, 280, 0, ft, ff] for ft in (160, 150, 140, 0) for ff in (160, 150, 140, 0)], dtype=np.int32)
+    hi_probes = np.asarray(
+        [[80, 60, 60, 280, 0, ft, ff] for ft in (160, 150, 140, 0) for ff in (160, 150, 140, 0)], dtype=np.int32
+    )
     hi_fg = score_fg_base_components(
-        base_components=hi_probes, song=song, curves=curves, selected_color="Rush", scoring_bundle=bundle, memo=GemMemo()
+        base_components=hi_probes,
+        song=song,
+        curves=curves,
+        selected_color="Rush",
+        scoring_bundle=bundle,
+        memo=GemMemo(),
     )
     hi_base = gem_winners(hi_probes, pool, colors=("Rush", "Chill", "Rush"), curves=curves, notes=(60, 0))
     no_fg_cell = next(
@@ -478,9 +590,21 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     # Build a pool with 2 non-eligible high-Base items (high element at `no_fg_cell` -> Base >> C and FG == Base)
     # and 1 lower-Base FG-eligible item C at `win_cell` scoring Base(C) < FG(C) < Base(#2).
     rows = [np.zeros(10, dtype=np.int32)]
-    hi1 = np.zeros(10, dtype=np.int32); hi1[p_idx] = 280; hi1[0] = 80; hi1[1] = 60; hi1[2] = 60; hi1[3], hi1[4] = no_fg_cell
-    hi2 = hi1.copy(); hi2[p_idx] = 260
-    lo_c = np.zeros(10, dtype=np.int32); lo_c[p_idx] = 120; lo_c[s_idx] = 80; lo_c[0] = 80; lo_c[1] = 60; lo_c[2] = 60; lo_c[3], lo_c[4] = win_cell
+    hi1 = np.zeros(10, dtype=np.int32)
+    hi1[p_idx] = 280
+    hi1[0] = 80
+    hi1[1] = 60
+    hi1[2] = 60
+    hi1[3], hi1[4] = no_fg_cell
+    hi2 = hi1.copy()
+    hi2[p_idx] = 260
+    lo_c = np.zeros(10, dtype=np.int32)
+    lo_c[p_idx] = 120
+    lo_c[s_idx] = 80
+    lo_c[0] = 80
+    lo_c[1] = 60
+    lo_c[2] = 60
+    lo_c[3], lo_c[4] = win_cell
     rows.extend([hi1, hi2, lo_c])
     slot_start = np.array([1, 4, 5, 6, 7, 8, 9, 9, 9], dtype=np.int32)
     slot_count = np.array([3, 1, 1, 1, 1, 1, 3, 3, 3], dtype=np.int32)
@@ -490,9 +614,16 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     fixed = np.zeros(10, dtype=np.int32)
     c_flags = build_color_flags("Rush", "Chill", "Rush")
     inputs = SearchInputs(
-        timed_song=song, curves=curves, color_flags=c_flags, item_stats=item_stats,
-        slot_start=slot_start, slot_count=slot_count, base_fixed_stats_arr=fixed,
-        ftff_shortlist=ftff_shortlist(payload, reach=reachable_ftff_keys(item_stats, slot_start, slot_count, fixed), color_flags=c_flags),
+        timed_song=song,
+        curves=curves,
+        color_flags=c_flags,
+        item_stats=item_stats,
+        slot_start=slot_start,
+        slot_count=slot_count,
+        base_fixed_stats_arr=fixed,
+        ftff_shortlist=ftff_shortlist(
+            payload, reach=reachable_ftff_keys(item_stats, slot_start, slot_count, fixed), color_flags=c_flags
+        ),
     )
     gear_rank = np.arange(item_stats.shape[0], dtype=np.int32)
     mini_sig = np.arange(item_stats.shape[0], dtype=np.int32)
@@ -507,11 +638,18 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
     )
     bf_elig = _eligible_fg_map(all_genomes, bf_res[:, 0], bf_st, bf_fg_rows, gear_rank, mini_sig)
 
-    callbacks = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner)
+    callbacks = ExactCallbacks(
+        seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner
+    )
     exact_base = solve_base_exact(inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks)
     # Prove the counterexample preconditions: Base top-2 has 0 eligible loadouts, and true FG #1 < Base #2!
     elig_in_base_top2 = _eligible_fg_map(
-        exact_base.selection.genomes, exact_base.selection.scores, exact_base.selection.base_stats, bf_fg_rows, gear_rank, mini_sig
+        exact_base.selection.genomes,
+        exact_base.selection.scores,
+        exact_base.selection.base_stats,
+        bf_fg_rows,
+        gear_rank,
+        mini_sig,
     )
     assert len(elig_in_base_top2) == 0
     assert len(bf_elig) == 1
@@ -519,13 +657,24 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path):
 
     pincer = cpu_voronoi_pincer_scanner(curves, payload)
     fg_memo = GemMemo()
-    cpu_fg = lambda bc, fl: score_fg_base_components(
-        base_components=bc, song=song, curves=curves,
-        selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=fg_memo,
-    )
+
+    def cpu_fg(bc, fl):
+        return score_fg_base_components(
+            base_components=bc,
+            song=song,
+            curves=curves,
+            selected_color="Rush",
+            scoring_bundle=bundle,
+            floors=fl,
+            memo=fg_memo,
+        )
+
     exact_fg = solve_fg_exact(
-        inputs, exact_base.selection, (bundle, payload),
-        limit=limit, context=(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg),
+        inputs,
+        exact_base.selection,
+        (bundle, payload),
+        limit=limit,
+        context=_reference_context(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg),
     )
     got_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
@@ -562,8 +711,13 @@ def test_base_stream_size_does_not_restart_the_search():
             return evaluate(rows, floor, submitted)
 
         result = solve_base_exact(
-            inputs, payload, (rank, sig), score, limit=limit,
-            callbacks=ExactCallbacks(seed_and_polish=seed, voronoi_scan=count_scan), stream_chunk=size,
+            inputs,
+            payload,
+            (rank, sig),
+            score,
+            limit=limit,
+            callbacks=ExactCallbacks(seed_and_polish=seed, voronoi_scan=count_scan),
+            stream_chunk=size,
         )
         np.testing.assert_array_equal(result.selection.genomes, expected.genomes)
         np.testing.assert_array_equal(result.selection.results, expected.results)
@@ -577,7 +731,9 @@ def test_base_stream_size_does_not_restart_the_search():
 
 def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monkeypatch):
     """Exercise small streaming batches, floor updates and FG region splits against exhaustive search."""
-    inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=42, mode="precise", n_minis=6, burst_chart=True)
+    inputs, gear_rank, mini_sig = _synthetic_inputs(
+        "Rush", "Chill", seed=42, mode="precise", n_minis=6, burst_chart=True
+    )
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
     evaluate = _cpu_eval_factory(inputs)
     limit = 15
@@ -589,10 +745,17 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monk
     all_genomes = _all_legal_genomes(inputs)
     bf_res, bf_st = evaluate(all_genomes, 0, None)
     bf_sel = select_top_effective(all_genomes, bf_res, bf_st, gear_rank, mini_sig, limit)
-    bf_base_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(bf_sel.genomes.tolist(), bf_sel.scores.tolist(), strict=True)}
+    bf_base_by_eff = {
+        _eff_key(g, gear_rank, mini_sig): int(sc)
+        for g, sc in zip(bf_sel.genomes.tolist(), bf_sel.scores.tolist(), strict=True)
+    }
     bf_fg_rows = score_fg_base_components(
-        base_components=bf_st, song=inputs.timed_song, curves=inputs.curves,
-        selected_color="Rush", scoring_bundle=bundle, memo=GemMemo(),
+        base_components=bf_st,
+        song=inputs.timed_song,
+        curves=inputs.curves,
+        selected_color="Rush",
+        scoring_bundle=bundle,
+        memo=GemMemo(),
     )
     bf_fg_elig = _eligible_fg_map(all_genomes, bf_res[:, 0], bf_st, bf_fg_rows, gear_rank, mini_sig)
     assert len(bf_fg_elig) > 0
@@ -607,24 +770,41 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monk
             exact_scans.append((params[0], timing))
         return scan(timeline, surfaces, prices, box, params, spans)
 
-    callbacks = ExactCallbacks(seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner)
+    callbacks = ExactCallbacks(
+        seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner
+    )
 
     exact_base = solve_base_exact(
         inputs, payload, (gear_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks, stream_chunk=16
     )
-    got_base_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(exact_base.selection.genomes.tolist(), exact_base.selection.scores.tolist(), strict=True)}
+    got_base_by_eff = {
+        _eff_key(g, gear_rank, mini_sig): int(sc)
+        for g, sc in zip(exact_base.selection.genomes.tolist(), exact_base.selection.scores.tolist(), strict=True)
+    }
     _assert_ranked_leaderboard_matches(got_base_by_eff, bf_base_by_eff, limit)
 
     fg_memo = GemMemo()
-    cpu_fg = lambda bc, fl: score_fg_base_components(
-        base_components=bc, song=inputs.timed_song, curves=inputs.curves,
-        selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=fg_memo,
-    )
+
+    def cpu_fg(bc, fl):
+        return score_fg_base_components(
+            base_components=bc,
+            song=inputs.timed_song,
+            curves=inputs.curves,
+            selected_color="Rush",
+            scoring_bundle=bundle,
+            floors=fl,
+            memo=fg_memo,
+        )
+
     # A small buffer must not force another Pincer pass once exact timing cells are available.
-    monkeypatch.setattr("gear_optimizer.solver.exact_bnb._PROBE_CHUNK", 3)
+    monkeypatch.setattr("gear_optimizer.solver.exact_regions._PROBE_CHUNK", 3)
     exact_fg = solve_fg_exact(
-        inputs, exact_base.selection, (bundle, payload),
-        limit=limit, context=(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg), stream_chunk=16,
+        inputs,
+        exact_base.selection,
+        (bundle, payload),
+        limit=limit,
+        context=_reference_context(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg),
+        stream_chunk=16,
     )
     got_fg_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_fg_elig, bf_fg_elig, limit)
@@ -639,10 +819,13 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monk
 def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path, n_minis):
     """End-to-end production GPU parity: runs solve_base_exact and solve_fg_exact through the real GPU callbacks
     (`eval_genomes`, `eval_seed_and_polish`, `voronoi_scan`, `voronoi_pincer_scan`, `eval_fg_batch`) vs brute force."""
-    from gear_optimizer.gpu.fg_scoring import eval_fg_batch, extract_fg_pincer_gpu
+    from gear_optimizer.gpu.fg_scoring import eval_fg_batch
+    from gear_optimizer.gpu.fg_extract import extract_fg_pincer_gpu
     from gear_optimizer.gpu.exact_search import eval_genomes, eval_seed_and_polish, voronoi_pincer_scan, voronoi_scan
 
-    inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=1337, mode="precise", n_minis=n_minis, burst_chart=True)
+    inputs, gear_rank, mini_sig = _synthetic_inputs(
+        "Rush", "Chill", seed=1337, mode="precise", n_minis=n_minis, burst_chart=True
+    )
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
     cpu_eval = _cpu_eval_factory(inputs)
     limit = 10
@@ -654,42 +837,77 @@ def test_gpu_exact_bnb_and_fg_match_bruteforce_end_to_end(tmp_path, n_minis):
     all_genomes = _all_legal_genomes(inputs)
     bf_res, bf_st = cpu_eval(all_genomes, 0, None)
     bf_sel = select_top_effective(all_genomes, bf_res, bf_st, gear_rank, mini_sig, limit)
-    bf_base_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(bf_sel.genomes.tolist(), bf_sel.scores.tolist(), strict=True)}
+    bf_base_by_eff = {
+        _eff_key(g, gear_rank, mini_sig): int(sc)
+        for g, sc in zip(bf_sel.genomes.tolist(), bf_sel.scores.tolist(), strict=True)
+    }
     bf_fg_rows = score_fg_base_components(
-        base_components=bf_st, song=inputs.timed_song, curves=inputs.curves,
-        selected_color="Rush", scoring_bundle=bundle, memo=GemMemo(),
+        base_components=bf_st,
+        song=inputs.timed_song,
+        curves=inputs.curves,
+        selected_color="Rush",
+        scoring_bundle=bundle,
+        memo=GemMemo(),
     )
     bf_fg_elig = _eligible_fg_map(all_genomes, bf_res[:, 0], bf_st, bf_fg_rows, gear_rank, mini_sig)
     assert len(bf_fg_elig) > 0
 
-    never_abort = lambda: False
-    gpu_eval = lambda genomes, min_floor, on_sub: eval_genomes(inputs, genomes, never_abort, min_floor=min_floor, on_submitted=on_sub)
-    gpu_seed = lambda centers, on_sub: eval_seed_and_polish(inputs, centers, never_abort, on_submitted=on_sub)
-    gpu_scan = lambda surfaces, relief, vertices, box, params: voronoi_scan(surfaces, relief, vertices, box, params, never_abort)
-    gpu_pincer = lambda tl_ctx, surfaces, dual_tables, box, params, spans: voronoi_pincer_scan(tl_ctx, surfaces, dual_tables, box, params, never_abort, spans)
+    def never_abort():
+        return False
+
+    def gpu_eval(genomes, min_floor, on_sub):
+        return eval_genomes(inputs, genomes, never_abort, min_floor=min_floor, on_submitted=on_sub)
+
+    def gpu_seed(centers, on_sub):
+        return eval_seed_and_polish(inputs, centers, never_abort, on_submitted=on_sub)
+
+    def gpu_scan(surfaces, relief, vertices, box, params):
+        return voronoi_scan(surfaces, relief, vertices, box, params, never_abort)
+
+    def gpu_pincer(request):
+        return voronoi_pincer_scan(request, never_abort)
 
     exact_base = solve_base_exact(
-        inputs, payload, (gear_rank, mini_sig), gpu_eval, limit=limit,
+        inputs,
+        payload,
+        (gear_rank, mini_sig),
+        gpu_eval,
+        limit=limit,
         callbacks=ExactCallbacks(seed_and_polish=gpu_seed, voronoi_scan=gpu_scan),
     )
-    got_base_by_eff = {_eff_key(g, gear_rank, mini_sig): int(sc) for g, sc in zip(exact_base.selection.genomes.tolist(), exact_base.selection.scores.tolist(), strict=True)}
+    got_base_by_eff = {
+        _eff_key(g, gear_rank, mini_sig): int(sc)
+        for g, sc in zip(exact_base.selection.genomes.tolist(), exact_base.selection.scores.tolist(), strict=True)
+    }
     _assert_ranked_leaderboard_matches(got_base_by_eff, bf_base_by_eff, limit)
 
-    gpu_fg = lambda bc, fl: eval_fg_batch(bc, inputs.timed_song, "Rush", bundle, floors=fl, abort_requested=never_abort)
-    gpu_extract = lambda fr, sl, nt, bx, dp, fp: extract_fg_pincer_gpu(fr, sl, nt, bx, dp, fp, never_abort)
+    def gpu_fg(bc, fl):
+        return eval_fg_batch(bc, inputs.timed_song, "Rush", bundle, floors=fl, abort_requested=never_abort)
+
+    def gpu_extract(request):
+        return extract_fg_pincer_gpu(request, never_abort)
+
+    from gear_optimizer.gpu.exact_search import eval_base_then_fg
+
+    def gpu_bulk(rows, floor):
+        return eval_base_then_fg(inputs, rows, bundle, floor, never_abort)
+
     exact_fg = solve_fg_exact(
-        inputs, exact_base.selection, (bundle, payload),
-        limit=limit, context=(exact_base.dual, gpu_pincer, gpu_extract, gpu_eval, gpu_fg),
+        inputs,
+        exact_base.selection,
+        (bundle, payload),
+        limit=limit,
+        context=FgSearchContext(exact_base.dual, gpu_pincer, gpu_extract, gpu_eval, gpu_fg, gpu_bulk),
     )
     got_fg_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_fg_elig, bf_fg_elig, limit)
 
 
 def test_fg_unsorted_gear_rank_across_slots_matches_bruteforce(tmp_path):
-    """Regression: when `gear_rank` is unsorted across slots (e.g. reverse alphabetical gear names across Hat..Shoes),
-    `_eff_keys_batch` must sort `gear_rank[:6]` identically to `_eff_key` so Base top-K eligible loadouts are never
-    double-counted in `elig` and `T_limit` is never artificially inflated."""
-    inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=42, mode="precise", n_minis=5, burst_chart=True)
+    """Unsorted gear ranks must still identify the same eligible loadout in Base and FG."""
+    inputs, gear_rank, mini_sig = _synthetic_inputs(
+        "Rush", "Chill", seed=42, mode="precise", n_minis=5, burst_chart=True
+    )
     # Reverse gear_rank so every valid loadout has strictly descending `gear_rank[g[:6]]`.
     rev_rank = (int(gear_rank.max()) - gear_rank).astype(np.int32)
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
@@ -703,8 +921,12 @@ def test_fg_unsorted_gear_rank_across_slots_matches_bruteforce(tmp_path):
     all_genomes = _all_legal_genomes(inputs)
     bf_res, bf_st = evaluate(all_genomes, 0, None)
     bf_fg_rows = score_fg_base_components(
-        base_components=bf_st, song=inputs.timed_song, curves=inputs.curves,
-        selected_color="Rush", scoring_bundle=bundle, memo=GemMemo(),
+        base_components=bf_st,
+        song=inputs.timed_song,
+        curves=inputs.curves,
+        selected_color="Rush",
+        scoring_bundle=bundle,
+        memo=GemMemo(),
     )
     bf_elig = _eligible_fg_map(all_genomes, bf_res[:, 0], bf_st, bf_fg_rows, rev_rank, mini_sig)
     assert len(bf_elig) >= limit
@@ -715,14 +937,24 @@ def test_fg_unsorted_gear_rank_across_slots_matches_bruteforce(tmp_path):
     )
     exact_base = solve_base_exact(inputs, payload, (rev_rank, mini_sig), evaluate, limit=limit, callbacks=callbacks)
     fg_memo = GemMemo()
-    cpu_fg = lambda bc, fl: score_fg_base_components(
-        base_components=bc, song=inputs.timed_song, curves=inputs.curves,
-        selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=fg_memo,
-    )
+
+    def cpu_fg(bc, fl):
+        return score_fg_base_components(
+            base_components=bc,
+            song=inputs.timed_song,
+            curves=inputs.curves,
+            selected_color="Rush",
+            scoring_bundle=bundle,
+            floors=fl,
+            memo=fg_memo,
+        )
+
     exact_fg = solve_fg_exact(
-        inputs, exact_base.selection, (bundle, payload),
+        inputs,
+        exact_base.selection,
+        (bundle, payload),
         limit=limit,
-        context=(
+        context=_reference_context(
             exact_base.dual,
             cpu_voronoi_pincer_scanner(inputs.curves, payload),
             cpu_fg_pincer_extractor(inputs.curves),
@@ -734,8 +966,31 @@ def test_fg_unsorted_gear_rank_across_slots_matches_bruteforce(tmp_path):
     _assert_ranked_leaderboard_matches(got_elig, bf_elig, limit)
 
 
+def test_signed_vertex_and_dfs_keep_the_first_three_distinct_minis_on_a_tie():
+    from gear_optimizer.solver.exact_dfs import _piece_bounds
+    from gear_optimizer.solver.lagrangian_dual import NO_FIXED_STATS, eval_vertex
+
+    starts = np.array([0, 2, 3, 4, 5, 6, 7, 12], dtype=np.int64)
+    items = np.zeros((12, 7), dtype=np.int64)
+    items[:, 2] = np.arange(len(items))
+    items[7:, 5] = [1, 3, 2, 3, 4]
+    items[7:, 1] = [0, 2, 0, 2, 4]  # Weighted worths 2, 4, 4, 4, 4.
+    gems = np.zeros((7, 7), dtype=np.int64)
+    gems[:, 1] = 1  # Every gem has negative worth. None should contribute.
+    prices = np.array([0.0, -1.0, 0.0, 0.0, 0.0])
+    used, winners = np.empty(5), np.empty(9, dtype=np.int64)
+    value = eval_vertex((items, starts, gems, NO_FIXED_STATS), np.array([4., 4.]), (0, 1), prices, used, winners, True)
+    assert value == 16
+    np.testing.assert_array_equal(winners, [0, 2, 3, 4, 5, 6, 8, 9, 10])
+    np.testing.assert_array_equal(used, items[winners, :5].sum(axis=0))
+    _, _, best, indices = _piece_bounds(items, starts, prices[None, :])
+    np.testing.assert_array_equal(best[0], [4, 4, 4])
+    np.testing.assert_array_equal(indices[0], [8, 9, 10])
+
+
 def test_reduced_dual_pools_preserve_exact_caps():
-    from gear_optimizer.solver.exact_dual import _eval_10p_caps_batch, _eval_vertex, _reduce_dual_space
+    from gear_optimizer.solver.exact_dual import _eval_10p_caps_batch, _reduce_dual_space
+    from gear_optimizer.solver.lagrangian_dual import eval_vertex
 
     rng = np.random.default_rng(819)
     slot = rng.integers(-20, 50, (14, 6))
@@ -756,8 +1011,8 @@ def test_reduced_dual_pools_preserve_exact_caps():
     pp_box = (0, 160)
     used, win = np.empty(5), np.empty(9, dtype=np.int64)
     for prices in np.vstack((np.zeros(5), np.eye(5), rng.uniform(0, 8, (32, 5)))):
-        want = _eval_vertex(full, points, pp_box, prices, used, win)
-        got = _eval_vertex(nn.space, points, pp_box, prices, used, win)
+        want = eval_vertex(full, points, pp_box, prices, used, win)
+        got = eval_vertex(nn.space, points, pp_box, prices, used, win)
         assert np.float64(got).tobytes() == np.float64(want).tobytes()
     lams = np.vstack((np.zeros(5), rng.uniform(-8, 8, (32, 5))))
     mus = np.vstack((np.zeros(5), rng.uniform(0, 3, (32, 5))))
@@ -767,7 +1022,7 @@ def test_reduced_dual_pools_preserve_exact_caps():
 
 
 def test_piece_compaction_respects_every_vertex_and_distinct_minis():
-    from gear_optimizer.solver.exact_bnb import _piece_bounds, _prep_piece_tables
+    from gear_optimizer.solver.exact_dfs import _piece_bounds, _prep_piece_tables
 
     starts = np.array([0, 2, 3, 4, 5, 6, 7, 12], dtype=np.int64)
     ids = np.arange(starts[-1], dtype=np.int32)
@@ -787,7 +1042,7 @@ def test_piece_compaction_respects_every_vertex_and_distinct_minis():
 
 @pytest.mark.parametrize("ft_penalty", [0, -5])
 def test_piece_timing_bounds_match_distinct_mini_and_gear_completions(ft_penalty):
-    from gear_optimizer.solver.exact_bnb import _piece_bounds, _prep_piece_tables
+    from gear_optimizer.solver.exact_dfs import _piece_bounds, _prep_piece_tables
 
     # The only mini with FT displaces one of the three highest FF minis.
     starts = np.array([0, 1, 2, 3, 4, 5, 7, 12], dtype=np.int64)
@@ -815,10 +1070,13 @@ def test_piece_timing_bounds_match_distinct_mini_and_gear_completions(ft_penalty
 def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
     from types import SimpleNamespace
 
-    from gear_optimizer.solver.exact_bnb import _genomes_base_stats7, _score_and_record_fg
+    from gear_optimizer.solver.exact_fg_scoring import _genomes_base_stats7, _score_and_record_fg
 
     inputs, gear_rank, mini_sig = _synthetic_inputs(
-        "Rush", "Flow", gear_counts=(3, 1, 1, 1, 1, 1), n_minis=3,
+        "Rush",
+        "Flow",
+        gear_counts=(3, 1, 1, 1, 1, 1),
+        n_minis=3,
     )
     genomes = _all_legal_genomes(inputs)
     stats = _genomes_base_stats7(genomes, inputs)
@@ -847,7 +1105,15 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
             return found
 
         state = ({}, {}, set(), {}, [0.0])
-        _score_and_record_fg(genomes, (evaluate_batch, evaluate_fg), (gear_rank, mini_sig), state, board_floor, 1, inputs)
+        _score_and_record_fg(
+            genomes,
+            _reference_context(None, None, None, evaluate_batch, evaluate_fg),
+            (gear_rank, mini_sig),
+            state,
+            board_floor,
+            1,
+            inputs,
+        )
         assert len(state[2]) == len(genomes)
         assert len(state[0]) == 1
         score, key, genome, result, b_st = next(iter(state[0].values()))
@@ -863,22 +1129,31 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor():
 
 
 def test_pincer_frontier_preserves_crossings_ties_and_distinct_timing_cells():
-    from gear_optimizer.solver.exact_bnb import _pincer_frontier
+    from gear_optimizer.solver.exact_regions import _pincer_frontier
 
     curves = stat_curves().f64
     combo, fever = curves["Combo Multiplier"], curves["Fever Multiplier"]
     # Two rows can be popped by the third. The fourth trades score for lower Great loss,
     # the fifth crosses it inside the box and the final row belongs to a separate cell.
-    eff = np.array([
-        [0, 0, 0, 8], [0, 0, 0, 9], [0, 0, 0, 10], [0, 0, 0, 9],
-        [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 1],
-    ], dtype=np.float32)
+    eff = np.array(
+        [
+            [0, 0, 0, 8],
+            [0, 0, 0, 9],
+            [0, 0, 0, 10],
+            [0, 0, 0, 9],
+            [1, 0, 0, 0],
+            [1, 0, 0, 0],
+            [0, 0, 0, 1],
+        ],
+        dtype=np.float32,
+    )
     great = np.zeros_like(eff)
     great[:, 3] = [2, 3, 2, 1, 1, 1, 5]
     mm = np.array([[40, 40, 50, 50]] * 6 + [[40, 40, 51, 51]], dtype=np.int32)
     keep = _pincer_frontier(eff, great, mm, combo, fever, (0, 160, 0, 160), 0.0, 150.0)
     np.testing.assert_array_equal(keep, [2, 3, 4, 6])
     for i in set(range(len(mm))) - set(keep):
+
         def bounds(row):
             a, b, c, d = row
             return (a * combo[:, None] + c) * fever + b * combo[:, None] + d
@@ -892,7 +1167,7 @@ def test_pincer_frontier_preserves_crossings_ties_and_distinct_timing_cells():
 
 
 def test_pincer_tradeoff_depends_on_floor_and_largest_child_cost():
-    from gear_optimizer.solver.exact_bnb import _pincer_frontier
+    from gear_optimizer.solver.exact_regions import _pincer_frontier
 
     curves = stat_curves().f64
     combo, fever = curves["Combo Multiplier"], curves["Fever Multiplier"]
@@ -914,7 +1189,8 @@ def test_pincer_tradeoff_depends_on_floor_and_largest_child_cost():
 
 @pytest.mark.parametrize("is_fg", [False, True])
 def test_piece_resume_one_row_matches_exhaustive_signed_stats(is_fg):
-    from gear_optimizer.solver.exact_bnb import _NO_TIMING, _SUB_BINS, _walk_pieces
+    from gear_optimizer.solver.exact_bnb import _NO_TIMING, _SUB_BINS
+    from gear_optimizer.solver.exact_dfs import _walk_pieces
 
     starts = np.array([0, 2, 3, 4, 5, 6, 8, 13], dtype=np.int64)
     ids = np.arange(starts[-1], dtype=np.int32)
@@ -925,11 +1201,17 @@ def test_piece_resume_one_row_matches_exhaustive_signed_stats(is_fg):
     prices = np.zeros((1, 5))
     cap = np.array([[160, 5, 160, 160, 160]], dtype=np.int32)
     pre = np.array([[10, 10] if is_fg else [0, 0]], dtype=np.int32)
-    sub = np.full((_SUB_BINS, 1), -1.e18)
+    sub = np.full((_SUB_BINS, 1), -1.0e18)
     sub[0] = 0.0
     pieces = (
-        np.zeros((1, 1)), cap, pre, sub, np.repeat(cap, _SUB_BINS, axis=0),
-        np.zeros((_SUB_BINS, 4), dtype=np.int32), np.repeat(pre, _SUB_BINS, axis=0), _NO_TIMING,
+        np.zeros((1, 1)),
+        cap,
+        pre,
+        sub,
+        np.repeat(cap, _SUB_BINS, axis=0),
+        np.zeros((_SUB_BINS, 4), dtype=np.int32),
+        np.repeat(pre, _SUB_BINS, axis=0),
+        _NO_TIMING,
     )
     expected = []
     for first, last, minis in product(range(2), (6, 7), combinations(range(8, 13), 3)):
@@ -949,7 +1231,8 @@ def test_piece_resume_one_row_matches_exhaustive_signed_stats(is_fg):
     full, complete = _walk_pieces(*args, len(expected))
     assert complete
     np.testing.assert_array_equal(prefix, full[:1])
-    _walk_pieces(*args, 1, collect)
+    remaining, complete = _walk_pieces(*args, 1, collect)
+    assert complete and remaining.shape == (0, 9)
     assert len(expected) > 1
     assert sorted(rows) == sorted(expected)
     assert sorted(map(tuple, full.tolist())) == sorted(expected)
@@ -965,23 +1248,24 @@ def _one_fg_piece(slack):
     space = np.zeros((12, 6), dtype=np.int64), starts, np.zeros((6, 6), dtype=np.int64), np.zeros(6, dtype=np.int64)
     caps = np.full((_SUB_BINS, 5), 160, dtype=np.int32)
     pre = np.zeros((_SUB_BINS, 2), dtype=np.int32)
-    sub = np.full((_SUB_BINS, 1), -1.e18)
+    sub = np.full((_SUB_BINS, 1), -1.0e18)
     sub[0] = slack
     cells = np.array([[0, 0, 0, 0, 0, 0, 160, 160]], dtype=np.int32)
     bins = sub, caps, np.zeros((_SUB_BINS, 4), dtype=np.int32), pre, cells
-    scan = sub[:1].copy(), None, None, None, caps[:1], pre[:1], None, None, bins
+    scan = PincerScanResult(sub[:1].copy(), None, None, None, caps[:1], pre[:1], None, None, bins)
     return SimpleNamespace(space=space, orig_ids=ids, mini_sig=ids), np.zeros((1, 5)), scan
 
 
 def test_wide_fg_seed_leaves_proof_bounds_intact_on_overflow(monkeypatch):
-    from gear_optimizer.solver.exact_bnb import _fg_dual_seed_chunk, _pincer_pieces, _walk_pieces
+    from gear_optimizer.solver.exact_regions import _fg_dual_seed_chunk, _pincer_pieces
+    from gear_optimizer.solver.exact_dfs import _walk_pieces
 
     dual, prices, scan = _one_fg_piece(300.0)
     bounds = _pincer_pieces(scan)
     # The seed band admits losses up to 100. The proof still has to consider all four.
     dual.space[0][:4, 5] = [300, 200, 100, 0]
     np.testing.assert_array_equal(_fg_dual_seed_chunk(dual, prices, bounds)[:, 0], [0, 1])
-    monkeypatch.setattr("gear_optimizer.solver.exact_bnb._FG_SEED_CHUNK", 1)
+    monkeypatch.setattr("gear_optimizer.solver.exact_regions._FG_SEED_CHUNK", 1)
     assert len(_fg_dual_seed_chunk(dual, prices, bounds)) == 0
     args = dual.space, (dual.orig_ids, dual.mini_sig), prices, bounds, True
     rows, done = _walk_pieces(*args, 4)
@@ -990,24 +1274,24 @@ def test_wide_fg_seed_leaves_proof_bounds_intact_on_overflow(monkeypatch):
 
 
 def test_fg_stream_only_charges_threshold_growth_above_slab():
-    from gear_optimizer.solver.exact_bnb import _pincer_pieces, _stream_fg_pieces
+    from gear_optimizer.solver.exact_regions import _pincer_pieces, _stream_fg_pieces
 
     dual, prices, scan = _one_fg_piece(2.0)
     board = [0.0]
-    updates = iter((90.0, 101.0, 103.0))
+    updates = iter((90.0, 101.0, 103.0, 103.0))
 
     def score(rows):
         assert len(rows) == 1
         board.append(next(updates))
 
-    # Raising the board to 90 costs no slack, then 101 costs one. Only 103 excludes the fourth row.
+    # Raising the board to 90 costs no slack, then 101 costs one. The fourth row is already in flight when 103 excludes the remaining rows.
     args = dual.space, (dual.orig_ids, dual.mini_sig), prices, _pincer_pieces(scan), True
     _stream_fg_pieces(args, 1, lambda: max(100.0, board[-1]), score, 1.0)
-    assert board == [0.0, 90.0, 101.0, 103.0]
+    assert board == [0.0, 90.0, 101.0, 103.0, 103.0]
 
 
 def test_fg_refill_requires_proof_through_the_doubled_cutoff_and_keeps_ties():
-    from gear_optimizer.solver.exact_bnb import _rank_fg
+    from gear_optimizer.solver.exact_fg_scoring import _rank_fg
 
     # The first row is already on the Base board. The two remaining ties span rank four.
     scores = (110, 80, 90, 70, 100, 70, 60)
@@ -1028,14 +1312,17 @@ def test_fg_refill_requires_proof_through_the_doubled_cutoff_and_keeps_ties():
 
 def test_reverse_timing_grid_preserves_every_gem_reachable_cell():
     from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER
-    from gear_optimizer.solver.exact_bnb import _timing_grid, _timing_ok
+    from gear_optimizer.solver.exact_dfs import _timing_grid, _timing_ok
 
     # Admit all the raw pairs below, including negative inputs that can saturate at 160.
-    cells = np.array([
-        [0, 4, -10, -10, 0, 0, 10, 10],
-        [4, 4, -10, -10, 0, 0, 8, 8],
-        [160, 160, -10, -10, 0, 0, 160, 160],
-    ], dtype=np.int32)
+    cells = np.array(
+        [
+            [0, 4, -10, -10, 0, 0, 10, 10],
+            [4, 4, -10, -10, 0, 0, 8, 8],
+            [160, 160, -10, -10, 0, 0, 160, 160],
+        ],
+        dtype=np.int32,
+    )
     grid = _timing_grid(cells)
     raw = (-10, -3, -2, -1, 0, 1, 2, 4, 10, 22, 25, 157, 158, 159, 160, 200)
     costs = {}
@@ -1053,7 +1340,7 @@ def test_reverse_timing_grid_preserves_every_gem_reachable_cell():
 
 
 def test_timing_grid_requires_both_pre_gem_floors_on_the_same_cell():
-    from gear_optimizer.solver.exact_bnb import _timing_grid, _timing_ok
+    from gear_optimizer.solver.exact_dfs import _timing_grid, _timing_ok
 
     cells = np.array([[10, 13, 7, 1, 0, 0, 5, 5], [13, 10, 1, 7, 0, 0, 8, 8]], dtype=np.int32)
     grid = _timing_grid(cells)
@@ -1064,12 +1351,13 @@ def test_timing_grid_requires_both_pre_gem_floors_on_the_same_cell():
 
 
 def test_fg_probe_charges_timing_rejects_but_stream_still_finds_late_winner():
-    from gear_optimizer.solver.exact_bnb import _pincer_pieces, _walk_pieces
+    from gear_optimizer.solver.exact_regions import _pincer_pieces
+    from gear_optimizer.solver.exact_dfs import _walk_pieces
 
     dual, prices, scan = _one_fg_piece(10.0)
     dual.space[0][:4, 5] = [4, 3, 2, 1]
     dual.space[0][3, 3:5] = [1, 1]
-    scan[8][4][0, :2] = [4, 4]
+    scan.subboxes[4][0, :2] = [4, 4]
     args = dual.space, (dual.orig_ids, dual.mini_sig), prices, _pincer_pieces(scan), True
     # The first two raw rows cannot reach (4, 4) by adding multiples of three.
     prefix, done = _walk_pieces(*args, 2, raw_limit=2)
@@ -1084,3 +1372,36 @@ def test_fg_probe_charges_timing_rejects_but_stream_still_finds_late_winner():
 
     _walk_pieces(*args, 1, collect)
     assert winners == [3]
+
+
+def _reference_context(dual, pincer, extract, evaluate, evaluate_fg):
+    """Adapt the independent reference implementations to the typed GPU contract."""
+
+    def scan(r):
+        d = r.dual
+        tables = d.lams, d.mus, d.element_caps, d.free_caps, d.element_cost, d.free_cost
+        params = (
+            r.threshold,
+            r.c_pp,
+            r.margin,
+            r.min_ft,
+            r.min_ff,
+            r.w_ov_m_ff,
+            r.w_ov_m_ft,
+            r.do_sub,
+            r.want_alive,
+            r.stride,
+            r.do_timing,
+        )
+        return PincerScanResult(*pincer((r.key, r.payload), r.surfaces, tables, r.box, params, r.row_spans))
+
+    def extract_reference(r):
+        return extract(
+            (r.bundle, (r.key, r.payload)), r.shortlist, r.notes, (*r.cmfm, *r.ftff), r.dual, (r.threshold, r.c_pp)
+        )
+
+    def bulk(rows, floor):
+        base, stats = evaluate(rows, 0, None)
+        return base, stats, evaluate_fg(stats, np.maximum(floor, base[:, 0] + 1))
+
+    return FgSearchContext(dual, scan, extract_reference, evaluate, evaluate_fg, bulk)

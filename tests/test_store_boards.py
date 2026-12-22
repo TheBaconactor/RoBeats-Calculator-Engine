@@ -39,18 +39,18 @@ def test_a_higher_score_replaces_the_meta_result_and_keeps_its_entry():
     assert got.meta_trace == result("a", 120).meta_trace
 
 
-def test_a_lower_score_only_refreshes_the_meta_result():
+def test_a_lower_score_preserves_the_meta_timestamp():
     stored = meta_row("a", 100, seq=3)
     (got,) = merge([stored], [result("a", 90)], now=NOW)
     assert got.loadout.score == 100
-    assert got.loadout.meta == replace(stored.loadout.meta, updated=NOW)
+    assert got.loadout.meta == stored.loadout.meta
 
 
-def test_an_equal_or_higher_fg_score_replaces_the_fg_result():
+def test_unchanged_and_lower_fg_scores_preserve_timestamps():
     (got,) = merge([fg_row("a", 100, 150, seq=4)], [result("a", 100, 150)], now=NOW)
-    assert (got.loadout.fg_score, got.loadout.fg.seq, got.loadout.fg.updated) == (150, 4, NOW)
+    assert (got.loadout.fg_score, got.loadout.fg.seq, got.loadout.fg.updated) == (150, 4, 100)
     (got,) = merge([fg_row("a", 100, 150, seq=4)], [result("a", 100, 140)], now=NOW)
-    assert (got.loadout.fg_score, got.loadout.fg.updated) == (150, NOW)
+    assert (got.loadout.fg_score, got.loadout.fg.updated) == (150, 100)
 
 
 def test_fg_results_compare_with_the_loadouts_single_base_score():

@@ -13,7 +13,13 @@ import numpy as np
 
 from gear_optimizer.core.color_flags import COLOR_FLAG_KEYS
 from gear_optimizer.gamedata import COMBO_RAMP_NOTES
-from gear_optimizer.rules import ELEMENT_GEM_GAIN, MAX_STAT, STAT_GEM_ELEMENT_GAIN, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
+from gear_optimizer.rules import (
+    ELEMENT_GEM_GAIN,
+    MAX_STAT,
+    STAT_GEM_ELEMENT_GAIN,
+    STAT_GEM_GAIN_FEVER,
+    STAT_GEM_GAIN_NORMAL,
+)
 
 from . import fields
 from .runtime import ti
@@ -156,6 +162,14 @@ def search_context(
     budget: ti.i32, stats: ti.types.vector(7, ti.i32), base_init: ti.i32, flags: GpuColorFlags, pool_idx: ti.i32
 ) -> SearchContext:
     """The search of surface pool_idx with `budget` gems, for pre-gem stats and base_init: their 2 x primary + secondary."""
+    return surface_context(budget, stats, base_init, flags, pool_idx, fields.grid_frontier_shape_pool[pool_idx])
+
+
+@ti.func
+def surface_context(
+    budget: ti.i32, stats: ti.types.vector(7, ti.i32), base_init: ti.i32, flags: GpuColorFlags,
+    pool_idx: ti.i32, shape: ti.types.vector(4, ti.f32),
+) -> SearchContext:
     weights = gem_weights(flags)
     allow_pp: ti.i32 = ti.cast((flags.is_p_pp != 0) | (flags.is_s_pp != 0), ti.i32)
     return SearchContext(
@@ -181,8 +195,22 @@ def search_context(
         ),
         delta_pp_vs_ov=weights[0] - weights[3],
         pool_idx=pool_idx,
-        shape=fields.grid_frontier_shape_pool[pool_idx],
+        shape=shape,
     )
+
+
+@ti.func
+def floored_product(base: ti.i32, rough: ti.f32, bits: ti.types.vector(2, ti.u32),
+                    more_bits: ti.types.vector(2, ti.u32), multiply: ti.u32) -> ti.i32:
+    """Use software float64 only when the float32 interval touches an integer."""
+    whole = ti.floor(rough)
+    score = ti.cast(whole, ti.i32)
+    if ti.abs(rough - whole - 0.5) >= 0.5 - (rough * FLOAT32_ERROR):
+        exact = float64_product(float64_of(base), float64_bits(bits))
+        if multiply != ti.u32(0):
+            exact = float64_product(exact, float64_bits(more_bits))
+        score = float64_floor(exact)
+    return score
 
 
 @ti.func
@@ -195,14 +223,7 @@ def _score_note(
     rough: ti.f32 = base_f * fields.note_combo[combo_stat, note]
     if in_fever != ti.u32(0):
         rough *= fm_f
-    whole: ti.f32 = ti.floor(rough)
-    score = ti.cast(whole, ti.i32)
-    if ti.abs(rough - whole - 0.5) >= 0.5 - (rough * FLOAT32_ERROR):
-        exact = float64_product(float64_of(base), float64_bits(fields.note_combo_bits[combo_stat, note]))
-        if in_fever != ti.u32(0):
-            exact = float64_product(exact, float64_bits(fields.fever_bits[fever_stat]))
-        score = float64_floor(exact)
-    return score
+    return floored_product(base, rough, fields.note_combo_bits[combo_stat, note], fields.fever_bits[fever_stat], in_fever)
 
 
 @ti.func

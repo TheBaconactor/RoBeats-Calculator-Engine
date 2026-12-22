@@ -37,47 +37,28 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from gear_optimizer.rules import (
-    ELEMENT_GEM_GAIN,
-    STAT_GEM_ELEMENT_GAIN,
-    STAT_GEM_GAIN_FEVER,
-    STAT_GEM_GAIN_NORMAL,
-)
+from gear_optimizer.data.game_export import load_catalog
+from gear_optimizer.trace.note_graph import force_greats_plan
 from gear_optimizer.chart import load_chart, read_header
 from gear_optimizer.core.time_quantize import quantize_to_int_ms
-from gear_optimizer.gamedata import stat_curves
+from gear_optimizer.gamedata import STATS, perfect_time_of, stat_curves
 from gear_optimizer.settings import paths
 from gear_optimizer.solver.scoring.exact_rescore import score_force_greats_response_surface_exact
-from gear_optimizer.frontier.types import FgResponseSurface
-from gear_optimizer.solver.timing_envelope import time_song
+from gear_optimizer.domain.frontier_types import FgResponseSurface
+from gear_optimizer.domain.timing_envelope import time_song
 from gear_optimizer.core.timing_modes import TIMING_MODES
 from gear_optimizer.store import schema
 from gear_optimizer.store.db import load_boards, load_traces
-from gear_optimizer.store.legacy import fg_details, fg_payload
 from gear_optimizer.store.records import Loadout
 
 
 DIFF_FOLDERS = {"easy": "Easy", "normal": "Normal", "hard": "Hard"}
-VISIBLE_STATS_ORDER = (
-    "Perfect Points",
-    "Combo Multiplier",
-    "Fever Multiplier",
-    "Fever Fill Rate",
-    "Fever Time",
-    "Chill",
-    "Flow",
-    "Rush",
-    "Beat",
-    "Vibe",
-)
 TAIL_NOTE_TYPE = 3
 TAIL_MULT = 2
 PERFECT_LO_MS = -20
 PERFECT_HI_MS = 40
 GREAT_LO_MS = -95
 GREAT_HI_MS = 190
-OKAY_LO_MS = -235
-OKAY_HI_MS = 430
 HIDDEN_COMBO_THRESHOLD_STAT = 0
 HIDDEN_GREAT_POINTS_STAT = 0
 
@@ -99,7 +80,7 @@ def parse_song_arg(arg: str) -> tuple[str, str]:
 
 
 def resolve_chart(name_q: str, difficulty: str) -> tuple[str, Path]:
-    diff_dir = REPO / "Data" / difficulty
+    diff_dir = paths().chart_dir(difficulty)
     if not diff_dir.is_dir():
         _fail(f"missing chart folder: {diff_dir}")
     q = name_q.lower()
@@ -143,12 +124,6 @@ def run_solve(song_name: str, difficulty: str, db_path: Path, repeats: int, idx:
         tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-25:])
         _fail(f"solve failed for {song_name!r} (exit {proc.returncode}); log tail:\n{tail}")
     log_path.unlink(missing_ok=True)
-
-
-def response_surface_from_payload(raw: list[int]) -> FgResponseSurface:
-    if not isinstance(raw, list) or len(raw) != 11:
-        raise ValueError("FG row response_surface must be an 11-field list")
-    return FgResponseSurface(*[int(v) for v in raw])
 
 
 def bits_for_head(mask: np.ndarray, head_len: int) -> list[int]:
@@ -201,8 +176,8 @@ def fever_great_masks_from_trace(
         great[forced_start : forced_start + forced_prefix] = True
         if str(sec.get("activation_judgment") or "") == "late_great":
             great[activation_index] = True
-        early_start = int(sec.get("early_great_start", -1) or -1)
-        early_end = int(sec.get("early_great_end", -1) or -1)
+        early_start = int(sec.get("early_great_start", -1))
+        early_end = int(sec.get("early_great_end", -1))
         if early_start >= 0:
             if early_end <= early_start or early_end > total_notes:
                 raise ValueError("FG trace contains an invalid early-Great tail interval")
@@ -225,34 +200,6 @@ def fever_great_masks_from_trace(
             f"trace-derived body counts {body_counts} do not match persisted response_surface {surface_counts}"
         )
     return fever, great
-
-
-def reconstruct_visible_stats(force_details: dict[str, object], details: dict[str, object]) -> dict[str, int]:
-    """Return the FG row's visible (gem-applied) stats.
-
-    Current schema: `force_details.BaseStats` IS the post-gem visible stats row
-    (the persisted GemCounts/FT/FF allocation is already included in it), and
-    `details.st` packs the same row in VISIBLE_STATS_ORDER. The two are
-    persisted independently, so equality is a real integrity check. The former
-    pre-gem reconstruction (re-adding gem scales on top of BaseStats) predates
-    post-gem persistence and double-counted every gem on current rows.
-    """
-    base_stats = force_details.get("BaseStats")
-    gem_counts = force_details.get("GemCounts")
-    if not isinstance(base_stats, dict):
-        raise ValueError("FG row force_details_json requires BaseStats")
-    if not isinstance(gem_counts, dict):
-        raise ValueError("FG row force_details_json requires GemCounts")
-
-    stats = {key: int(base_stats.get(key, 0) or 0) for key in VISIBLE_STATS_ORDER}
-
-    packed = details.get("st")
-    if isinstance(packed, list) and len(packed) == len(VISIBLE_STATS_ORDER):
-        packed_stats = [int(v) for v in packed]
-        visible_stats = [int(stats[key]) for key in VISIBLE_STATS_ORDER]
-        if packed_stats != visible_stats:
-            raise ValueError(f"visible stats mismatch: details.st={packed_stats} force_details.BaseStats={visible_stats}")
-    return stats
 
 
 @dataclass(frozen=True)
@@ -400,6 +347,7 @@ def measured_legality_checks(
     fever_mask: np.ndarray,
     great_mask: np.ndarray,
     chart_ms: np.ndarray,
+    scheduled_ms: np.ndarray,
     note_types: np.ndarray,
 ) -> dict[str, int]:
     perfect_floor_ms, great_floor_ms = floor_envelopes_ms(chart_ms, note_types)
@@ -435,19 +383,24 @@ def measured_legality_checks(
                 f"activation {activation_index} hit_ms {hit_ms:.3f} is outside the persisted witness interval [{lower:.3f}, {upper:.3f}]"
             )
 
-        early_start = int(sec.get("early_great_start", -1) or -1)
-        early_end = int(sec.get("early_great_end", -1) or -1)
-        fever_end_ms = int(sec.get("fever_window_end_ms", 0) or 0)
+        early_start = int(sec.get("early_great_start", -1))
+        early_end = int(sec.get("early_great_end", -1))
         if early_start >= 0:
+            # The stored midpoint is a seed. The scheduler moves the activation
+            # within its legal window to fit the selected early Greats.
+            activation_ms = float(scheduled_ms[activation_index])
+            if not lower <= activation_ms <= upper:
+                raise ValueError(f"scheduled activation {activation_index} falls outside its witness interval")
+            fever_end_ms = activation_ms + float(sec["fever_duration_ms"])
             if early_end <= early_start:
                 raise ValueError("invalid early-Great tail interval")
             for idx in range(early_start, early_end):
                 early_tail_notes += 1
                 if not bool(fever_mask[idx]) or not bool(great_mask[idx]):
                     raise ValueError(f"early-Great note {idx} is not marked as Fever+Great")
-                if not (int(great_floor_ms[idx]) < fever_end_ms <= int(perfect_floor_ms[idx])):
+                if not (great_floor_ms[idx] < scheduled_ms[idx] < fever_end_ms <= perfect_floor_ms[idx]):
                     raise ValueError(
-                        f"early-Great note {idx} does not satisfy great_floor < fever_end <= perfect_floor"
+                        f"early-Great note {idx} does not satisfy great_floor < hit < fever_end <= perfect_floor"
                     )
     return {
         "early_tail_notes": int(early_tail_notes),
@@ -456,21 +409,20 @@ def measured_legality_checks(
     }
 
 
-def fetch_best_fg(conn: sqlite3.Connection, mode: str, song_name: str) -> tuple[Loadout, dict, dict]:
-    """The song's top FG board loadout (T5) in `mode` with its FG details and FG payload (version 18 shaped)."""
+def fetch_best_fg(conn: sqlite3.Connection, mode: str, song_name: str) -> tuple[Loadout, dict]:
+    """The top native T5 result and its witness."""
     board = load_boards(conn, mode, song_name, "T5").fg
     if not board:
         raise ValueError(f"no persisted {mode} FG row found for {song_name}")
     best = board[0]
     trace = load_traces(conn, mode, song_name, "T5", [best.loadout_hash])[best.loadout_hash].fg
-    return best, fg_details(best), fg_payload(best, trace)
+    return best, trace
 
 
 def verify_song(conn: sqlite3.Connection, mode: str, song_name: str, chart_path: Path) -> dict[str, object]:
-    best, details, force_details = fetch_best_fg(conn, mode, song_name)
-    fg_meta = force_details.get("ForceGreats")
+    best, fg_meta = fetch_best_fg(conn, mode, song_name)
     if not isinstance(fg_meta, dict):
-        raise ValueError("FG row force_details_json requires a ForceGreats payload")
+        raise ValueError("FG board row has no witness")
     trace = list(fg_meta.get("frontier_trace") or [])
     if not trace:
         raise ValueError("FG row ForceGreats.frontier_trace is empty")
@@ -479,22 +431,28 @@ def verify_song(conn: sqlite3.Connection, mode: str, song_name: str, chart_path:
     chart_ms = quantize_to_int_ms(song.chart.timestamps).astype(np.int32)
     note_types = song.chart.note_types
     total_notes = int(chart_ms.shape[0])
-    surface = response_surface_from_payload(force_details.get("response_surface"))
+    surface = FgResponseSurface(*best.fg.surface)
     fever_mask, great_mask = fever_great_masks_from_trace(trace, total_notes=total_notes, surface=surface)
-    stats = reconstruct_visible_stats(force_details, details)
+    stats = dict(zip(STATS, best.fg.stats, strict=True))
+    plan = force_greats_plan(
+        frontier_trace=trace, total_notes=total_notes, timestamps=song.chart.timestamps,
+        lanes=song.chart.lanes, note_types=note_types, timing_mode=mode,
+        perfect_time=perfect_time_of(best.gear, load_catalog(paths().game_export).gears),
+    )
     measured = measured_legality_checks(
         trace=trace,
         fever_mask=fever_mask,
         great_mask=great_mask,
         chart_ms=chart_ms,
+        scheduled_ms=plan.hit_ms + plan.delta,
         note_types=note_types,
     )
 
     curves = stat_curves()
     source_score = score_from_game_source(
         stats=stats,
-        primary_color=str(details.get("pc") or ""),
-        secondary_color=str(details.get("sc") or ""),
+        primary_color=best.primary,
+        secondary_color=best.secondary,
         fever_mask=fever_mask,
         great_mask=great_mask,
     )

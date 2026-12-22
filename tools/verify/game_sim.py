@@ -842,7 +842,9 @@ def _build_aurora_intended():
     from tools.verify.loadout_oracle_replay import _load_loadout
 
     db = str(ROOT / ".calc" / "aurora_fix.db")
-    fd, song_name, surface_fg, surface_base, primary, secondary, perfect_time = _load_loadout(db, "Aurora", 0)
+    best, trace, perfect_time = _load_loadout(db, "Aurora", 0)
+    song_name, primary, secondary = best.song, best.primary, best.secondary
+    surface_fg, surface_base = best.fg_score, best.score
 
     # chart
     fp = None
@@ -865,7 +867,7 @@ def _build_aurora_intended():
     )
 
     ng = force_greats_note_graph(
-        frontier_trace=fd["ForceGreats"]["frontier_trace"],
+        frontier_trace=trace["frontier_trace"],
         total_notes=n, timestamps=ts, note_types=nt, lanes=lanes, timing_mode="precise", perfect_time=perfect_time,
     )
     intended: list[IntendedNote] = []
@@ -885,21 +887,8 @@ def _build_aurora_intended():
         )
 
     # final base+gem stats -> WebPort statsdict (same mapping loadout_oracle_replay uses)
-    base = fd.get("BaseStats")
-    gc = fd.get("GemCounts") or {}
-    sel = str(fd.get("Selected Element") or "")
-    final = apply_gems(
-        dict(base),
-        gems(
-            pp=gc.get("Perfect Points", 0) or 0,
-            cm=gc.get("Combo Multiplier", 0) or 0,
-            fm=gc.get("Fever Multiplier", 0) or 0,
-            ft=fd.get("FT", 0) or 0,
-            ff=fd.get("FF", 0) or 0,
-            element=element_gem_count(gc),
-        ),
-        sel,
-    )
+    from tools.verify.loadout_oracle_replay import _visible_stats
+    final, _ = _visible_stats(best.fg)
     stat_to_wp = {
         "Perfect Points": "PerfectPoints", "Combo Multiplier": "ComboMultiplier",
         "Fever Multiplier": "FeverMultiplier", "Fever Time": "FeverTime",

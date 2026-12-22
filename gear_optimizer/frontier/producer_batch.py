@@ -6,7 +6,8 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from gear_optimizer.solver.timing_envelope import FRAME_MARGIN_MS
+from gear_optimizer.domain.frontier_types import FgResponseFrontierResult
+from gear_optimizer.domain.timing_envelope import FRAME_MARGIN_MS
 
 from . import producer_kernels as kernels
 from .fill_crossing import late_great_activation_prefix, perfect_crossing_is_region3, perfect_fill_crossing_offset
@@ -20,7 +21,6 @@ from .producer_reducer import (
     threads_for,
 )
 from .producer_scheduler import schedule_groups
-from .types import FgResponseFrontierResult
 
 
 def early_exit_min_fill(perfect_floor_timestamps: np.ndarray, perfect_candidate_timestamps: np.ndarray) -> int:

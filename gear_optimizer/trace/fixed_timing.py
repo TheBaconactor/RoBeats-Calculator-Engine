@@ -12,7 +12,7 @@ from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.solver.fg_scoring import fg_solve_results, required_response_stat_keys
 from gear_optimizer.solver.gem_search import GemMemo
 from gear_optimizer.solver.scoring.exact_rescore import score_base_exact_batch
-from gear_optimizer.solver.timing_envelope import TimedSong
+from gear_optimizer.domain.timing_envelope import TimedSong
 
 from .materialize import FgTraceMaterializationCache, materialize_force_payload_from_response_frontier
 from .reconstruct import UnplayableTrace

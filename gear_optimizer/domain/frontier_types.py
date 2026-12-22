@@ -60,3 +60,20 @@ class SurfacePool:
     head_coeffs: np.ndarray
     head_greats: np.ndarray
 
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineFrontierGridPayload:
+    grid_count_body_fever: np.ndarray
+    grid_count_body_normal: np.ndarray
+    grid_head_len: np.ndarray
+    grid_fever_masks_bits: np.ndarray
+    grid_frontier_count: np.ndarray
+    grid_frontier_offset: np.ndarray
+    grid_frontier_body_fever_pool: np.ndarray
+    grid_frontier_body_normal_pool: np.ndarray
+    grid_frontier_masks_bits_pool: np.ndarray
+    grid_frontier_head_coeffs_pool: np.ndarray
+    grid_gap: np.ndarray
+    grid_fever_activations: np.ndarray
+    frontier_pool_used: int

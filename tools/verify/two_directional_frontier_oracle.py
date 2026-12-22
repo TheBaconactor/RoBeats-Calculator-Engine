@@ -422,7 +422,7 @@ def production_surfaces(
     note_types: list[int] | None = None,
 ) -> set[tuple[int, int]]:
     from gear_optimizer.frontier.producer_batch import build_frontiers, song_arrays
-    from gear_optimizer.solver.timing_envelope import precise_envelopes
+    from gear_optimizer.domain.timing_envelope import precise_envelopes
 
     ts = np.asarray([t / 1000.0 for t in timestamps_ms], dtype=np.float32)
     n = int(ts.shape[0])

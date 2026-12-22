@@ -1,7 +1,7 @@
 """The engine's proof gate: a fixed set of official charts through every surface a player or the website sees, each
 output compared with a base tree's, and the solve's stages priced side by side.
 
-  python tools/verify/gate.py record LABEL               this tree's outputs and costs, in <root>/runs/LABEL
+  python tools/verify/gate.py record LABEL [--check-workers N]   this tree's outputs and costs, in <root>/runs/LABEL
   python tools/verify/gate.py compare BASE LABEL         what differs, what got slower; exit 1 on either
   python tools/verify/gate.py ab BASE_TREE [--rounds N]  records alternating between BASE_TREE and this tree, then compare
 
@@ -209,12 +209,13 @@ def _frontier_outputs(chart_path: Path, mode: str, curves: Any) -> dict[str, str
     return outputs
 
 
-def _graph_outputs(key: str, entry: dict, chart: Any, song: Any, curves: Any) -> dict[str, str]:
+def _graph_outputs(key: str, entry: Any, witness: Any, gears: Any, chart: Any, song: Any, curves: Any) -> dict[str, str]:
     """The entry's note graphs and exact scores, called as the website calls them."""
     from gear_optimizer.core.timing_modes import NON_PRECISE, PRECISE
-    from gear_optimizer.store.fg_payload import require_response_surface
+    from gear_optimizer.domain.frontier_types import FgResponseSurface
+    from gear_optimizer.gamedata import STATS, perfect_time_of
     from gear_optimizer.rules import MAX_STAT
-    from gear_optimizer.solver.fever_timeline import calculate_fever_timeline_indices
+    from gear_optimizer.domain.fever_timeline import calculate_fever_timeline_indices
     from gear_optimizer.trace.note_graph import (
         base_note_graph,
         force_greats_note_graph,
@@ -225,35 +226,36 @@ def _graph_outputs(key: str, entry: dict, chart: Any, song: Any, curves: Any) ->
         score_stats_exact,
         score_stats_fixed_timing_exact,
     )
-    from gear_optimizer.solver.timing_envelope import fever_axes
+    from gear_optimizer.domain.timing_envelope import fever_axes
 
-    details, force, mode, hash_key = entry["details"], entry["force"], song.mode, f"{key}/{entry['loadout_hash']}"
+    mode, hash_key = song.mode, f"{key}/{entry.loadout_hash}"
     timestamps, n = chart.timestamps, chart.total_notes
     arrays = dict(total_notes=n, note_types=chart.note_types, lanes=chart.lanes, timing_mode=mode,
-                  perfect_time=sum(gear.perfect_time for gear in entry["gear"]))
+                  perfect_time=perfect_time_of(entry.gear, gears))
     outputs = {}
-    if "BaseScore" not in details:  # a meta board entry
-        trace = details.get("TimelineFrontier", {}).get("frontier_trace")
+    if entry.on_meta:
+        stats = dict(zip(STATS, entry.meta.stats, strict=True))
+        trace = (witness.meta or {}).get("frontier_trace")
         if trace:
             graph = timeline_frontier_note_graph(frontier_trace=trace, timestamps=timestamps, **arrays)
         else:
             durations, thresholds = fever_axes(chart.total_notes, chart.long_notes, chart.last_note_time, curves)
-            duration = float(durations[min(MAX_STAT, details["Stats"]["Fever Time"])])
-            threshold = int(np.ceil(thresholds[min(MAX_STAT, details["Stats"]["Fever Fill Rate"])]))
+            duration = float(durations[min(MAX_STAT, stats["Fever Time"])])
+            threshold = int(np.ceil(thresholds[min(MAX_STAT, stats["Fever Fill Rate"])]))
             mask = np.zeros(n, dtype=bool)
             calculate_fever_timeline_indices(timestamps, n, threshold, duration, mask)
             graph = base_note_graph(total_notes=n, timestamps=timestamps, is_fever_mask=mask)
         score = score_stats_fixed_timing_exact if mode == NON_PRECISE else score_stats_exact
         outputs[f"graphs/base/{hash_key}"] = digest(graph)
-        outputs[f"scores/base/{hash_key}"] = digest(int(score(details["Stats"], song, curves)))
-    if force is not None:
+        outputs[f"scores/base/{hash_key}"] = digest(int(score(stats, song, curves)))
+    if entry.on_fg:
         fg_timestamps = np.floor(np.asarray(timestamps, dtype=np.float64) * 1000.0 + 0.5) / 1000.0
-        graph = force_greats_note_graph(frontier_trace=force["ForceGreats"]["frontier_trace"], **arrays,
+        graph = force_greats_note_graph(frontier_trace=witness.fg["frontier_trace"], **arrays,
                                         timestamps=fg_timestamps if mode == PRECISE else timestamps)
-        surface = require_response_surface(force)
+        surface = FgResponseSurface(*entry.fg.surface)
         outputs[f"graphs/fg/{hash_key}"] = digest(graph)
         outputs[f"scores/fg/{hash_key}"] = digest(
-            score_force_greats_response_surface_exact(force["BaseStats"], song, curves, surface)
+            score_force_greats_response_surface_exact(dict(zip(STATS, entry.fg.stats, strict=True)), song, curves, surface)
         )
     return outputs
 
@@ -265,16 +267,18 @@ def surfaces(run: Path) -> None:
     from gear_optimizer.core.timing_modes import PRECISE, TIMING_MODES
     from gear_optimizer.data.game_export import load_catalog
     from gear_optimizer.gamedata import stat_curves
-    from gear_optimizer.solver.team_buff_tiers import build_team_buff_tier_db_batches
+    from gear_optimizer.pipeline.team_buff_tiers import build_team_buff_tier_db_batches
     from gear_optimizer.settings import paths
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
-    from gear_optimizer.solver.timing_envelope import time_song
-    from gear_optimizer.store import legacy
+    from gear_optimizer.domain.timing_envelope import time_song
+    from gear_optimizer.store import schema, db
+    from gear_optimizer.store.boards import ranked_rows
+    from gear_optimizer.store.records import leaderboard_payload
+    from contextlib import closing
     from general_meta import run_general_meta
 
     database, curves = paths().database, stat_curves()
     catalog = load_catalog(paths().game_export)
-    gears, minis = catalog.gears, catalog.minis
     outputs: dict[str, str] = {}
     with clock("general-meta"):
         outputs["general-meta"] = digest(run_general_meta(database)["results"])
@@ -289,15 +293,21 @@ def surfaces(run: Path) -> None:
             if mode == PRECISE:
                 build_or_load_timeline_frontier_payload(song, curves)
             with clock("entries"):
-                entries = legacy.read_best_loadouts(database, mode, chart.name, _TIER, gears=gears, minis=minis)
-            outputs[f"entries/{key}"] = digest(entries)
+                with closing(schema.connect(database)) as conn:
+                    boards = db.load_boards(conn, mode, chart.name, _TIER)
+                    entries = boards.meta + [row for row in boards.fg if not row.on_meta]
+                    traces = db.load_traces(conn, mode, chart.name, _TIER, [x.loadout_hash for x in entries])
+                    payload = leaderboard_payload(ranked_rows(db.load_rows(conn, mode, chart.name, _TIER)))
+                    assert [x["loadout_hash"] for x in payload["loadouts"]] == [x.loadout_hash for x in entries]
+            # The complete encoded rows (apart from timestamps) are checked by _rows.
+            outputs[f"entries/{key}"] = digest(([v["loadout_hash"] for v in payload["loadouts"]], payload["traces"]))
             with clock("graphs"):
                 for entry in entries:
-                    outputs |= _graph_outputs(key, entry, chart, song, curves)
+                    outputs |= _graph_outputs(key, entry, traces[entry.loadout_hash], catalog.gears, chart, song, curves)
             for color in dict.fromkeys((chart.primary, chart.secondary)):
                 with clock("tiers"):
                     batches = build_team_buff_tier_db_batches(
-                        entries=entries, song=song, curves=curves, base_team_color_override=chart.primary,
+                        entries=entries, traces=traces, catalog=catalog, song=song, curves=curves, base_team_color_override=chart.primary,
                         target_team_color_override=color,
                     )
                 outputs |= {f"tiers/{key}/{color}/{tier}": digest(rows) for tier, rows in batches.items()}
@@ -328,7 +338,7 @@ def _service_requests(data: Path, excluded_gear: str) -> dict[str, dict]:
 def service(run: Path) -> None:
     """The service's solve(): official charts on the warm worker, a custom pool, and an uploaded chart's cold run."""
     clock = _Clock()
-    from gear_optimizer import robeatsmeta_service
+    from gear_optimizer.service import solves
     from gear_optimizer.data.game_export import load_catalog
     from gear_optimizer.settings import paths
 
@@ -336,16 +346,26 @@ def service(run: Path) -> None:
     outputs = {}
     for name, request in requests.items():
         with clock(f"service {name}"):
-            outputs[f"service/{name}"] = digest(robeatsmeta_service.solve({"jobId": name, **request}))
+            outputs[f"service/{name}"] = digest(solves.solve({"jobId": name, **request}))
     _save(run, "service", outputs, clock)
 
 
-def _rows(database: Path, prefix: str) -> dict[str, str]:
+def _rows(database: Path, prefix: str, *, local_order: bool = False) -> dict[str, str]:
     """Every row of a result database, keyed by its primary key, without the columns that hold write times."""
     conn = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
     outputs = {}
     for table, key_columns in (("songs", 2), ("loadouts", 4)):
-        cursor = conn.execute(f"SELECT * FROM {table}")
+        source = "loadouts_v20" if table == "loadouts" and conn.execute("PRAGMA user_version").fetchone()[0] == 21 else table
+        select = "*"
+        if local_order and table == "loadouts":
+            # Workers finish songs in any order. Preserve every in-song tie break, including NULL membership.
+            names = [col[0] for col in conn.execute(f"SELECT * FROM {source} LIMIT 0").description]
+            select = ", ".join(
+                f"CASE WHEN {col} IS NOT NULL THEN rank() OVER "
+                f"(PARTITION BY timing_mode, song_name, team_buff ORDER BY {col}) END AS {col}"
+                if col in ("meta_seq", "fg_seq") else col for col in names
+            )
+        cursor = conn.execute(f"SELECT {select} FROM {source}")
         columns = [column[0] for column in cursor.description]
         kept = [index for index, column in enumerate(columns) if column not in _TIME_COLUMNS]
         for row in cursor:
@@ -403,7 +423,7 @@ def _listing(directory: Path) -> dict[str, tuple[int, int]]:
             for path in directory.rglob("*") if path.is_file() and path.name != "complete"}
 
 
-def record(label: str, root: Path) -> None:
+def record(label: str, root: Path, check_workers: int | None = None) -> None:
     inputs = _frozen_inputs(root)
     run = root / "runs" / label
     shutil.rmtree(run, ignore_errors=True)
@@ -421,6 +441,21 @@ def record(label: str, root: Path) -> None:
     before = _listing(frontiers) if complete.exists() else None
     cli_s = _execute(run, "cli", [sys.executable, "main.py", "run"], env)
     complete.touch()
+    parallel_s = None
+    if check_workers is not None:
+        if check_workers < 2:
+            raise ValueError("--check-workers needs at least two workers")
+        config = run / "parallel.ini"
+        config.write_text(_CONFIG.replace("Workers = 1", f"Workers = {check_workers}"))
+        parallel = run / "parallel.db"
+        parallel_s = _execute(run, "parallel", [sys.executable, "main.py", "run"], env | {
+            "METAFINDER_CONFIG_PATH": str(config), "EVOLUTION_DB_PATH": str(parallel),
+        })
+        diff = _differing(*(_rows(db, "rows", local_order=True) for db in (run / "result.db", parallel)))
+        if diff:
+            _print_differences(diff)
+            raise SystemExit(f"{check_workers} workers produced different loadouts")
+        print(f"{check_workers} workers matched the single-worker run in {parallel_s:.2f} s", flush=True)
     step("profile", EVOLUTION_DB_PATH=str(run / "profile.db"))
     step("surfaces")
     step("service", EVOLUTION_DB_PATH=str(run / "service.db"))
@@ -436,6 +471,7 @@ def record(label: str, root: Path) -> None:
         "commit": commit.stdout.strip(),
         "cache_versions": cache_versions,
         "cli_s": cli_s,
+        "check_workers": check_workers, "parallel_s": parallel_s,
         "peak_mb": steps["profile"]["peak_mb"],
         "costs": {stage: cost for result in steps.values() for stage, cost in result["costs"].items()},
         "outputs": {**rows, **steps["surfaces"]["outputs"], **steps["service"]["outputs"], **_rows(run / "service.db", "promoted")},
@@ -528,6 +564,8 @@ def main() -> int:
         for argument in arguments:
             command.add_argument(argument)
         command.add_argument("--root", type=Path, default=Path.home() / "engine-gate")
+        if name == "record":
+            command.add_argument("--check-workers", type=int, help="also verify a parallel solve against the single-worker run")
         if name == "ab":
             command.add_argument("--rounds", type=int, default=3)
     steps = {step.__name__: step for step in (versions, profile, surfaces, service)}
@@ -538,7 +576,7 @@ def main() -> int:
         steps[args.command](args.run)
         return 0
     if args.command == "record":
-        record(args.label, args.root)
+        record(args.label, args.root, args.check_workers)
         return 0
     if args.command == "compare":
         return compare(args.base, args.label, args.root)

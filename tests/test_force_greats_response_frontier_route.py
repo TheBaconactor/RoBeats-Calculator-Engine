@@ -16,7 +16,7 @@ from gear_optimizer.solver.base_stats import loadout_totals
 
 
 def _engine_envelopes(timestamps):
-    from gear_optimizer.solver.timing_envelope import precise_envelopes
+    from gear_optimizer.domain.timing_envelope import precise_envelopes
 
     ts = np.asarray(timestamps, dtype=np.float32)
     env = precise_envelopes(ts, np.ones(int(ts.shape[0]), dtype=np.int16))
@@ -84,7 +84,7 @@ def test_ftff_response_position_prune_matches_pair_prune_with_canonical_frontier
         prune_dominated_ftff_response_pairs,
         prune_dominated_ftff_response_positions,
     )
-    from gear_optimizer.frontier.types import FgResponseFrontierResult
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierResult
 
     frontiers = tuple(FgResponseFrontierResult((), 0, 0, 0, 0, 0, 0, 0) for _ in range(4))
     frontier_classes = (0, 0, 1, 2)
@@ -188,7 +188,7 @@ def test_force_payload_trace_cache_reuses_the_validated_trace(monkeypatch):
         materialize_force_payload_from_response_frontier,
     )
     import gear_optimizer.trace.materialize as reducer_mod
-    from gear_optimizer.frontier.types import FgResponseFrontierSolveResult, FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierSolveResult, FgResponseSurface
 
     surface = FgResponseSurface(1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     result = FgResponseFrontierSolveResult(
@@ -253,7 +253,7 @@ def test_force_payload_trace_cache_reuses_the_validated_trace(monkeypatch):
 
 def test_fg_raw_trace_cache_reuses_reconstruction_without_skipping_validation(monkeypatch):
     """A different Perfect Time reuses the cached raw trace without bypassing physical validation."""
-    from gear_optimizer.frontier.types import FgResponseFrontierSolveResult, FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierSolveResult, FgResponseSurface
     from gear_optimizer.trace import materialize as mat_mod
     from gear_optimizer.trace.reconstruct import UnplayableTrace
 
@@ -321,7 +321,7 @@ def test_force_payload_reconstructs_counts_without_state_frontiers(monkeypatch):
         materialize_force_payload_from_response_frontier,
     )
     import gear_optimizer.trace.materialize as reducer_mod
-    from gear_optimizer.frontier.types import FgResponseFrontierSolveResult, FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierSolveResult, FgResponseSurface
 
     surface = FgResponseSurface(1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     result = FgResponseFrontierSolveResult(
@@ -372,7 +372,7 @@ def test_force_payload_emits_compact_trace_from_slim_frontier(monkeypatch):
     import gear_optimizer.trace.materialize as reducer_mod
     from gear_optimizer.frontier.producer_batch import action_table
     from tests.fg_response_frontier_oracles import edge_surface_option_details
-    from gear_optimizer.frontier.types import FgResponseFrontierSolveResult
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierSolveResult
 
     timestamps = np.asarray([0.0, 0.18, 0.41, 0.64, 0.95, 1.21, 1.5], dtype=np.float32)
     perfect_candidates, great_candidates, perfect_floor, great_floor = _engine_envelopes(timestamps)
@@ -419,7 +419,7 @@ def test_force_payload_emits_compact_trace_from_slim_frontier(monkeypatch):
         raw_fever_fill=raw_fever_fill,
         real_fever_time=real_fever_time,
     )
-    from gear_optimizer.solver.timing_envelope import TimedSong
+    from gear_optimizer.domain.timing_envelope import TimedSong
 
     chart = make_chart(timestamps)
     song = TimedSong(
@@ -498,7 +498,7 @@ def test_response_frontier_best_position_prune_matches_sort_reference_randomized
 
 
 def test_response_frontier_ftff_antichain_prunes_only_same_pack_dominance():
-    from gear_optimizer.frontier.types import FgResponseFrontierResult, FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierResult, FgResponseSurface
     from tests.parity.response_ftff_prune import (
         prune_dominated_ftff_response_pairs,
     )
@@ -535,7 +535,7 @@ def test_response_frontier_ftff_antichain_prunes_only_same_pack_dominance():
 
 
 def test_response_frontier_ftff_antichain_matches_naive_dominance():
-    from gear_optimizer.frontier.types import FgResponseFrontierResult, FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierResult, FgResponseSurface
     from tests.parity.response_ftff_prune import (
         prune_dominated_ftff_response_pairs,
         response_pair_dominates,

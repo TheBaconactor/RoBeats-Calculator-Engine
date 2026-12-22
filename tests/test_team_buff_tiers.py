@@ -3,28 +3,25 @@ stubbed here; tools/verify/gate.py compares real batches, and the FG and timing 
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from gear_optimizer.solver import team_buff_tiers as tbt
+from gear_optimizer.pipeline import team_buff_tiers as tbt
 from gear_optimizer.solver.scoring.fever_solver import GemSolve
+from gear_optimizer.store.records import Traces
 from tests.items_support import make_gear, make_song_mini
 from tests.songs_support import make_song
+from tests.store_support import fg_result, loadout, meta_result
 
 
-def _entry(name: str, *, force=None, fg_score=0, **fields) -> dict:
-    return {
-        "loadout_hash": name,
-        "score": 10,
-        "fg_score": fg_score,
-        "gear": [make_gear(f"{name}-gear-{i}", **{"Perfect Points": i}) for i in range(6)],
-        "minis": [make_song_mini(f"{name}-mini-{i}") for i in range(3)],
-        "details": {"Stats": {"Perfect Points": 1}, "TimelineFrontier": {"stale": True}, "st": [1], "gc": [2], "FT": 9},
-        "force": force,
-        **fields,
-    }
+def _entry(name: str, *, force=None, fg_score=500):
+    fg = None if force is None else replace(fg_result(element=force.get("SelectedElement", "Rush")),
+                                            surface=tuple(force.get("response_surface", ())))
+    result = loadout(name, score=10, fg_score=fg_score if fg else None, fg=fg, meta=meta_result(element="Rush"))
+    return replace(result, gear=tuple(f"{name}-gear-{i}" for i in range(6)))
 
 
 def _force(score: int = 500, element: str = "Rush") -> dict:
@@ -76,11 +73,9 @@ def song():
 @pytest.fixture(autouse=True)
 def _item_names(monkeypatch):
     """Each loadout's first gear carries its name through the stat sum, for the stubs."""
-    real = tbt._entry_loadout_items
-
-    def items(entry, chart):
-        first, *rest = real(entry, chart)
-        return [SimpleNamespace(stats={**first.stats, "__name__": entry["loadout_hash"]}, perfect_time=0), *rest]
+    def items(entry, chart, catalog):
+        first = SimpleNamespace(stats={"__name__": entry.loadout_hash}, perfect_time=0)
+        return [first, *(make_gear(name) for name in entry.gear[1:]), *(make_song_mini(str(i)) for i in range(3))]
 
     monkeypatch.setattr(tbt, "_entry_loadout_items", items)
 
@@ -123,7 +118,7 @@ def test_a_tier_without_a_fresh_trace_drops_the_stored_one(monkeypatch, song):
 
 def test_a_both_replay_appends_fg_only_rows_and_zeroes_the_board_a_row_is_not_on(monkeypatch, song):
     _install(monkeypatch, {"a": 30, "b": 20, "c": 10}, {"b": 90, "c": 80})
-    entries = [_entry("a"), _entry("b", force=_force(), fg_score=5, fg_base_score=4), _entry("c", force=_force(), fg_score=6)]
+    entries = [_entry("a"), _entry("b", force=_force(), fg_score=15), _entry("c", force=_force(), fg_score=16)]
 
     rows = tbt.build_team_buff_tier_db_batches(entries=entries, song=song, curves=None, limit=2, tiers=("T1",))["T1"]
 
@@ -131,7 +126,7 @@ def test_a_both_replay_appends_fg_only_rows_and_zeroes_the_board_a_row_is_not_on
     a, b, c = rows
     assert (a["fg_score"], a["fg_base_score"], a["force"], a["source_fg_score"]) == (0, 0, None, 0)
     assert (b["score"], b["fg_score"], b["fg_base_score"]) == (20, 90, 20)
-    assert (b["source_score"], b["source_fg_base_score"], b["source_fg_score"]) == (10, 4, 5)
+    assert (b["source_score"], b["source_fg_base_score"], b["source_fg_score"]) == (10, 10, 15)
     assert (c["score"], c["fg_score"], c["fg_base_score"], c["source_fg_base_score"]) == (0, 80, 10, 10)
     assert b["force"] == {"Score": 90}
 
@@ -149,24 +144,24 @@ def test_the_baseline_tier_carries_the_stored_force(monkeypatch, song):
     _install(monkeypatch, {"a": 30}, {"a": 999})
     force = _force()
 
-    (row,) = tbt.build_team_buff_tier_db_batches(entries=[_entry("a", force=force, fg_score=500)], song=song, curves=None,
+    (row,) = tbt.build_team_buff_tier_db_batches(entries=[_entry("a", force=force, fg_score=500)], traces={"a": Traces(None, {"frontier_trace": []})}, song=song, curves=None,
                                                  tiers=("T5",))["T5"]
 
-    assert row["force"] == force and row["fg_score"] == 500
+    assert row["force"]["response_surface"] == force["response_surface"] and row["fg_score"] == 500
 
 
-def test_a_baseline_carry_with_a_non_positive_fg_score_fails_loud(monkeypatch, song):
+def test_a_baseline_carry_without_its_witness_fails_loud(monkeypatch, song):
     _install(monkeypatch, {"a": 30})
 
-    with pytest.raises(ValueError, match="non-positive"):
-        tbt.build_team_buff_tier_db_batches(entries=[_entry("a", force=_force(), fg_score=0)], song=song, curves=None,
+    with pytest.raises(ValueError, match="missing stored FG witness"):
+        tbt.build_team_buff_tier_db_batches(entries=[_entry("a", force=_force(), fg_score=100)], song=song, curves=None,
                                             tiers=("T5",))
 
 
 def test_an_fg_row_needs_its_persisted_response_surface(monkeypatch, song):
     _install(monkeypatch, {"a": 30})
 
-    with pytest.raises(ValueError, match="response_surface"):
+    with pytest.raises(ValueError, match="response surface"):
         tbt.build_team_buff_tier_db_batches(entries=[_entry("a", force={"Score": 1})], song=song, curves=None)
 
 

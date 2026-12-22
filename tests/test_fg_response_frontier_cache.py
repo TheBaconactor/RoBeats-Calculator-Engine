@@ -51,7 +51,7 @@ def _loaded_stat_keys(bundle) -> set[tuple[int, int]]:
 
 
 def _fake_response_frontiers(geometries) -> tuple:
-    from gear_optimizer.frontier.types import (
+    from gear_optimizer.domain.frontier_types import (
         FgResponseFrontierResult,
         FgResponseSurface,
     )
@@ -332,7 +332,7 @@ def test_fg_response_frontier_bundle_interns_equal_surface_segments(tmp_path: Pa
     from gear_optimizer.frontier.producer_surfaces import SurfaceRowsFirstFrontier
     from gear_optimizer.frontier.fg_cache_store import load_payload, save_payload
     from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierCachePayload
-    from gear_optimizer.frontier.types import FgResponseFrontierResult
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierResult
 
     monkeypatch.setenv("FG_RESPONSE_FRONTIER_CACHE_DIR", str(tmp_path))
     rows = np.asarray(
@@ -388,7 +388,7 @@ def test_fg_response_frontier_disk_info_rejects_non_exact_bundle(
         save_payload,
     )
     from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierCachePayload
-    from gear_optimizer.frontier.types import FgResponseFrontierResult, FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierResult, FgResponseSurface
 
     monkeypatch.setenv("FG_RESPONSE_FRONTIER_CACHE_DIR", str(tmp_path))
     surfaces = (
@@ -587,7 +587,7 @@ def test_fg_response_frontier_bundle_version_change_invalidates_legacy_disk_bund
     forget_scoring_bundles()
     keys = ((0, 0), (1, 0))
 
-    monkeypatch.setattr(fg_cache_types, "FG_RESPONSE_CACHE_VERSION", "fg-response-frontier-legacy-v1")
+    monkeypatch.setattr(fg_cache_types, "response_version", lambda: "fg-response-frontier-legacy-v1")
     legacy = build_or_load_payload(_song(), _varying_ref_arrays(), stat_keys=keys)
     assert legacy.cache_source == "built"
 
@@ -600,7 +600,7 @@ def test_fg_response_frontier_bundle_version_change_invalidates_legacy_disk_bund
         return real_build(song_arrays, geometries, use_forced_great_timing)
 
     monkeypatch.setattr(fg_cache, "build_frontiers", _record_build)
-    monkeypatch.setattr(fg_cache_types, "FG_RESPONSE_CACHE_VERSION", "fg-response-frontier-sparse-bundle-v2-test")
+    monkeypatch.setattr(fg_cache_types, "response_version", lambda: "fg-response-frontier-sparse-bundle-v2-test")
     current = build_or_load_payload(_song(), _varying_ref_arrays(), stat_keys=keys)
 
     assert current.cache_source == "built"
@@ -624,12 +624,12 @@ def test_ratified_compatible_version_reuses_complete_bundle_without_build(
     current_version = "fg-response-frontier-test+logic-current"
     lineage = tuple(f"fg-response-frontier-test+logic-older{n}" for n in (1, 2, 3))
     monkeypatch.setitem(fg_cache_store._EXACT_COMPATIBLE_PREDECESSOR_VERSIONS, current_version, lineage)
-    monkeypatch.setattr(fg_cache_types, "FG_RESPONSE_CACHE_VERSION", current_version)
+    monkeypatch.setattr(fg_cache_types, "response_version", lambda: current_version)
     compatible_versions = fg_cache_store.FG_RESPONSE_FRONTIER_CACHE.compatible_versions()
     assert compatible_versions == (current_version, *lineage)
     predecessor = compatible_versions[int(predecessor_index)]
 
-    monkeypatch.setattr(fg_cache_types, "FG_RESPONSE_CACHE_VERSION", predecessor)
+    monkeypatch.setattr(fg_cache_types, "response_version", lambda: predecessor)
     legacy = build_or_load_payload(
         _song(),
         _varying_ref_arrays(),
@@ -640,7 +640,7 @@ def test_ratified_compatible_version_reuses_complete_bundle_without_build(
     assert legacy_path.exists()
 
     forget_scoring_bundles()
-    monkeypatch.setattr(fg_cache_types, "FG_RESPONSE_CACHE_VERSION", current_version)
+    monkeypatch.setattr(fg_cache_types, "response_version", lambda: current_version)
 
     def _build_must_not_run(*_args, **_kwargs):
         raise AssertionError("ratified compatible cache hit must not rebuild")
@@ -670,7 +670,7 @@ def test_ratified_compatible_version_reuses_complete_bundle_without_build(
 
 def test_purge_stale_version_cache_files_removes_only_superseded(tmp_path: Path, monkeypatch) -> None:
     from gear_optimizer.frontier import fg_cache_store as store
-    from gear_optimizer.frontier.fg_cache_types import FG_RESPONSE_CACHE_VERSION
+    from gear_optimizer.frontier.fg_cache_types import response_version
 
     monkeypatch.setenv("FG_RESPONSE_FRONTIER_CACHE_DIR", str(tmp_path))
 
@@ -682,7 +682,7 @@ def test_purge_stale_version_cache_files_removes_only_superseded(tmp_path: Path,
 
     _plant("stale_a", "fg-response-frontier-visible-first-v29")
     _plant("stale_b", "fg-response-frontier-legacy-v2")
-    _plant("current", FG_RESPONSE_CACHE_VERSION)
+    _plant("current", response_version())
     compatible_predecessors = store.FG_RESPONSE_FRONTIER_CACHE.compatible_versions()[1:]
     for index, compatible_predecessor in enumerate(compatible_predecessors):
         _plant(f"compatible_{index}", compatible_predecessor)
@@ -716,7 +716,7 @@ def test_purge_opens_no_bundle_while_the_lineage_reads_every_swept_version(tmp_p
     marker = tmp_path / ".purged_version"
     old, new, unrelated = (f"fg-response-frontier-test+logic-{name}" for name in ("old", "new", "unrelated"))
     np.savez(str(tmp_path / "bundle.npz"), version=np.array(old))
-    monkeypatch.setattr(fg_cache_types, "FG_RESPONSE_CACHE_VERSION", old)
+    monkeypatch.setattr(fg_cache_types, "response_version", lambda: old)
     assert store.purge_stale_version_cache_files() == 0  # no marker yet: swept
     assert marker.read_text(encoding="utf-8") == old
 
@@ -724,13 +724,13 @@ def test_purge_opens_no_bundle_while_the_lineage_reads_every_swept_version(tmp_p
     real_load = np.load
     monkeypatch.setattr(store.np, "load", lambda path, **kwargs: opened.append(str(path)) or real_load(path, **kwargs))
     assert store.purge_stale_version_cache_files() == 0  # a restart
-    monkeypatch.setattr(fg_cache_types, "FG_RESPONSE_CACHE_VERSION", new)
+    monkeypatch.setattr(fg_cache_types, "response_version", lambda: new)
     monkeypatch.setitem(store._EXACT_COMPATIBLE_PREDECESSOR_VERSIONS, new, (old,))
     assert store.purge_stale_version_cache_files() == 0  # a ratified version change
     assert opened == []
     assert marker.read_text(encoding="utf-8") == f"{new}\n{old}"
 
-    monkeypatch.setattr(fg_cache_types, "FG_RESPONSE_CACHE_VERSION", unrelated)
+    monkeypatch.setattr(fg_cache_types, "response_version", lambda: unrelated)
     with pytest.raises(RuntimeError, match="destructive cache rotation was not explicitly authorized"):
         store.purge_stale_version_cache_files()
     assert opened == [str(tmp_path / "bundle.npz")] and (tmp_path / "bundle.npz").exists()
@@ -739,7 +739,7 @@ def test_purge_opens_no_bundle_while_the_lineage_reads_every_swept_version(tmp_p
 
 def test_fg_response_frontier_disk_bundle_reuses_overlapping_stat_keys(tmp_path: Path, monkeypatch) -> None:
     from gear_optimizer.frontier import fg_cache
-    from gear_optimizer.frontier.types import (
+    from gear_optimizer.domain.frontier_types import (
         FgResponseFrontierResult,
         FgResponseSurface,
     )
@@ -895,7 +895,7 @@ def test_fg_response_frontier_failed_publish_keeps_previous_bundle_readable(tmp_
 
 def test_fg_response_frontier_bundle_builds_are_single_owner(tmp_path: Path, monkeypatch) -> None:
     from gear_optimizer.frontier import fg_cache
-    from gear_optimizer.frontier.types import (
+    from gear_optimizer.domain.frontier_types import (
         FgResponseFrontierResult,
         FgResponseSurface,
     )
@@ -975,7 +975,7 @@ def test_fg_response_frontier_payload_loads_slim_scoring_frontiers(tmp_path: Pat
 
 def test_fg_response_frontier_cache_rejects_incomplete_frontiers(tmp_path: Path, monkeypatch) -> None:
     from gear_optimizer.frontier import fg_cache
-    from gear_optimizer.frontier.types import (
+    from gear_optimizer.domain.frontier_types import (
         FgResponseFrontierResult,
         FgResponseSurface,
     )
@@ -1096,3 +1096,22 @@ def test_release_fg_response_song_memory_evicts_only_target_song(tmp_path: Path,
     assert load_scoring_bundle(_song(), _curves(), stat_keys=((0, 0),)) is not loaded["target"]  # read again
     assert load_scoring_bundle(_song(), _varying_ref_arrays(), stat_keys=((0, 0),)) is loaded["other"]
     forget_scoring_bundles()
+
+
+def test_bundle_locks_are_bounded_and_cleanup_preserves_current_and_unrelated_files(tmp_path):
+    from gear_optimizer.frontier.fg_cache import _bundle_lock_path
+    from gear_optimizer.frontier.fg_cache_store import remove_retired_bundle_locks
+
+    stripes = {_bundle_lock_path(tmp_path / f"{i:04x}{0:028x}.npz") for i in range(65536)}
+    assert len(stripes) == 256
+    folder = tmp_path / ".bundle_locks"
+    folder.mkdir()
+    for stripe in stripes:
+        stripe.touch()
+    old = folder / ("f" * 32)
+    old.touch()
+    (folder / ("b" * 32)).write_bytes(b"keep")
+    (folder / "other").touch()
+    assert remove_retired_bundle_locks(tmp_path) == 1
+    assert not old.exists()
+    assert set(folder.iterdir()) == stripes | {folder / ("b" * 32), folder / "other"}

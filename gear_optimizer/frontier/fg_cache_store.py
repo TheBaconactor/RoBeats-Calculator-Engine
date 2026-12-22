@@ -11,6 +11,7 @@ so its metadata and tables always come from one write.
 from __future__ import annotations
 
 import io
+import re
 import logging
 import threading
 import tokenize
@@ -67,10 +68,30 @@ _EXACT_COMPATIBLE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
     "fg-response-frontier-visible-first-v32+logic-14c56cb38e4e": (
         "fg-response-frontier-visible-first-v32+logic-d4d4a2f1c587",
     ),
+    # Producer split: gate compared all 864 arrays across 16 charts and both modes.
+    "fg-response-frontier-visible-first-v32+logic-f50e6226ab41": (
+        "fg-response-frontier-visible-first-v32+logic-14c56cb38e4e",
+        "fg-response-frontier-visible-first-v32+logic-d4d4a2f1c587",
+    ),
 }
 
 
 _PURGED_VERSION_MARKER = ".purged_version"
+
+
+def remove_retired_bundle_locks(directory: Path) -> int:
+    """Remove only the old empty, per-key lock files at cache maintenance time."""
+    removed = 0
+    # Retired per-bundle locks only. Never remove an active stripe or arbitrary user files.
+    for lock in (directory / ".bundle_locks").glob("*"):
+        if re.fullmatch("[0-9a-f]{32}", lock.name):
+            try:
+                if not lock.is_symlink() and lock.is_file() and lock.stat().st_size == 0:
+                    lock.unlink()
+                    removed += 1
+            except OSError:
+                continue  # in use by an older process, retry on the next sweep
+    return removed
 
 
 def purge_stale_version_cache_files(*, authorize_rotation: bool = False) -> int:
@@ -109,6 +130,7 @@ def purge_stale_version_cache_files(*, authorize_rotation: bool = False) -> int:
             f"{len(stale_bundles)} incompatible bundle(s); preserved them because destructive "
             "cache rotation was not explicitly authorized"
         )
+    remove_retired_bundle_locks(directory)
     removed = 0
     purge_complete = True
     for npz in stale_bundles:

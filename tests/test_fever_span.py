@@ -117,7 +117,7 @@ def test_fever_surfaces_matches_single_threaded_reference_with_greats() -> None:
         pattern_words,
     )
     from gear_optimizer.score import HEAD_NOTES
-    from gear_optimizer.solver.timing_envelope import HELD_TAIL_TYPE, fever_axes
+    from gear_optimizer.domain.timing_envelope import HELD_TAIL_TYPE, fever_axes
 
     rng = np.random.default_rng(123)
     n = 135

@@ -3,7 +3,7 @@ two 64-bit words each (low word first), then the body's fever, Great and fever-G
 
 import numpy as np
 
-from .types import FgResponseSurface
+from gear_optimizer.domain.frontier_types import FgResponseSurface
 
 _LOW_WORD = np.uint64(0xFFFFFFFF)
 _WORD_BITS = np.uint64(32)

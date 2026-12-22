@@ -79,6 +79,8 @@ def test_a_song_digest_changes_exactly_when_its_rows_change(conn):
     db.store_results(conn, PRECISE, "Song B", "T5", [result("c", 200, song="Song B")], now=11)
     assert db.song_digest(conn, PRECISE, "Song A") == first
     db.store_results(conn, PRECISE, "Song A", "T5", [result("a", 90)], now=12)
+    assert db.song_digest(conn, PRECISE, "Song A") == first
+    db.store_results(conn, PRECISE, "Song A", "T5", [result("a", 110)], now=13)
     assert db.song_digest(conn, PRECISE, "Song A") != first
 
 

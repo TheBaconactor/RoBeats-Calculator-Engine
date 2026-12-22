@@ -1,8 +1,6 @@
 import pytest
 
-from gear_optimizer.store.fg_payload import (
-    require_response_surface,
-)
+from gear_optimizer.frontier.fg_cache_types import require_response_surface
 
 
 SURFACE = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]

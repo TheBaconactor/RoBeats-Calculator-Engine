@@ -101,11 +101,11 @@ class ItemRegistry:
             raise ValueError(f"genome references unknown item id {idx} (registry has {self.n_items} ids)")
         return item
 
-    def decode_genome(self, ids: np.ndarray) -> list[Gear | SongMini | None]:
+    def decode_genome(self, ids: np.ndarray | tuple[int, ...]) -> list[Gear | SongMini | None]:
         """The 9 items of a genome (None for the reserved empty id 0)."""
         return [self._item(item_id) for item_id in ids[:9]]
 
-    def decode_names(self, ids: np.ndarray) -> list[str]:
+    def decode_names(self, ids: np.ndarray | tuple[int, ...]) -> list[str]:
         """The 9 item names of a genome ("None" for the reserved empty id 0)."""
         return [item.name if item is not None else "None" for item in self.decode_genome(ids)]
 

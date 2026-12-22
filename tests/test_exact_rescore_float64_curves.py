@@ -68,9 +68,9 @@ def test_score_stats_exact_scores_with_the_float64_curves():
 
 def test_score_stats_exact_uses_legal_timing_frontier_not_fixed_chart_replay():
     from gear_optimizer.rules import MAX_STAT
+    from gear_optimizer.trace.timeline import score_stats_exact_with_timeline_trace
     from gear_optimizer.solver.scoring.exact_rescore import (
         score_stats_exact,
-        score_stats_exact_with_timeline_trace,
         score_stats_fixed_timing_exact,
     )
 

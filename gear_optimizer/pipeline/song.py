@@ -10,7 +10,7 @@ import numpy as np
 from gear_optimizer.gamedata import SongMini
 from gear_optimizer.solver.search_inputs import SearchInputs
 from gear_optimizer.solver.item_registry import ItemRegistry
-from gear_optimizer.solver.timing_envelope import TimedSong
+from gear_optimizer.domain.timing_envelope import TimedSong
 
 
 @dataclass
@@ -21,17 +21,20 @@ class NativeSongConfig:
 
 
 @dataclass
-class NativeSongGPUInputs(SearchInputs):
-    # The song's minis by name (Mini Ascension applied).
-    minis_by_name: dict[str, SongMini]
+class RankedInputs(SearchInputs):
     meta_primary_color: str
-    meta_secondary_color: str
-    registry: ItemRegistry
-    # The Base selection's effective-loadout tables for the song's colors (solver.loadout_selection.effective_tables).
     fg_gear_name_rank: np.ndarray
     fg_mini_sig_id: np.ndarray
 
-    def as_search_inputs(self) -> SearchInputs:
+
+@dataclass
+class NativeSongGPUInputs(RankedInputs):
+    # The song's minis by name (Mini Ascension applied).
+    minis_by_name: dict[str, SongMini]
+    meta_secondary_color: str
+    registry: ItemRegistry
+
+    def as_search_inputs(self) -> RankedInputs:
         """Compact search inputs without host item registries or cached FG envelopes."""
         timed = self.timed_song
         slim_timed = TimedSong(
@@ -47,7 +50,10 @@ class NativeSongGPUInputs(SearchInputs):
             exit_ceiling=timed.exit_ceiling,
         )
         slim_timed.__dict__["timeline_key"] = timed.timeline_key
-        return SearchInputs(
+        return RankedInputs(
+            meta_primary_color=self.meta_primary_color,
+            fg_gear_name_rank=self.fg_gear_name_rank,
+            fg_mini_sig_id=self.fg_mini_sig_id,
             timed_song=slim_timed,
             curves=self.curves,
             color_flags=self.color_flags,
@@ -81,3 +87,10 @@ class NativeSong:
     config: NativeSongConfig
     gpu_inputs: NativeSongGPUInputs
     runtime: NativeSongRuntimeState
+
+
+@dataclass
+class SearchSong:
+    """Only state the GPU process needs during a lease. The CPU worker retains the registry."""
+    gpu_inputs: RankedInputs
+    runtime: NativeSongRuntimeState = field(default_factory=NativeSongRuntimeState)

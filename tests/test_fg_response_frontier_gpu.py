@@ -187,7 +187,7 @@ def test_all_right_there_current_duration_fixed_cell_replays_bit_exact(tmp_path,
     """Pin the current event-time fever duration, not the retired extra-1/60 duration."""
     from gear_optimizer.chart import load_chart
     from gear_optimizer.gamedata import stat_curves
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
     from gear_optimizer.solver.fg_scoring import fg_solve_results
 
     song = time_song(load_chart(ROOT / "Data" / "Hard" / "All Right There (Hard) by BSlick feat CG5.txt"), "precise")
@@ -306,7 +306,7 @@ def test_aurora_served_fixed_cell_beats_phantom_and_replays_bit_exact(tmp_path, 
     from gear_optimizer.chart import load_chart
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.solver.fg_scoring import fg_solve_results
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
 
     song = time_song(load_chart(ROOT / "Data" / "Hard" / "Aurora (Hard) by Creo.txt"), "precise")
     curves = stat_curves()

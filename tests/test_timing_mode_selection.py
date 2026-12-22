@@ -8,7 +8,7 @@ import pytest
 
 
 def test_a_service_request_keeps_each_supported_mode():
-    from gear_optimizer import robeatsmeta_service
+    from gear_optimizer.service import validation as robeatsmeta_service
 
     def mode_of(value):
         return robeatsmeta_service.parse_request({"chartText": "Song Data\n", "timingMode": value}).timing_mode

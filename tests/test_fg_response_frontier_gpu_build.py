@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from gear_optimizer.frontier.types import FgResponseSurface
+from gear_optimizer.domain.frontier_types import FgResponseSurface
 from tests.fg_response_frontier_oracles import build_activation_reachability_context, uncovered_surfaces
 
 from tests.fg_cache_support import surface_frontier
@@ -52,7 +52,7 @@ def _build_frontiers(
 
 
 def _engine_envelopes(timestamps, note_types=None):
-    from gear_optimizer.solver.timing_envelope import precise_envelopes
+    from gear_optimizer.domain.timing_envelope import precise_envelopes
 
     ts = np.asarray(timestamps, dtype=np.float32)
     types = np.ones(int(ts.shape[0]), dtype=np.int16) if note_types is None else note_types
@@ -438,8 +438,8 @@ def test_fg_response_game_engine_inputs_are_part_of_logic_fingerprint() -> None:
     assert {
         "core/time_quantize.py",
         "rules.py",
-        "solver/scoring/fg_policy.py",
-        "solver/timing_envelope.py",
+        "domain/fg_policy.py",
+        "domain/timing_envelope.py",
     } <= fingerprinted
 
 
@@ -488,7 +488,7 @@ def test_fg_response_region_group_peak_bound_covers_build_and_trimmed_arrays() -
 def test_fg_response_frontier_build_runs_admitted_groups_concurrently(monkeypatch) -> None:
     from gear_optimizer.frontier import producer_reducer
     from gear_optimizer.frontier import producer_scheduler
-    from gear_optimizer.frontier.types import (
+    from gear_optimizer.domain.frontier_types import (
         FgResponseFrontierResult,
         FgResponseSurface,
     )
@@ -552,7 +552,7 @@ def test_fg_response_frontier_build_runs_admitted_groups_concurrently(monkeypatc
 def test_fg_response_single_group_retains_within_group_reducer(monkeypatch) -> None:
     from gear_optimizer.frontier import producer_reducer
     from gear_optimizer.frontier import producer_scheduler
-    from gear_optimizer.frontier.types import (
+    from gear_optimizer.domain.frontier_types import (
         FgResponseFrontierResult,
         FgResponseSurface,
     )
@@ -781,7 +781,7 @@ def test_fg_response_region2_packet_family_matches_direct_edges() -> None:
 def test_fg_response_frontier_build_canonicalizes_equivalent_geometries(monkeypatch) -> None:
     from gear_optimizer.frontier import producer_reducer
     from gear_optimizer.frontier import producer_scheduler
-    from gear_optimizer.frontier.types import (
+    from gear_optimizer.domain.frontier_types import (
         FgResponseFrontierResult,
         FgResponseSurface,
     )
@@ -818,7 +818,7 @@ def test_fg_response_frontier_build_computes_fever_ends_once(monkeypatch) -> Non
     from gear_optimizer.frontier import producer_batch
     from gear_optimizer.frontier import producer_reducer
     from gear_optimizer.frontier import producer_scheduler
-    from gear_optimizer.frontier.types import (
+    from gear_optimizer.domain.frontier_types import (
         FgResponseFrontierResult,
         FgResponseSurface,
     )
@@ -1130,7 +1130,7 @@ def test_fg_response_edge_end_does_not_let_prefix_great_carry_perfect_activation
 def test_fg_response_fever_ends_match_exact_edge_end_at_float32_boundaries() -> None:
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
     from tests.fg_response_frontier_oracles import edge_end_oracle
     from gear_optimizer.frontier.producer_batch import song_arrays
     from gear_optimizer.frontier.producer_precompute import fever_ends
@@ -1995,7 +1995,7 @@ def test_base_response_frontier_preserves_bruteforce_all_perfect_optima(
 def test_base_large_fill_uses_shared_input_engine_recurrence() -> None:
     """A body-only Base chart must not bypass capped activation ownership."""
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
     from tests.fg_response_frontier_oracles import input_engine_rebuild_first_frontier
 
     chart_path = ROOT / "Data" / "Normal" / "Sweat Around The World (Intense Mix) by Just Sweat [Just Dance].txt"
@@ -2186,12 +2186,12 @@ def test_fg_response_fused_body_reduce_matches_retired_randomized_production_sha
 def test_fg_response_retaliation_first_frontier_surfaces_reconstruct() -> None:
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
     from gear_optimizer.trace.reconstruct import (
         reconstruct_force_greats_response_trace,
     )
     from gear_optimizer.frontier.fg_cache_keys import response_axes
-    from gear_optimizer.frontier.types import FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseSurface
 
     song = time_song(load_chart(str(ROOT / "Data" / "Normal" / "Retaliation by Juggernaut.txt")), "precise")
     curves = stat_curves()
@@ -2215,7 +2215,7 @@ def test_fg_response_retaliation_first_frontier_surfaces_reconstruct() -> None:
     # deliverability cap (+200ms, Constants.lua:19) — the classification
     # window's wider +380 tail edge is unreachable in game. Tolerance covers
     # f32-second storage of the int-ms envelope.
-    from gear_optimizer.solver.timing_envelope import NOTE_REMOVE_LATE_CAP_MS
+    from gear_optimizer.domain.timing_envelope import NOTE_REMOVE_LATE_CAP_MS
 
     great_deltas_ms = (
         np.asarray(song_inputs.great_candidates, dtype=np.float64)
@@ -2263,7 +2263,7 @@ def test_fg_response_trace_reconstructs_from_slim_first_frontier() -> None:
     from gear_optimizer.frontier.producer_batch import action_table
     from gear_optimizer.trace.reconstruct import _EMPTY_SURFACE
     from gear_optimizer.trace.reconstruct import reconstruct_force_greats_response_trace
-    from gear_optimizer.frontier.types import FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseSurface
     from tests.fg_response_frontier_oracles import response_surface, section_options
 
     def _combine_surface(edge: FgResponseSurface, tail: FgResponseSurface) -> FgResponseSurface:

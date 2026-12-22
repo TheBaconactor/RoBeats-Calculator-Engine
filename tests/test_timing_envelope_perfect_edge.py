@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from gear_optimizer.solver.timing_envelope import precise_envelopes
+from gear_optimizer.domain.timing_envelope import precise_envelopes
 
 
 @pytest.mark.parametrize(("note_type", "upper_ms"), ((1, 40.0), (3, 80.0)))

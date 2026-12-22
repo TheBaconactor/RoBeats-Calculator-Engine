@@ -241,7 +241,7 @@ remains possible.
 | Regional cuts, traversal and top-k search | [exact_bnb.py](../../gear_optimizer/solver/exact_bnb.py) |
 | Effective identity and selection | [loadout_selection.py](../../gear_optimizer/solver/loadout_selection.py) |
 | GPU Base scans and streaming | [exact_search.py](../../gear_optimizer/gpu/exact_search.py) |
-| GPU Pincer witnesses and screening | [kernels.py](../../gear_optimizer/gpu/kernels.py) |
+| GPU Pincer witnesses and screening | [kernels.py](../../gear_optimizer/gpu/base_eval_kernels.py) |
 | Exact Base and FG gem scoring | [scoring.py](../../gear_optimizer/gpu/scoring.py), [fg_scoring.py](../../gear_optimizer/gpu/fg_scoring.py) |
 | Search orchestration, replay and refill | [solve.py](../../gear_optimizer/pipeline/solve.py), [fg.py](../../gear_optimizer/pipeline/fg.py) |
 

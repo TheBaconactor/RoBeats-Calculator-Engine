@@ -1,4 +1,4 @@
-"""The :8765 service's lookup process: one JSON request per stdin line, one JSON answer per stdout line, in arrival order.
+"""The :8765 service's lookup process: one JSON request per stdin line, a framed header and JSON body per stdout line, in arrival order.
 
 A process of its own has its own GPU context and so its own command queue. A lookup waits for the command buffer the GPU is
 running, never for a turn on the solve worker's executor, and it runs at normal priority where the solve worker runs in the
@@ -11,24 +11,27 @@ sends it while the player types the row. The process compiles its kernels on loo
 from __future__ import annotations
 
 import contextlib
-import json
+import orjson
 import os
+from pathlib import Path
 import sys
 from collections import OrderedDict
-from dataclasses import asdict, replace
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
 
 from gear_optimizer.chart import load_chart
 from gear_optimizer.data.game_export import Catalog, load_catalog
-from gear_optimizer.frontier.types import FgResponseSurface
+from gear_optimizer.domain.frontier_types import FgResponseSurface
 from gear_optimizer.gamedata import StatCurves, stat_curves
 from gear_optimizer.score import factors, fg_surface_score
 from gear_optimizer.settings import paths
 
 from .loadouts import PRICED
-from .lookup import PlayInfo, ReverseSong, prepare_song, reverse_score, warm_song
+from .timelines import PlayInfo, warm_song
+from .song_prep import ReverseSong, prepare_song
+from .lookup import Reverse, reverse_score
 from .partial_sets import guess_set
 
 _SONGS_KEPT = 8
@@ -39,20 +42,20 @@ _WARM_HEIGHT = 0.95
 
 def _song(path: str, songs: OrderedDict[str, ReverseSong], catalog: Catalog, curves: StatCurves) -> ReverseSong:
     if path not in songs:
-        songs[path] = prepare_song(load_chart(path), catalog, curves)
+        songs[path] = prepare_song(load_chart(Path(path)), catalog, curves)
         while len(songs) > _SONGS_KEPT:
             songs.popitem(last=False)
     songs.move_to_end(path)
     return songs[path]
 
 
-def answer(request: dict[str, Any], songs: OrderedDict[str, ReverseSong], catalog: Catalog, curves: StatCurves) -> dict[str, Any]:
+def answer(request: dict[str, Any], songs: OrderedDict[str, ReverseSong], catalog: Catalog, curves: StatCurves) -> Reverse | dict[str, bool]:
     song = _song(request["chartPath"], songs, catalog, curves)
     if request.get("prepare"):
         warm_song(song, request.get("accuracy"))
         return {"prepared": True}
     play = PlayInfo(request["score"], request.get("accuracy"), request.get("casualScore"), request.get("gearMultiplier"), request.get("gearPower"), request.get("matchMode", "Compete"))
-    return asdict(reverse_score(play, song))
+    return reverse_score(play, song)
 
 
 def _compile_kernels(catalog: Catalog, curves: StatCurves) -> None:
@@ -66,7 +69,8 @@ def _compile_kernels(catalog: Catalog, curves: StatCurves) -> None:
     for found in reverse_score(PlayInfo(int(_WARM_HEIGHT * song.top)), song).sets[:1]:
         power = 5 * sum(found.stats[stat] for stat in PRICED) + 4 * found.stats[chart.primary] + 2 * found.stats[chart.secondary]
         score = fg_surface_score(factors(found.stats, curves, chart.primary, chart.secondary), found.surface._replace(great0=15), chart.total_notes)
-        casual = fg_surface_score(song.naked, FgResponseSurface(*song.chart_head[0].tolist(), 15, 0, 0, 0, int(song.chart_fever[0]), 0), chart.total_notes)
+        a, b, c, d = song.chart_head[0].tolist()
+        casual = fg_surface_score(song.naked, FgResponseSurface(a, b, c, d, 15, 0, 0, 0, int(song.chart_fever[0]), 0), chart.total_notes)
         played = PlayInfo(score, 100.0 - 100.0 / chart.total_notes, casual, None, power)
         reverse_score(played, song)
         reverse_score(replace(played, casual_score=None, gear_multiplier=round(score / casual, 2)), song)
@@ -82,7 +86,7 @@ def main() -> int:
     )
     from gear_optimizer.settings import read_run_settings
 
-    answers = sys.stdout
+    answers = sys.stdout.buffer
     with open(os.devnull, "w", encoding="utf-8") as devnull, contextlib.redirect_stdout(devnull):
         sys.__stdout__ = devnull
         configure_default_logging()
@@ -92,15 +96,23 @@ def main() -> int:
         _compile_kernels(catalog, curves)
         set_memory_watchdog_limit(compute_memory_guard_limit(read_run_settings()))
         songs: OrderedDict[str, ReverseSong] = OrderedDict()
-        for line in sys.stdin:
+        for line in sys.stdin.buffer:
+            request = orjson.loads(line)
+            data = b""
             try:
-                reply = {"ok": True, "reverse": answer(json.loads(line), songs, catalog, curves)}
+                # Surface named tuples are JSON arrays. Hit offsets use integer note indices.
+                data = orjson.dumps(answer(request, songs, catalog, curves), default=list,
+                                    option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY)
+                reply = {"ok": True}
             except Exception as exc:
                 # A failed request leaves nothing behind; the process keeps serving unless its GPU is gone.
                 reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "restart": is_fatal_gpu_error(exc)}
             except BaseException as exc:
                 reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "restart": True}
-            answers.write(json.dumps(reply, separators=(",", ":"), default=str) + "\n")
+            reply["id"] = request["id"]
+            if memory_release_requested():
+                reply["restart"] = True
+            answers.write(orjson.dumps(reply) + b"\t" + data + b"\n")
             answers.flush()
             if reply.get("restart") or memory_release_requested():
                 break
@@ -108,7 +120,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    from gear_optimizer.gpu.runtime import finalize_taichi
+    from gear_optimizer.gpu.reverse_lines import finalize_taichi
 
     try:
         raise SystemExit(main())

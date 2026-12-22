@@ -46,7 +46,7 @@ Ties and non-dominated witnesses remain in a stable canonical order.
 
 ## Implementation ownership
 
-- `gear_optimizer/solver/timing_envelope.py` constructs or applies the selected
+- `gear_optimizer/domain/timing_envelope.py` constructs or applies the selected
   hit-timing model.
 - `gear_optimizer/frontier/timeline_producer.py` builds and reduces exact
   symbolic surfaces.
@@ -101,7 +101,7 @@ its unique head patterns.
   Fenwick upper-hull pass in $O(b)$ temporary memory over the already-admitted
   Fenwick arrays, failing loud if bounds are exceeded.
 - **Fixed-timing non-precise grid and FG bundle serde**
-  (`gear_optimizer/solver/fever_timeline.py`,
+  (`gear_optimizer/domain/fever_timeline.py`,
   `gear_optimizer/frontier/timeline_producer.py`,
   `gear_optimizer/frontier/fg_cache_patterns.py`,
   `gear_optimizer/frontier/fg_cache_serde.py`):

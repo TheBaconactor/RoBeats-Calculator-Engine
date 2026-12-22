@@ -63,7 +63,7 @@ def test_gap_bound_real_chart():
     from gear_optimizer.frontier.fg_cache_keys import response_axes
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.settings import paths
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
 
     charts = sorted(paths().data_dir.glob("Hard/*.txt")) or sorted(paths().data_dir.glob("*/*.txt"))
     if not charts:

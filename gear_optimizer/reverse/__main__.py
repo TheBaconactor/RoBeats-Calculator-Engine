@@ -10,10 +10,12 @@ from pathlib import Path
 from gear_optimizer.chart import load_chart, read_header
 from gear_optimizer.data.game_export import load_catalog
 from gear_optimizer.gamedata import stat_curves
-from gear_optimizer.gpu.runtime import finalize_taichi
+from gear_optimizer.gpu.reverse_lines import finalize_taichi
 from gear_optimizer.settings import DIFFICULTIES, paths
 
-from .lookup import PlayInfo, prepare_song, reverse_score
+from .timelines import PlayInfo
+from .song_prep import prepare_song
+from .lookup import reverse_score
 
 
 def _chart_path(song: str) -> Path:

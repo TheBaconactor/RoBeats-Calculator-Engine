@@ -15,10 +15,9 @@ def _mock_song():
 def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(monkeypatch):
     from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
     from gear_optimizer.frontier import timeline_cache
-    from gear_optimizer.gpu import executor as executor_module
     from gear_optimizer.gpu import exact_search, fg_scoring
     from gear_optimizer.pipeline import fg as fg_stage
-    from gear_optimizer.solver import exact_bnb
+    from gear_optimizer.solver import exact_base as exact_bnb
 
     eval_calls, prep_calls, fg_calls, on_executor = [], [], [], threading.Event()
     abort = threading.Event()
@@ -45,7 +44,7 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
         eval_calls.append(("fg", base_components, song_arg, selected_color, scoring_bundle, floors, abort_requested))
         return {"fg": "ok"}
 
-    def fg_turn(song, base, *, payload, pincer_scan, extract_fg, evaluate_batch, evaluate_fg, limit):
+    def fg_turn(song, base, *, payload, pincer_scan, extract_fg, evaluate_batch, evaluate_fg, evaluate_bulk, limit):
         assert not on_executor.is_set()
         assert song.runtime.fg.fg_response_scoring_bundle == "bundle"
         assert callable(pincer_scan) and callable(extract_fg) and callable(evaluate_batch) and callable(evaluate_fg)
@@ -59,14 +58,15 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
     monkeypatch.setattr(exact_bnb, "solve_base_exact", solve_base)
     monkeypatch.setattr(fg_stage, "prepare_fg_static", prepare_fg_static)
     monkeypatch.setattr(fg_stage, "fg_turn", fg_turn)
-    monkeypatch.setattr(executor_module, "get_gpu_executor", lambda: SimpleNamespace(abort_requested=abort.is_set))
     song = _mock_song()
 
     class _Executor:
-        def call(self, fn, *args, on_submitted=None):
+        abort_requested = abort.is_set
+
+        def call(self, fn, *args, **kwargs):
             on_executor.set()
             try:
-                return fn(*args, on_submitted=on_submitted) if on_submitted is not None else fn(*args)
+                return fn(*args, **kwargs)
             finally:
                 on_executor.clear()
 
@@ -82,7 +82,7 @@ def test_exact_search_dispatches_gpu_callbacks_on_executor_and_fg_runs_on_host(m
 def test_fg_bundle_prep_skips_reload_when_already_loaded_or_retried(monkeypatch):
     from gear_optimizer.frontier import timeline_cache
     from gear_optimizer.pipeline import fg as fg_stage
-    from gear_optimizer.solver import exact_bnb
+    from gear_optimizer.solver import exact_base as exact_bnb
 
     prep_calls = []
 

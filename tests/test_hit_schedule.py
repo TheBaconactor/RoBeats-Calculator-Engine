@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from gear_optimizer.solver.timing_envelope import FRAME_MARGIN_MS
+from gear_optimizer.domain.timing_envelope import FRAME_MARGIN_MS
 from gear_optimizer.trace.hit_schedule import input_order, warm
 from gear_optimizer.trace.reconstruct import UnplayableTrace
 from tests.trace_support import force_greats_note_graph

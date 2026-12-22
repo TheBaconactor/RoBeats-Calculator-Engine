@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from gear_optimizer.solver.timing_envelope import (
+from gear_optimizer.domain.timing_envelope import (
     NOTE_REMOVE_LATE_CAP_MS,
     judgment_windows_ms,
     precise_envelopes,

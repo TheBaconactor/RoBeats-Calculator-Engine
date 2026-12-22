@@ -14,8 +14,8 @@ from gear_optimizer.trace.reconstruct import (
     UnplayableTrace,
     reconstruct_force_greats_response_trace,
 )
-from gear_optimizer.frontier.types import FgResponseSurface
-from gear_optimizer.solver.timing_envelope import time_song
+from gear_optimizer.domain.frontier_types import FgResponseSurface
+from gear_optimizer.domain.timing_envelope import time_song
 
 CHART = Path(__file__).resolve().parents[1] / "Data" / "Normal" / "Refactoring Travel by t+pazolite feat Nanahira.txt"
 REAL_FEVER_TIME = 60.81602650844325  # Fever Time 51

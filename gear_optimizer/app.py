@@ -144,6 +144,7 @@ class GearOptimizerApp:
             solve_queue(
                 tasks,
                 workers=min(run.workers or solve_worker_count(), len(tasks)),
+                gpu_leases=run.gpu_leases,
                 memory_limit_bytes=compute_memory_guard_limit(run),
                 stop_requested=self._stop_control.stop_requested_now,
                 on_done=self._console.song_stored,

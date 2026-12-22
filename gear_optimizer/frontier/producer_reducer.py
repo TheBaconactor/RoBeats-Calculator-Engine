@@ -12,10 +12,11 @@ import numpy as np
 import psutil
 from numba import njit
 
+from gear_optimizer.domain.frontier_types import FgResponseFrontierResult
+
 from .producer_kernels import frontiers_of_fever_times
 from .producer_precompute import FeverEnds, Geometry, SongArrays
 from .producer_surfaces import SurfaceRowsFirstFrontier
-from .types import FgResponseFrontierResult
 
 _build_threads = os.cpu_count() or 1
 # A stamp is an int32 and one geometry advances an epoch by at most n + 101: a counter reset once it passes this bound

@@ -16,6 +16,7 @@ import itertools
 
 import numpy as np
 import pytest
+from tests.store_support import replay_catalog
 from tests.songs_support import make_song
 from tests.items_support import make_gear, make_song_mini
 
@@ -50,16 +51,9 @@ def _curves(rows: int = 161) -> dict:
     })
 
 
-def _loadout_items(name: str, **stats: int) -> list:
-    gear = [make_gear(f"{name}-G1", **stats)]
-    gear.extend(make_gear(f"{name}-G{i}") for i in range(2, 7))
-    minis = [make_song_mini(f"{name}-M{i}") for i in range(1, 4)]
-    return gear + minis
-
-
 def test_non_precise_tier_replay_produces_meta_and_fg_leaderboards(tmp_path, monkeypatch):
     from gear_optimizer.rules import MAX_STAT
-    from gear_optimizer.solver.team_buff_tiers import build_team_buff_tier_db_batches
+    from gear_optimizer.pipeline.team_buff_tiers import build_team_buff_tier_db_batches
 
     monkeypatch.setenv("FG_RESPONSE_FRONTIER_CACHE_DIR", str(tmp_path / "fg_cache"))
     _reset_fg_cache()
@@ -71,9 +65,6 @@ def test_non_precise_tier_replay_produces_meta_and_fg_leaderboards(tmp_path, mon
         name="pytest_non_precise_tier",
         lanes=np.arange(timestamps.shape[0], dtype=np.int32) % 4,
     )
-    # Persisted surface is head-only valid for a <100-note song; under non-precise it is REBUILT,
-    # so its exact value is irrelevant -- it only has to pass the require_response_surface guard.
-    surface_fixture = [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
     # Large element/PP values so tier deltas never drive the stats (or base value) negative.
     stats = {
         "Perfect Points": 120,
@@ -87,36 +78,7 @@ def test_non_precise_tier_replay_produces_meta_and_fg_leaderboards(tmp_path, mon
         "Beat": 0,
         "Vibe": 0,
     }
-    # non-precise re-solves the gem allocation from gear/mini item stats, not from already allocated Stats.
-    # Song fixed stats are zero here, so the pre-gem row is just the item sum.
-    entry = {
-        "loadout_hash": "pytest_non_precise_loadout",
-        "score": 1,
-        "fg_score": 1,
-        "gear": [
-            make_gear(
-                "G1",
-                **{
-                    "Perfect Points": 120,
-                    "Combo Multiplier": 80,
-                    "Fever Multiplier": 60,
-                    "Fever Time": 80,
-                    "Fever Fill Rate": 100,
-                    "Rush": 200,
-                    "Flow": 150,
-                },
-            ),
-            *(make_gear(f"G{i}") for i in range(2, 7)),
-        ],
-        # Minis already as the song sees them (zero stats), so the pre-gem row is just the gear sum.
-        "minis": [make_song_mini(f"M{i}") for i in range(1, 4)],
-        "details": {"Stats": stats},
-        "force": {
-            "Stats": stats,
-            "ForceGreats": {"config": {"NonFever1": 1}},
-            "response_surface": surface_fixture,
-        },
-    }
+    entries, catalog = replay_catalog(song, {"single": stats})
 
     # non-precise now re-solves the BASE gems too (GPU exhaustive search), which needs the
     # candidate-independent timeline-frontier cache built first -- mirror the on-demand path.
@@ -124,7 +86,7 @@ def test_non_precise_tier_replay_produces_meta_and_fg_leaderboards(tmp_path, mon
 
     build_or_load_timeline_frontier_payload(song, curves)
 
-    batches = build_team_buff_tier_db_batches(entries=[entry], song=song, curves=curves)
+    batches = build_team_buff_tier_db_batches(entries=entries, catalog=catalog, song=song, curves=curves)
 
     assert batches, "tier replay produced no tiers"
     for tier_name, (row,) in batches.items():
@@ -134,7 +96,7 @@ def test_non_precise_tier_replay_produces_meta_and_fg_leaderboards(tmp_path, mon
 
 def test_non_precise_batch_resolves_match_single_loadout_paths(tmp_path, monkeypatch):
     from gear_optimizer.rules import MAX_STAT
-    from gear_optimizer.solver.team_buff_tiers import build_team_buff_tier_db_batches
+    from gear_optimizer.pipeline.team_buff_tiers import build_team_buff_tier_db_batches
     from gear_optimizer.solver.scoring.exact_rescore import score_stats_fixed_timing_exact
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 
@@ -146,28 +108,15 @@ def test_non_precise_batch_resolves_match_single_loadout_paths(tmp_path, monkeyp
     song = make_song(timestamps, mode="non-precise", name="pytest_non_precise_batch_parity")
     build_or_load_timeline_frontier_payload(song, curves)
 
-    def entry(name: str, **stats: int) -> dict:
-        items = _loadout_items(name, **stats)
-        surface = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        return {
-            "loadout_hash": name,
-            "score": 1,
-            "fg_score": 1,
-            "gear": items[:6],
-            "minis": items[6:],
-            "details": {"Stats": {"Perfect Points": 1}},
-            "force": {"SelectedElement": "Rush", "response_surface": surface},
-        }
+    entries, catalog = replay_catalog(song, {
+        "A": {"Perfect Points": 120, "Combo Multiplier": 80, "Fever Multiplier": 60, "Fever Time": 80,
+              "Fever Fill Rate": 100, "Rush": 200, "Flow": 150},
+        "B": {"Perfect Points": 100, "Combo Multiplier": 95, "Fever Multiplier": 50, "Fever Time": 90,
+              "Fever Fill Rate": 75, "Rush": 180, "Flow": 170},
+    })
 
-    entries = [
-        entry("A", **{"Perfect Points": 120, "Combo Multiplier": 80, "Fever Multiplier": 60, "Fever Time": 80,
-                      "Fever Fill Rate": 100, "Rush": 200, "Flow": 150}),
-        entry("B", **{"Perfect Points": 100, "Combo Multiplier": 95, "Fever Multiplier": 50, "Fever Time": 90,
-                      "Fever Fill Rate": 75, "Rush": 180, "Flow": 170}),
-    ]
-
-    def rows(chosen: list[dict]) -> dict[str, dict]:
-        batch = build_team_buff_tier_db_batches(entries=chosen, song=song, curves=curves, tiers=("T5",))["T5"]
+    def rows(chosen) -> dict[str, dict]:
+        batch = build_team_buff_tier_db_batches(entries=chosen, catalog=catalog, song=song, curves=curves, tiers=("T5",))["T5"]
         return {row["loadout_hash"]: row for row in batch}
 
     together = rows(entries)
@@ -179,9 +128,8 @@ def test_non_precise_batch_resolves_match_single_loadout_paths(tmp_path, monkeyp
         assert force["BaseScore"] == score_stats_fixed_timing_exact(force["BaseStats"], song, curves)
         assert isinstance(force["ForceGreats"].get("frontier_trace"), list)
 
-    entries[0]["force"] = dict(together["A"]["force"])
     batches = build_team_buff_tier_db_batches(
-        entries=entries[:1],
+        entries=entries[:1], catalog=catalog,
         song=song,
         curves=curves,
         limit=1,

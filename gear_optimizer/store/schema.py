@@ -1,5 +1,4 @@
-"""Connections to the results database: a writer creates its tables (store.tables) or migrates version 19 (one
-timing mode per file: store.v19); a reader requires the current version.
+"""Connections to the results database: a writer creates its tables (store.tables) or migrates inline versions 19 and 20; a reader requires the current version.
 """
 
 from __future__ import annotations
@@ -8,7 +7,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-from . import v19
+from . import v20
 from .tables import TABLES, VERSION, create_tables, user_version
 
 JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
@@ -29,7 +28,12 @@ def connect(path: str | os.PathLike[str], *, write: bool = False, timeout: float
         conn.execute("PRAGMA synchronous=NORMAL")
         # A large transaction leaves a WAL that never shrinks on its own, and every reader pays for it on open.
         conn.execute(f"PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT}")
-        ensure_schema(conn)
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            ensure_schema(conn)
+        except BaseException:
+            conn.close()
+            raise
         return conn
     conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
     conn.row_factory = sqlite3.Row
@@ -48,7 +52,7 @@ def ensure(path: str | os.PathLike[str]) -> None:
 def ensure_schema(conn: sqlite3.Connection) -> None:
     found = user_version(conn)
     if found == VERSION:
-        missing = set(TABLES) - _tables(conn)
+        missing = set[str](TABLES) - _tables(conn)
         if missing:
             raise StoreVersionError(f"results database version {VERSION} is missing tables {sorted(missing)}")
         return
@@ -58,8 +62,8 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA user_version = {VERSION}")
         conn.commit()
         return
-    if found == 19:
-        v19.migrate(conn)
+    if found in (19, 20):
+        v20.migrate(conn)
         return
     raise StoreVersionError(f"results database version {found} is not supported (this engine uses {VERSION})")
 

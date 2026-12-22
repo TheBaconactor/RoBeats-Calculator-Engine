@@ -53,36 +53,55 @@ flowchart TD
 5. build or verify timeline and Force Great response-frontier caches; and
 6. solve the queue of `domain.jobs.SongTask`s (one per song run) with `pipeline.workers.solve_queue`.
 
-The parent process runs no GPU work and the workers load no Taichi: the run's
-few GPU processes each own a Taichi/Vulkan runtime (a GPU executor thread,
-initialized on the process's main thread on macOS) and execute the workers' GPU scans, seed/polish and exact scoring requests.
-
 ## Execution and ownership
 
-`gear_optimizer/pipeline/workers.py` solves the queue on `Workers` processes
-(config.ini). Each worker takes the next task from a shared queue, solves it
-(`pipeline/solve.py`: preparation, host-side Base and FG traversal using a GPU process for bounds and exact
-scoring, then host replay and refill) and stores it
-(`pipeline/storing.py`), the path the service's persistent worker takes for one
-request with its own GPU executor. A Taichi runtime commits ~1.3 GiB up front on
-Windows, so the run holds a fixed few (`_GPU_PROCESSES`), not one per worker;
-the workers also run with one OpenBLAS thread, whose per-core buffers otherwise
-commit ~0.7 GiB per process. Workers report on a pipe of
-their own; the parent counts progress, replaces a worker that left for memory
-or died in a song (that song fails), and stops them all on a stop request or a
-lost GPU.
+The CLI divides the worker budget between CPU clients and exclusive GPU
+leases. With 16 workers and at least 15 GiB of soft memory budget, the
+automatic split is ten clients and six GPU processes. Each additional
+runtime costs memory. Automatic sizing allows 2.5 GiB per lease including
+its clients, based on measured Windows process memory. This estimate
+does not measure available VRAM. Set `GpuLeases` in `[IterationEngine]`
+to tune the count for another device. Each lease needs at least one
+client. A single-worker run keeps a separate GPU process for isolation.
+Each GPU process owns one executor thread and one Taichi runtime.
+On macOS the main thread creates
+the runtime before the executor starts. CPU clients prepare songs, replay the solutions
+and merge the boards. Each request carries the prepared arrays and frontier
+key once. FT/FF combo indices use signed 16-bit storage from construction
+through GPU upload. Offsets and counts remain 32-bit. The receiver can
+deserialize one more song during the current search. A refill acquires a
+new lease with all its inputs.
+
+Each GPU process loads the full Force Greats scoring bundle for its search.
+CPU clients replay returned surfaces with three timing tables. A rejected
+plan triggers a single lazy load of the full bundle for alternate surfaces.
+The client reuses it through refills and releases it after replay.
+
+Multiple leases run the cut searches on one CPU thread per search process.
+A single lease retains parallel cuts. The GPU owner warms both coarse and
+unit-stride Pincer scans. Both Base and Pincer kernels read surface arrays
+directly. Force Greats assigns 32 lanes to a loadout. Each lane visits
+increasing FT and FF pairs and keeps its first highest score. The final
+reduction takes the highest score, then the lowest FT and FF. Storage
+depends on the maximum batch size and lane count, independent of the
+number of surviving cells.
 
 ```mermaid
 flowchart LR
-    A["Worker: song preparation"] --> B["Worker: Base branch-and-cut"]
-    B <-->|Scan and score| G["GPU executor process"]
-    B --> C["Worker: FG Pincer search"]
-    C <-->|Scan and score| G
-    C --> F["Worker: replay and FG refill"]
-    F -->|Expand search when needed| C
-    F --> D["Worker: canonicalize and store"]
-    D --> E[("SQLite")]
+    A["CPU worker prepares song"] --> B["Exclusive GPU lease"]
+    B --> C["Base search"]
+    C --> D["Force Greats search"]
+    D --> E["CPU worker replays witnesses"]
+    E -->|Wider page needed| B
+    E --> F["Canonicalize and merge into SQLite"]
 ```
+
+The CPU walk prepares the next DFS chunk while the executor scores the
+previous one. Prefetched rows can use an older, lower pruning floor. The
+host applies the current cutoff when accepting winners. Bulk scoring keeps
+Base stats and strict eligibility floors on the device until FG completes.
+A missing timeline after a reset requires another upload before Pincer DP.
+CPU prebuild workers recycle individually so a large chart can keep running.
 
 The main execution owners are:
 
@@ -112,31 +131,41 @@ This is separate from normal GPU scoring.
 
 ### Exact Voronoi & Pincer Branch-and-Cut search
 
-- `gear_optimizer/solver/exact_dual.py` extracts Base Pareto surfaces and computes five-price Base and ten-price
-  gem-capped FG dual bounds; FG surface extraction is on the GPU; `gear_optimizer/solver/exact_bnb.py` runs capless
-  hierarchical Branch-and-Cut + resumable chunked DFS;
-  `gear_optimizer/solver/search_inputs.py` holds `SearchInputs`.
+- `gear_optimizer/solver/lagrangian_dual.py` shares five-price bounds with reverse search.
+  `gear_optimizer/solver/exact_dual.py` owns surface extraction and gem-capped duals.
+  `gear_optimizer/solver/exact_base.py` and `gear_optimizer/solver/exact_fg.py`
+  coordinate the DFS walk, region bounds and cuts. The typed requests and replies
+  live in `gear_optimizer/solver/search_contracts.py`.
 - `gear_optimizer/gpu/exact_search.py` and `gear_optimizer/gpu/fg_scoring.py` execute
   exact Base and FG batch gem scoring, fused 3-wave 1-swap seeding/polish, Base
   Voronoi + 8x8 sub-box scanning, and FG point-wise Pincer scanning on the GPU;
   `gear_optimizer/gpu/device.py` holds a process's GPU state, song uploads, and
   per-song GPU Base Pincer DP witness tables.
-- `gear_optimizer/gpu/fields.py` declares the device fields; `gear_optimizer/gpu/kernels.py` and `gear_optimizer/gpu/scoring.py` run on them.
+- `gear_optimizer/gpu/fields.py` declares the device fields; `gear_optimizer/gpu/base_eval_kernels.py` and `gear_optimizer/gpu/scoring.py` run on them.
 
-Only `gear_optimizer/gpu/` and `gear_optimizer/reverse/gpu_lines.py` import Taichi; the solver, frontier, trace, and
-store layers run without loading it.
+Only `gear_optimizer/gpu/` imports Taichi. Its offline cache key includes every
+kernel module, including `gear_optimizer/gpu/reverse_lines.py` and
+`gear_optimizer/gpu/reverse_loadouts.py`. The domain, frontier, solver,
+trace and store packages stay usable without loading Taichi. Frontier versions
+are computed on demand. FG bundle builds use 256 striped file locks.
+
+On Windows, Taichi's advanced optimization pass can exceed the startup
+deadline on the Pincer kernel. The Windows default sets
+`TI_ADVANCED_OPTIMIZATION=0` unless the caller already specified a value.
+The service waits for Vulkan initialization before SciPy starts loading
+on the CPU threads to avoid a Windows loader deadlock.
 
 ### Exact score and timing authority
 
 - `gear_optimizer/solver/scoring/` owns integer score evaluation and canonical
   rescore.
-- `gear_optimizer/solver/fever_timeline.py` owns Fever timeline semantics.
+- `gear_optimizer/domain/fever_timeline.py` owns Fever timeline semantics.
 - `gear_optimizer/frontier/timeline_producer.py` constructs exact,
   non-dominated timing surfaces.
-- `gear_optimizer/solver/timing_envelope.py` applies the selected timing model:
+- `gear_optimizer/domain/timing_envelope.py` applies the selected timing model:
   `non-precise` (Perfects at chart time, early Greats only to order tied notes) or `precise`
   (hits anywhere inside their judgment windows, event-time fever). Clean official solves promote into the
-  canonical catalog (`evolution.db`), where schema v20 stores both timing modes side by side; uploaded charts stay
+  canonical catalog (`evolution.db`), where schema v21 stores both timing modes side by side; uploaded charts stay
   isolated. Hit guidance describes the selected mode's judgment and fever boundaries; neither mode promises the
   retired Frame-Safe guarantee at every frame timing.
 
@@ -191,29 +220,27 @@ results into its boards in one transaction.
   the row is typed, so the lookup itself only searches; and
 - `POST /frontiers/refresh` re-reads the chart list and looks for a new revision.
 
-Official charts solve on one warm process (`service_worker.py`), a custom item pool included; an uploaded chart gets a
-process of its own with throwaway frontier caches. `service_update.py` follows `origin/main`: a new commit lands between
-solves, new code restarts the service, and new `Data/` builds what it lacks.
+The HTTP entry point delegates to `gear_optimizer/service/http.py`. A
+`ServiceRuntime` owns admission, in-flight jobs, catalog state and the
+worker processes. A single warm solver runs two official preparation
+threads and one upload thread. Uploaded frontiers stay in request-local
+memory. Only the exact search and refill need exclusive GPU access.
+The independent reverse worker owns its lookup GPU context.
 
-```mermaid
-sequenceDiagram
-    participant Client
-    participant Service
-    participant Workspace
-    participant Optimizer
-    participant Database
+`POST /optimize` replies with `jobId`, `loadouts` and `traces`. Each loadout
+has the fields of `store.records.Loadout` plus nullable `meta_trace_hash`
+and `fg_trace_hash`. A non-null hash is the hexadecimal key of a witness
+in `traces`. Use `on_meta` and `on_fg` for membership. The response lists
+the meta board first and appends FG-only records. Uncommitted result
+timestamps are zero. Consumers of the previous nested details and force
+objects must update their decoders.
 
-    Client->>Service: POST /optimize
-    Service->>Workspace: Select warm solver (official) or isolated worker (upload)
-    Service->>Optimizer: Send JSON request over stdin to service_worker.py
-    Optimizer->>Database: Persist canonical results (and promote clean official solves)
-    Optimizer-->>Service: Return retained T5 loadouts over stdout
-    Service-->>Client: Return optimization response
-```
-
-Non-loopback binding requires `ROBEATSMETA_OPTIMIZER_API_TOKEN`. Each solve gets
-isolated data, configuration, binary-state, and database paths so concurrent
-requests cannot share mutable optimizer state.
+The solver replies with a small JSON routing header, a tab and the
+encoded body. The service forwards those bytes to the HTTP client.
+Clean official results enter a bounded background promotion queue.
+Catalog builds wait for a separate commit acknowledgment after releasing
+the solve slot. The updater drains work before a restart. A non-loopback
+listener requires `ROBEATSMETA_OPTIMIZER_API_TOKEN`.
 
 ## Core invariants
 

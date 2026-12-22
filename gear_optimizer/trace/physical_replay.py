@@ -10,9 +10,9 @@ import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.score import HEAD_NOTES
-from gear_optimizer.solver.timing_envelope import HELD_TAIL_TYPE, HELD_TAIL_WINDOW_SCALE, judgment_edges
+from gear_optimizer.domain.timing_envelope import HELD_TAIL_TYPE, HELD_TAIL_WINDOW_SCALE, judgment_edges
 from .reconstruct import UnplayableTrace
-from gear_optimizer.frontier.types import FgResponseSurface
+from gear_optimizer.domain.frontier_types import FgResponseSurface
 from .note_graph import (
     NotePlan,
     force_greats_plan,

@@ -46,5 +46,5 @@ def array_sig16(v: Any) -> bytes:
     h.update(int(arr_c.ndim).to_bytes(1, "little", signed=False))
     for d in arr_c.shape:
         h.update(int(d).to_bytes(4, "little", signed=False))
-    h.update(memoryview(arr_c).cast("B"))
+    h.update(arr_c.data.cast("B"))
     return h.digest()

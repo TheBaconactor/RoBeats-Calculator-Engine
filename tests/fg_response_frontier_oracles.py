@@ -17,7 +17,7 @@ from gear_optimizer.frontier.producer_batch import action_table
 from gear_optimizer.frontier.producer_batch import song_arrays
 from gear_optimizer.trace.reconstruct import _stored_section, section_table
 from gear_optimizer.trace.section_kernels import SectionContext
-from gear_optimizer.frontier.types import (
+from gear_optimizer.domain.frontier_types import (
     FgResponseFrontierResult,
     FgResponseSurface,
     )

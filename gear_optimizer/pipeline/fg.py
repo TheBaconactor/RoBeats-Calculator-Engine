@@ -11,6 +11,7 @@ import logging
 from collections.abc import Callable
 from heapq import heapify, heappop, heappush
 from typing import Any, NamedTuple
+from gear_optimizer.gamedata import Gear
 
 import numpy as np
 
@@ -19,7 +20,7 @@ from gear_optimizer.data.loadout_equivalence import effective_mini_signature_for
 from gear_optimizer.data.loadout_hashing import loadout_hash_from_sig_strings
 from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
 from gear_optimizer.pipeline.results import SolvedLoadout, SongSolve, solved_fg
-from gear_optimizer.pipeline.song import NativeSong
+from gear_optimizer.pipeline.song import NativeSong, SearchSong
 from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
 from gear_optimizer.solver.exact_bnb import (
     BatchEvaluator,
@@ -28,8 +29,9 @@ from gear_optimizer.solver.exact_bnb import (
     FgBatchEvaluator,
     FgPincerExtractor,
     PincerScanner,
-    solve_fg_exact,
+    FgSearchContext, FusedEvaluator,
 )
+from gear_optimizer.solver.exact_fg import solve_fg_exact
 from gear_optimizer.solver.loadout_selection import LoadoutSelection
 from gear_optimizer.trace.materialize import (
     FgTraceMaterializationCache,
@@ -37,7 +39,9 @@ from gear_optimizer.trace.materialize import (
 )
 from gear_optimizer.trace.reconstruct import UnplayableTrace
 from gear_optimizer.frontier.fg_cache import load_response_frontier_scoring_bundle
-from gear_optimizer.solver.fg_scoring import bundle_without_surface, fg_solve_result, score_fg_base_components
+from gear_optimizer.frontier.fg_cache_keys import response_axes
+from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierScoringBundle
+from gear_optimizer.solver.fg_scoring import ReplayAxes, bundle_without_surface, fg_solve_result, score_fg_base_components
 from gear_optimizer.stats import GEM_KINDS, apply_gems, gems
 
 logger = logging.getLogger(__name__)
@@ -45,16 +49,18 @@ logger = logging.getLogger(__name__)
 FG_PLAN_TRIES = 8
 
 
-def prepare_fg_static(song: NativeSong) -> None:
-    """The song's FG scoring bundle, loaded while nothing waits on it."""
-    prefetch = song.runtime.fg.fg_prefetch_future
-    if prefetch is not None:
-        song.runtime.fg.fg_prefetch_future = None
-        prefetch.result()
-    gpu_inputs = song.gpu_inputs
-    song.runtime.fg.fg_response_scoring_bundle = load_response_frontier_scoring_bundle(
-        gpu_inputs.timed_song, gpu_inputs.curves, bundle_key=song.runtime.fg.fg_bundle_key
-    )
+def prepare_fg_static(song: NativeSong | SearchSong) -> FgResponseFrontierScoringBundle:
+    """Load once per song, during search or at the first replay that needs another surface."""
+    fg = song.runtime.fg
+    if fg.fg_response_scoring_bundle is None:
+        if fg.fg_prefetch_future is not None:
+            fg.fg_prefetch_future.result()
+            fg.fg_prefetch_future = None
+        inputs = song.gpu_inputs
+        fg.fg_response_scoring_bundle = load_response_frontier_scoring_bundle(
+            inputs.timed_song, inputs.curves, bundle_key=fg.fg_bundle_key
+        )
+    return fg.fg_response_scoring_bundle
 
 
 class FgCandidates(NamedTuple):
@@ -65,7 +71,7 @@ class FgCandidates(NamedTuple):
 
 
 def fg_turn(
-    song: NativeSong,
+    song: NativeSong | SearchSong,
     base: ExactBaseSolve,
     *,
     payload: Any,
@@ -73,16 +79,19 @@ def fg_turn(
     extract_fg: FgPincerExtractor,
     evaluate_batch: BatchEvaluator,
     evaluate_fg: FgBatchEvaluator,
+    evaluate_bulk: FusedEvaluator,
     limit: int,
 ) -> FgCandidates:
     """Search FG against the selection and priced space from the same Base solve."""
     selection = base.selection
     if selection.scores.shape[0] == 0:
         return FgCandidates(selection, {}, 0)
+    bundle = song.runtime.fg.fg_response_scoring_bundle
+    assert bundle is not None, "FG search requires the prepared bundle"
     fg_exact = solve_fg_exact(
-        song.gpu_inputs, selection, (song.runtime.fg.fg_response_scoring_bundle, payload),
+        song.gpu_inputs, selection, (bundle, payload),
         limit=limit,
-        context=(base.dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg),
+        context=FgSearchContext(base.dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg, evaluate_bulk),
     )
     return _merge_fg(selection, fg_exact)
 
@@ -177,6 +186,10 @@ def finish_fg(song: NativeSong, candidates: FgCandidates, trace_cache: FgTraceMa
     pre-gem stats share one) and the FG results best_fg_results keeps."""
     gpu_inputs, fg = song.gpu_inputs, song.runtime.fg
     timed, curves, selected = gpu_inputs.timed_song, gpu_inputs.curves, gpu_inputs.meta_primary_color
+    # A remote winner already carries its surface. Decode the full bundle only for an unplayable plan.
+    axes = fg.fg_response_scoring_bundle
+    if axes is None:
+        axes = ReplayAxes(*response_axes(timed, curves)[1:])
     selection, fg_rows = candidates.selection, candidates.rows
     loadouts, base_stats, perfect_times = [], [], []
     items = gpu_inputs.registry.id_to_item
@@ -185,7 +198,13 @@ def finish_fg(song: NativeSong, candidates: FgCandidates, trace_cache: FgTraceMa
         loadouts.append(SolvedLoadout(tuple(names[:6]), tuple(names[6:]), tuple(allocation[k] for k in GEM_KINDS),
                                       apply_gems(pre_gem, allocation, selected), int(score)))
         base_stats.append(pre_gem)
-        perfect_times.append(sum(items[item_id].perfect_time for item_id in genome[:6] if item_id > 0))
+        perfect_time = 0
+        for item_id in genome[:6]:
+            if item_id > 0:
+                gear = items[item_id]
+                assert isinstance(gear, Gear)
+                perfect_time += gear.perfect_time
+        perfect_times.append(perfect_time)
     song_inputs = timed.fg_inputs
     solves: dict[tuple, Any] = {}
     jobs = []
@@ -196,7 +215,7 @@ def finish_fg(song: NativeSong, candidates: FgCandidates, trace_cache: FgTraceMa
         key = tuple(sorted(stats.items()))
         if key not in solves:
             solves[key] = fg_solve_result(
-                score_row=score_row, base_stats=stats, selected_color=selected, scoring_bundle=fg.fg_response_scoring_bundle,
+                score_row=score_row, base_stats=stats, selected_color=selected, scoring_bundle=axes,
             )
         if solves[key].best_score > loadouts[index].score:
             jobs.append((index, solves[key]))
@@ -213,7 +232,8 @@ def finish_fg(song: NativeSong, candidates: FgCandidates, trace_cache: FgTraceMa
 
     def next_best(index: int, result: Any) -> Any:
         stats = base_stats[index]
-        bundle = without[index] = bundle_without_surface(without.get(index, fg.fg_response_scoring_bundle), result.surface)
+        previous = without[index] if index in without else prepare_fg_static(song)
+        bundle = without[index] = bundle_without_surface(previous, result.surface)
         totals = loadout_totals(stats, song_inputs.primary_color, song_inputs.secondary_color)
         rows = score_fg_base_components(base_components=np.asarray([totals], dtype=np.int32), song=timed, curves=curves,
                                         selected_color=selected, scoring_bundle=bundle)

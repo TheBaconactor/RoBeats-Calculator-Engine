@@ -15,7 +15,7 @@ from gear_optimizer.core.file_lock import exclusive_file_lock
 from gear_optimizer.frontier.cache_scope import ephemeral_fg_store, frontier_cache_is_ephemeral
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import MAX_STAT
-from gear_optimizer.solver.timing_envelope import TimedSong
+from gear_optimizer.domain.timing_envelope import TimedSong
 
 from .cache import MemoryLru
 from .fg_cache_keys import fg_response_frontier_bundle_cache_key, response_axes
@@ -41,7 +41,7 @@ from .fg_cache_types import (
 )
 from .producer_batch import build_frontiers, song_arrays
 from .producer_kernels import HEAD_DOM_B, HEAD_DOM_C, HEAD_DOM_F
-from .types import SurfacePool
+from gear_optimizer.domain.frontier_types import SurfacePool
 
 # Decoded scoring bundles, keyed like the files (a few MB each, up to ~100 MB on the longest charts).
 _scoring_bundle_memory: MemoryLru[FgResponseFrontierScoringBundle] = MemoryLru(8)
@@ -58,14 +58,11 @@ def _fg_prefetch_executor() -> ThreadPoolExecutor:
         return _fg_io_prefetch_pool
 
 
-def prefetch_response_frontier_bundle(
-    song: TimedSong, curves: StatCurves
-) -> tuple[tuple, Future[bytes | None] | None]:
-    """Derive the FG bundle key once and, unless ephemeral or already resident, prefetch its raw .npz bytes off-thread."""
-    bundle_key = fg_response_frontier_bundle_cache_key(song, curves)
+def prefetch_response_frontier_bundle(bundle_key: tuple) -> Future[bytes | None] | None:
+    """Only the process running search needs to preload the scoring bundle."""
     if frontier_cache_is_ephemeral() or bundle_key in _scoring_bundle_memory:
-        return bundle_key, None
-    return bundle_key, _fg_prefetch_executor().submit(prefetch_compatible_bundle_bytes, bundle_key)
+        return None
+    return _fg_prefetch_executor().submit(prefetch_compatible_bundle_bytes, bundle_key)
 
 
 def scoring_bundle_from_payload(
@@ -284,7 +281,7 @@ def ensure_response_frontier_cache_for_song(
     started = time.perf_counter()
     source = "disk"
     bundle_path = FG_RESPONSE_FRONTIER_CACHE.file_path(bundle_key)
-    with _response_bundle_build_slot, exclusive_file_lock(bundle_path.parent / ".bundle_locks" / bundle_path.stem):
+    with _response_bundle_build_slot, exclusive_file_lock(_bundle_lock_path(bundle_path)):
         bundle = load_payload(bundle_key)
         missing = _missing_payload_keys(bundle, keys)
         if len(missing):
@@ -304,3 +301,6 @@ def scoring_bundle_covering(song: TimedSong, curves: StatCurves, stat_keys: np.n
         return cached
     ensure_response_frontier_cache_for_song(song, curves, stat_keys=stat_keys)
     return load_response_frontier_scoring_bundle(song, curves, stat_keys=stat_keys)
+
+def _bundle_lock_path(bundle_path):
+    return bundle_path.parent / ".bundle_locks" / f"stripe_{bundle_path.stem[:2]}.lock"

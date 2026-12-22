@@ -26,7 +26,7 @@ import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.score import HEAD_NOTES
-from gear_optimizer.solver.timing_envelope import FRAME_MARGIN_MS
+from gear_optimizer.domain.timing_envelope import FRAME_MARGIN_MS
 
 # The fastest rate the site offers.
 _FASTEST_FRAME_MS = 1000.0 / 360.0

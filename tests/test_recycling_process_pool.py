@@ -91,3 +91,25 @@ def test_recycling_process_pool_recovers_after_native_worker_exit() -> None:
 
         recovered = pool.submit(_return_process_identity, 2)
         assert recovered.result(timeout=30.0)[0] == 2
+
+
+def _hold_until_released(release):
+    deadline = time.monotonic() + 30.0
+    while not release.exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError("worker was never released")
+        time.sleep(0.02)
+
+
+def test_fast_worker_recycles_while_another_chart_is_still_building(tmp_path):
+    release = tmp_path / "release"
+    with BoundedRecyclingProcessPool(max_workers=2, max_tasks_per_worker=1) as pool:
+        slow = pool.submit(_hold_until_released, release)
+        try:
+            first = pool.submit(_return_process_identity, 1).result(timeout=10)
+            second = pool.submit(_return_process_identity, 2).result(timeout=10)
+            assert first[1] != second[1]
+            assert not slow.done()
+        finally:
+            release.touch()
+        slow.result(timeout=10)

@@ -155,29 +155,25 @@ class GpuExecutor:
             logger.warning("[GpuExecutor] Stop timed out; the owner thread is still alive.")
         self._thread = None
 
-    def call(
-        self,
-        fn: Callable[..., Any],
-        *args: Any,
-        on_submitted: Callable[[], None] | None = None,
-    ) -> Any:
-        """fn(*args) on the owner thread in the caller's contextvars, once the GPU init is done: its result, or its
-        exception. When `on_submitted` is given, `fn` receives it as `on_submitted=` so host work runs while submitted
-        GPU work executes. GpuFatalError if the init failed or timed out (the executor is stopped)."""
+    def wait_ready(self) -> None:
         if not self._ready.wait(_INIT_TIMEOUT_S) or self._init_error is not None:
             error = self._init_error
             self.stop()
             raise GpuFatalError(f"GPU executor Taichi init failed or timed out ({error})")
-        ctx = contextvars.copy_context()
-        kwargs: dict[str, Any] = {"on_submitted": on_submitted} if on_submitted is not None else {}
+
+    def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run fn on the owner thread in the caller's context, forwarding callbacks and keyword arguments."""
+        self.wait_ready()
         future: concurrent.futures.Future = concurrent.futures.Future()
-        self._calls.put((future, ctx, fn, args, kwargs))
-        done, _ = concurrent.futures.wait([future], timeout=self._call_timeout_s)
-        if not done:
+        self._calls.put((future, contextvars.copy_context(), fn, args, kwargs))
+        try:
+            return future.result(timeout=self._call_timeout_s)
+        except concurrent.futures.TimeoutError:
+            if future.done():  # The operation itself may have raised TimeoutError.
+                return future.result()
             message = f"GPU call {fn.__name__} timed out after {self._call_timeout_s:.1f}s"
             _stop_this_process(message)
-            raise GpuServiceTimeoutError(message)
-        return future.result()
+            raise GpuServiceTimeoutError(message) from None
 
     def request_abort(self, reason: str) -> None:
         """Abort the call in progress (the search checks between its steps) and refuse queued calls until start()."""
@@ -216,6 +212,12 @@ class GpuExecutor:
 
 
 _executor: GpuExecutor | None = None
+
+
+def assert_lookup_owner() -> None:
+    """Standalone reverse lookups own an isolated process. Never race a live search executor."""
+    if _executor is not None and _executor.is_running and threading.current_thread() is not _executor._thread:
+        raise RuntimeError("reverse lookup must run on the GPU owner thread or in its own process")
 
 
 def get_gpu_executor() -> GpuExecutor:

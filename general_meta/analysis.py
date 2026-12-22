@@ -18,7 +18,9 @@ from gear_optimizer.rules import GEM_BUDGET
 ELEMENT_ORDER: tuple[str, ...] = ("Chill", "Flow", "Rush", "Beat", "Vibe")
 _ELEMENT_RANK = {name: idx for idx, name in enumerate(ELEMENT_ORDER)}
 _GEM_KEYS = ("PP", "CM", "FM", "FT", "FF", "Element")  # the order of stats.GEM_KINDS: a row's stored gems
-_SLOT_ORDER = {"Hat": 0, "Neck": 1, "Face": 2, "Shirt": 3, "Back": 4, "Pants": 5, "Pant": 5}
+from gear_optimizer.gamedata import GEAR_SLOTS
+_SLOT_ORDER = {name: i for i, name in enumerate(GEAR_SLOTS)}
+_SLOT_ORDER["Pant"] = _SLOT_ORDER["Pants"]
 
 
 @dataclass(frozen=True, slots=True)

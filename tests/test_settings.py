@@ -33,6 +33,7 @@ def test_every_key_parses(tmp_path):
         "LoopForever = true\n"
         "[IterationEngine]\n"
         "SongRepeats = 4\n"
+        "GpuLeases = 5\n"
         "SongQueueLimit = 2\n"
         "MemorySoftLimitGB = 7.5\n"
         "MemorySoftLimitPercent = 0\n",
@@ -44,6 +45,7 @@ def test_every_key_parses(tmp_path):
         target_secondary="Flow|Beat",
         loop_forever=True,
         song_repeats=4,
+        gpu_leases=5,
         song_queue_limit=2,
         memory_soft_limit_gb=7.5,
         memory_soft_limit_percent=0.0,
@@ -83,6 +85,7 @@ def test_removed_or_unknown_keys_are_errors(tmp_path, text):
         ("[CalculateSong]\nLoopForever = maybe\n", "must be true/false"),
         ("[IterationEngine]\nSongRepeats = 0\n", ">= 1"),
         ("[IterationEngine]\nSongQueueLimit = -1\n", ">= 0"),
+        ("[IterationEngine]\nGpuLeases = -1\n", ">= 0"),
     ],
 )
 def test_malformed_values_are_errors(tmp_path, text, message):

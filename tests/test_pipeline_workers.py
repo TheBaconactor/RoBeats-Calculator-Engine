@@ -26,7 +26,7 @@ def _scripted_worker(worker, workers_total, pending, events, stop, memory_limit_
         if kind == "ok":
             events.send(("done", 0, int(value)))
         elif kind == "gpu":  # the best after, squared on the GPU process
-            events.send(("done", 0, executor.call(pow, int(value), 2)))
+            events.send(("done", 0, executor.search(int(value), "square", 2)))
         elif kind == "fail":
             events.send(("failed", "ValueError: bad chart", "Traceback"))
         elif kind == "crash":
@@ -46,22 +46,22 @@ def _broken_worker(worker, workers_total, pending, events, stop, memory_limit_by
     raise RuntimeError("cannot start")
 
 
-class _HostExecutor:
-    """A GPU executor that runs each call on the calling thread."""
+def _host_search(value, operation, limit):
+    if operation == "fail":
+        _fail(value)
+    if operation == "lost":
+        _lose_device()
+    if operation == "divmod":
+        return divmod(value, limit)
+    return pow(value, limit)
 
-    def call(self, fn, *args):
-        return fn(*args)
 
-    def stop(self):
-        pass
-
-
-def _host_gpu(calls, replies, stop):
+def _host_gpu(calls, replies, stop, leases):
     """A GPU process main without Taichi."""
-    workers._serve(calls, replies, stop, _HostExecutor())
+    workers._serve(calls, replies, stop, _host_search)
 
 
-def _dead_gpu(calls, replies, stop):
+def _dead_gpu(calls, replies, stop, leases):
     os._exit(1)
 
 
@@ -144,7 +144,7 @@ def gpu_process():
     the stop event)."""
     ctx = multiprocessing.get_context("spawn")
     calls, replies, stop = ctx.Queue(), [ctx.Queue(), ctx.Queue()], ctx.Event()
-    server = threading.Thread(target=workers._serve, args=(calls, replies, stop, _HostExecutor()), daemon=True)
+    server = threading.Thread(target=workers._serve, args=(calls, replies, stop, _host_search), daemon=True)
     server.start()
     yield workers._GpuClient(0, calls, replies[0], stop), workers._GpuClient(1, calls, replies[1], stop), replies, stop
     stop.set()
@@ -153,36 +153,89 @@ def gpu_process():
 
 def test_a_gpu_call_returns_its_result_to_the_worker_that_made_it(gpu_process):
     first, second, _replies, _stop = gpu_process
-    assert first.call(pow, 3, 2) == 9
-    assert second.call(pow, 2, 5) == 32
-    assert first.call(divmod, 7, 2) == (3, 1)
+    assert first.search(3, "square", 2) == 9
+    assert second.search(2, "square", 5) == 32
+    assert first.search(7, "divmod", 2) == (3, 1)
 
 
 def test_a_gpu_call_error_comes_back_with_the_gpu_process_traceback(gpu_process):
     first, _second, _replies, _stop = gpu_process
     with pytest.raises(RuntimeError, match=r"bad chart\nGPU process Traceback[\s\S]*ValueError: bad chart"):
-        first.call(_fail, "bad chart")
+        first.search("bad chart", "fail", 1)
     with pytest.raises(GpuFatalError, match="Vulkan device lost"):
-        first.call(_lose_device)
+        first.search(0, "lost", 1)
 
 
 def test_an_answer_left_for_a_replaced_worker_is_skipped(gpu_process):
     first, _second, replies, _stop = gpu_process
     replies[0].put(((0, 1), "the dead worker's table", None))
-    assert first.call(pow, 4, 2) == 16
+    assert first.search(4, "square", 2) == 16
 
 
 def test_a_stop_ends_the_wait_with_the_stop_abort(gpu_process):
     first, _second, _replies, stop = gpu_process
     stop.set()
     with pytest.raises(RuntimeError) as raised:
-        first.call(threading.Event().wait, 1)
+        first.search(1, "square", 2)
     assert is_stop_abort_exception(raised.value)
 
 
-def test_gpu_client_runs_on_submitted_locally_without_pickling(gpu_process):
-    first, _second, _replies, _stop = gpu_process
-    ran = []
-    # Local closure is unpicklable: _GpuClient must run it in the caller while the GPU side executes `pow`.
-    assert first.call(pow, 3, 4, on_submitted=lambda: ran.append(threading.current_thread().ident)) == 81
-    assert ran == [threading.current_thread().ident]
+def test_only_one_song_at_a_time_enters_each_search_process():
+    import queue
+    ctx = multiprocessing.get_context("spawn")
+    stop = ctx.Event()
+    calls, replies = ctx.Queue(), [ctx.Queue()]
+    entered = []
+    release = threading.Event()
+    started = threading.Event()
+
+    def search(song, key, limit):
+        entered.append(song)
+        if song == "A":
+            started.set()
+            release.wait(5)
+        return key
+
+    server = threading.Thread(target=workers._serve, args=(calls, replies, stop, search), daemon=True)
+    server.start()
+    for name in ("A", "B"):
+        calls.put((0, name, name, name, 51))
+    try:
+        assert started.wait(5)
+        with pytest.raises(queue.Empty):
+            replies[0].get(timeout=0.2)
+        assert entered == ["A"]
+        release.set()
+        assert [replies[0].get(timeout=5)[1] for _ in range(2)] == ["A", "B"]
+    finally:
+        release.set()
+        stop.set()
+        server.join(5)
+
+
+def test_pincer_rejects_a_mismatched_or_lost_resident_timeline(monkeypatch):
+    from gear_optimizer.gpu import device
+
+    monkeypatch.setattr(device, "_timeline_key", ("other",))
+    monkeypatch.setattr(device, "_pincer_dp_key", ("requested",))
+    with pytest.raises(RuntimeError, match="resident"):
+        device.ensure_pincer_base_dp(("requested",), None)
+    monkeypatch.setattr(device, "_timeline_key", None)
+    with pytest.raises(RuntimeError, match="resident"):
+        device.ensure_pincer_base_dp(("requested",), None)
+    with pytest.raises(RuntimeError, match="key"):
+        device.ensure_pincer_base_dp(None, None)
+
+
+@pytest.mark.parametrize("count,sizes", [(1, (1, 1)), (2, (1, 1)), (4, (2, 2)), (6, (3, 3)), (12, (8, 4)), (16, (10, 6))])
+def test_worker_budget_reserves_one_client_per_gpu_lease(count, sizes):
+    assert workers._pool_sizes(count) == sizes
+
+
+def test_auto_leases_consider_memory_and_explicit_leases_preserve_client_capacity():
+    assert workers._pool_sizes(16, memory_limit_bytes=8 * 1024**3) == (13, 3)
+    assert workers._pool_sizes(16, memory_limit_bytes=1) == (15, 1)
+    assert workers._pool_sizes(16, gpu_leases=5) == (11, 5)
+    assert workers._pool_sizes(16, gpu_leases=12) == (8, 8)
+    with pytest.raises(ValueError, match="gpu_leases"):
+        workers._pool_sizes(16, gpu_leases=-1)

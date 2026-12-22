@@ -92,7 +92,13 @@ def test_finish_fg_skips_non_winning_meta_loadouts(monkeypatch):
     fg_rows[(999, 0, 0, 0, 0, 0, 0)] = SimpleNamespace(best_score=150_000)
 
     monkeypatch.setattr(fg_stage, "_selected_surface", lambda _song, _sel, _rows: surface_rows)
-    monkeypatch.setattr(fg_stage, "fg_solve_result", lambda *, score_row, **_kw: score_row)
+
+    def replay(*, score_row, scoring_bundle, **_kw):
+        assert isinstance(scoring_bundle, fg_stage.ReplayAxes)
+        return score_row
+
+    monkeypatch.setattr(fg_stage, "response_axes", lambda *_: (None, (), (), ()))
+    monkeypatch.setattr(fg_stage, "fg_solve_result", replay)
     materialized: list[int] = []
 
     def fake_materialize(**kw):
@@ -114,7 +120,7 @@ def test_finish_fg_skips_non_winning_meta_loadouts(monkeypatch):
     )
     song = SimpleNamespace(
         gpu_inputs=gpu_inputs, config=SimpleNamespace(db_key="Song"),
-        runtime=SimpleNamespace(fg=SimpleNamespace(fg_response_scoring_bundle=SimpleNamespace(cache_key="k"))),
+        runtime=SimpleNamespace(fg=SimpleNamespace(fg_response_scoring_bundle=None)),
     )
     solved = fg_stage.finish_fg(song, fg_stage.FgCandidates(None, fg_rows, 0), fg_stage.FgTraceMaterializationCache())
     assert materialized == [150_000]
@@ -165,6 +171,16 @@ def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch, 
     monkeypatch.setattr(fg_stage, "fg_solve_result", lambda *, score_row, **_kw: score_row)
     monkeypatch.setattr(fg_stage, "bundle_without_surface", lambda bundle, exclude: bundle)
     monkeypatch.setattr(fg_stage, "score_fg_base_components", lambda **_kw: fg_rows)
+    loads = []
+    bundle = SimpleNamespace(cache_key="k")
+
+    def load_bundle(*_args, bundle_key):
+        assert materialized[-1][0] == 100_051
+        loads.append(bundle_key)
+        return bundle
+
+    monkeypatch.setattr(fg_stage, "load_response_frontier_scoring_bundle", load_bundle)
+    monkeypatch.setattr(fg_stage, "response_axes", lambda *_: (None, (), (), ()))
     releases = []
     monkeypatch.setattr(fg_cache, "release_fg_response_song_memory", releases.append)
     materialized, caches = [], []
@@ -192,7 +208,9 @@ def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch, 
     )
     song = SimpleNamespace(
         gpu_inputs=gpu_inputs, config=SimpleNamespace(db_key="Song"),
-        runtime=SimpleNamespace(fg=SimpleNamespace(fg_response_scoring_bundle=SimpleNamespace(cache_key="k"))),
+        runtime=SimpleNamespace(fg=SimpleNamespace(
+            fg_response_scoring_bundle=bundle if certified else None, fg_prefetch_future=None, fg_bundle_key="k",
+        )),
     )
 
     # The exact search stopped at 51 FG candidates. The worst candidate it
@@ -220,7 +238,9 @@ def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch, 
 
     assert expansions == ([] if certified else [2 * LOADOUTS_PER_SONG_LIMIT])
     assert caches[0] is caches[-1]
+    assert loads == ([] if certified else ["k"])
     assert releases == ["k"]
+    assert song.runtime.fg.fg_response_scoring_bundle is None
     assert sum(1 for base_score, _score in materialized if base_score == 100_051) == 2 * FG_PLAN_TRIES
     assert materialized[-1] == (100_000, 150_000)
     assert [index for index, _fg in solved.fg] == list(range(51, 2 * LOADOUTS_PER_SONG_LIMIT))

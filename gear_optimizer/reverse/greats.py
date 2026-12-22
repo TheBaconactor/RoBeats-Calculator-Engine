@@ -22,7 +22,7 @@ HEAD_LISTED = 3
 _LISTED_SETS = 1 << 12
 # The most Greats a class puts in the head.
 _HEAD_SPANNED = 16
-CLASS_COLUMNS = 9
+from gear_optimizer.domain.reverse import CLASS_COLUMNS
 _SUM_WORDS = (2 * MAX_STAT + 1 + 63) // 64
 ROW_COLUMNS = 8
 NOTE_COST = 1.0

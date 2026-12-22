@@ -37,7 +37,7 @@ import pytest
 
 from tests.fg_response_frontier_oracles import edge_end_oracle
 from gear_optimizer.core.time_quantize import quantize_to_int_ms
-from gear_optimizer.solver.timing_envelope import judgment_windows_ms, precise_envelopes
+from gear_optimizer.domain.timing_envelope import judgment_windows_ms, precise_envelopes
 
 # Perfect-hit window (ms): matches the optimizer envelope (timing_envelope.py defaults)
 # and the game's mid-stat Perfect window (GearStats get_perfect_upper_lower_time).

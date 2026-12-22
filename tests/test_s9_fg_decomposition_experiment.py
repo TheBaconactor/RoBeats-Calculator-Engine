@@ -27,7 +27,7 @@ os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join(os.path.dirname(__file__),
 
 from gear_optimizer.rules import MAX_STAT
 from tests.parity.score_math_reference import fast_calculate_score, lookup_reference_py
-from gear_optimizer.solver.fever_timeline import calculate_fever_timeline_indices
+from gear_optimizer.domain.fever_timeline import calculate_fever_timeline_indices
 
 
 def make_synthetic_song(n_notes=200, spacing_ms=80, fever_fill_rate=0.5, fever_time_stat=1.5):

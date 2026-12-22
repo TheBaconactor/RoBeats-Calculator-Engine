@@ -7,6 +7,7 @@ import time
 import numpy as np
 import pytest
 
+from gear_optimizer.domain.frontier_types import SurfacePool
 from gear_optimizer.frontier.fg_cache_patterns import surface_head_coeffs, surface_head_greats
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.rules import ELEMENT_GEM_GAIN, MAX_STAT, STAT_GEM_ELEMENT_GAIN, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
@@ -169,8 +170,7 @@ def test_parallel_search_equals_one_serial_call():
         loadouts, budgets, shared = _random_batch(count, seed)
         serial = search._score_grid_loadouts(loadouts, budgets, _floors(loadouts), *shared)
         parallel = search._score_on_cpu_cores(loadouts, budgets, _floors(loadouts), shared)
-        np.testing.assert_array_equal(parallel[0], serial[0])
-        np.testing.assert_array_equal(parallel[1], serial[1])
+        np.testing.assert_array_equal(parallel, serial)
 
 
 def test_winners_equal_trying_every_allocation():
@@ -182,11 +182,18 @@ def test_winners_equal_trying_every_allocation():
         (10, 11, ("Vibe", "Rush", "Beat")),  # selected off-color -> ft_caps / ff_caps False
     ):
         loadouts, budgets, shared = _random_batch(count, seed, colors, budget=14)
-        rows, winners = search._score_grid_loadouts(loadouts, budgets, _floors(loadouts), *shared)
-        for loadout, budget, row, winner in zip(loadouts, budgets, rows, winners):
-            expected_ftff, expected_row = _brute_force_row(loadout, budget, shared)
-            assert winner.tolist() == expected_ftff
-            assert row.tolist() == [int(value) for value in expected_row]
+        rows = search._score_grid_loadouts(loadouts, budgets, _floors(loadouts), *shared)
+        offsets, lengths, _, *arrays = shared[1]
+        pool = SurfacePool(offsets, lengths, *arrays)
+        hits = list(search.decoded_winners(pool, rows, loadouts, _floors(loadouts), budgets))
+        assert len(hits) == len(loadouts)
+        for i, key, win in hits:
+            expected_ftff, expected_row = _brute_force_row(loadouts[i], budgets[i], shared)
+            assert key == tuple(loadouts[i])
+            assert [win.ft, win.ff, rows[i, 7]] == expected_ftff
+            assert win.inner_row == tuple(expected_row)
+            surface = offsets[expected_ftff[2]] + expected_row[1]
+            assert win.surface == (*pool.pattern_words[pool.pattern_ids[surface]], *pool.counts[surface])
 
 
 def test_a_floor_at_the_best_score_still_finds_the_winner():
@@ -200,11 +207,10 @@ def test_a_floor_at_the_best_score_still_finds_the_winner():
     ):
         loadouts, budgets, shared = _random_batch(6, seed, colors, budget=18)
         expected = [_brute_force_row(loadout, budget, shared) for loadout, budget in zip(loadouts, budgets)]
-        rows, winners = search._score_grid_loadouts(
+        rows = search._score_grid_loadouts(
             loadouts, budgets, np.asarray([row[0] for _ftff, row in expected], dtype=np.int64), *shared
         )
-        assert winners.tolist() == [ftff for ftff, _row in expected]
-        assert rows.tolist() == [[int(value) for value in row] for _ftff, row in expected]
+        assert rows.tolist() == [[*row[:5], *ftff] for ftff, row in expected]
 
 
 @pytest.mark.parametrize("gem_bases, stats", [
@@ -332,12 +338,25 @@ def test_search_kernel_releases_the_gil():
 
 def test_floors_keep_every_loadout_that_reaches_them_exact():
     loadouts, budgets, shared = _random_batch(400, 6)
-    rows, winners = search._score_grid_loadouts(loadouts, budgets, _floors(loadouts), *shared)
+    rows = search._score_grid_loadouts(loadouts, budgets, _floors(loadouts), *shared)
     floors = rows[:, 0] + np.arange(loadouts.shape[0]) % 2  # every other loadout one point out of reach
-    got, got_winners = search._score_grid_loadouts(loadouts, budgets, floors, *shared)
+    got = search._score_grid_loadouts(loadouts, budgets, floors, *shared)
     for k in range(loadouts.shape[0]):
         if k % 2 == 0:
             np.testing.assert_array_equal(got[k], rows[k])
-            np.testing.assert_array_equal(got_winners[k], winners[k])
         else:
             assert got[k, 0] < floors[k]
+
+
+def test_unique_stats_keeps_first_encounter_order_and_the_lowest_floor():
+    from gear_optimizer.solver.fg_scoring import unique_stats
+
+    first = [8, 0, 10, 0, 0, 11, 0]
+    second = [1, 0, 10, 0, 0, 11, 0]
+    third = [1, 0, 10, 0, 0, 11, 1]
+    data = np.array([first, second, first, third, second], dtype=np.int32)
+    rows, floors = unique_stats(data, np.array([200, 50, 120, 90, 110]))
+    np.testing.assert_array_equal(rows, [first, second, third])
+    np.testing.assert_array_equal(floors, [120, 50, 90])
+    assert unique_stats(data, None)[1] is None
+    np.testing.assert_array_equal(unique_stats(data[:2], None)[0], data[:2])

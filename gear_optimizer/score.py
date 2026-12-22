@@ -159,11 +159,9 @@ def best_timeline_score(f: Factors, cell: TimelineCell, total_notes: int) -> tup
 
 
 @jit(nopython=True, cache=True, nogil=True)
-def _fg_surface_score_numba(scalars, ramp, fever_words, great_words, body_counts, total_notes):
+def _fg_surface_score_numba(scalars, ramp, fever_words, great_words, body_counts, head_len, body_total):
     base, combo, fever, great = scalars
     body_fever, body_great, body_fever_great = body_counts
-    head_len = min(total_notes, HEAD_NOTES)
-    body_total = max(0, total_notes - HEAD_NOTES)
     combo_value = np.int64(floor(base * combo))
     fever_value = np.int64(floor(base * combo * fever))
     normal_great_loss = max(np.int64(0), combo_value - np.int64(floor(great * combo)))
@@ -205,6 +203,6 @@ def fg_surface_score(f: Factors, surface: Any, total_notes: int) -> int:
             (int(surface.fever0), int(surface.fever1), int(surface.fever2), int(surface.fever3)),
             (int(surface.great0), int(surface.great1), int(surface.great2), int(surface.great3)),
             (body_fever, body_great, body_fever_great),
-            int(total_notes),
+            min(int(total_notes), HEAD_NOTES), body_total,
         )
     )

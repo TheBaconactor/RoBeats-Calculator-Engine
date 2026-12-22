@@ -279,7 +279,7 @@ def test_fg_response_prebuild_builds_a_missing_chart_and_skips_it_once_built(mon
     import numpy as np
 
     from gear_optimizer.frontier import fg_cache
-    from gear_optimizer.frontier.types import FgResponseFrontierResult, FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseFrontierResult, FgResponseSurface
     from tests.fg_cache_support import surface_frontier
 
     song_path = tmp_path / "Song.txt"

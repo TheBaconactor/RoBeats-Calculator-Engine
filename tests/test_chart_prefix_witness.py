@@ -56,7 +56,7 @@ def test_section_prefix_witness_matches_chart_prefix_witness_across_modes_and_bo
     held tails, dense chords, HEAD_NOTES boundary, late_great, run_end == n, precise/non-precise, and exact clock edges."""
     from gear_optimizer.chart import Chart
     from gear_optimizer.frontier.producer_batch import song_arrays
-    from gear_optimizer.solver.timing_envelope import HELD_TAIL_TYPE, time_song
+    from gear_optimizer.domain.timing_envelope import HELD_TAIL_TYPE, time_song
     from gear_optimizer.trace.activation_witness import (
         exact_label_hit_intervals,
         section_prefix_witness,

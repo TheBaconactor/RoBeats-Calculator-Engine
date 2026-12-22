@@ -51,6 +51,7 @@ def exclusive_file_lock(lock_path: Path, *, timeout_sec: float | None = None) ->
         if locked and os.name == "nt":
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        elif locked:
+        elif locked and os.name != "nt":
+            import fcntl
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         handle.close()

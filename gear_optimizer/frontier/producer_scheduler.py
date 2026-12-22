@@ -7,10 +7,11 @@ from typing import Callable
 
 import numpy as np
 
+from gear_optimizer.domain.frontier_types import FgResponseFrontierResult
+
 from . import producer_kernels as kernels
 from .producer_precompute import ActionTable, Geometry
 from .producer_reducer import SongBuild, fill_runs, reduce_geometries, threads_for
-from .types import FgResponseFrontierResult
 
 _TABLE_ROW_BYTES = 5 * np.dtype(np.int32).itemsize
 _Group = list[Geometry]  # the geometries that share a region table (precompute.canonical_groups)

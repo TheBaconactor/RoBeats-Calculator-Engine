@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from gear_optimizer.solver.scoring.fg_policy import FGSongInputs
+from gear_optimizer.domain.fg_policy import FGSongInputs
 
 
 def fg_song_inputs(

@@ -4,6 +4,8 @@ per song colors and catalog). The FG scoring bundle loads during the Base search
 from __future__ import annotations
 
 import hashlib
+import threading
+from gear_optimizer.gamedata import GEAR_SLOTS
 from collections import OrderedDict
 
 import numpy as np
@@ -12,6 +14,7 @@ from gear_optimizer.core.color_flags import build_color_flags
 from gear_optimizer.domain.jobs import SongTask
 from gear_optimizer.frontier.cache_scope import frontier_cache_is_ephemeral
 from gear_optimizer.frontier.fg_cache import prefetch_response_frontier_bundle
+from gear_optimizer.frontier.fg_cache_keys import fg_response_frontier_bundle_cache_key
 from gear_optimizer.pipeline.pools import gears_digest_bytes
 from gear_optimizer.pipeline.song import (
     NativeSong,
@@ -27,6 +30,7 @@ from gear_optimizer.solver.song_preparation import build_prepared_song_core
 
 # Per pool key (_pool_registry): the item registry, its GPU arrays, the FG effective-loadout tables, and the reachable
 # pre-gem (FT, FF) keys. Bounded: a long-lived worker adds one key per custom pool; the least recently used goes first.
+_CACHE_LOCK = threading.Lock()
 _PREP_CACHE_MAX = 32
 _PREP_CACHE: "OrderedDict[tuple, tuple[ItemRegistry, dict, tuple[np.ndarray, np.ndarray], np.ndarray]]" = OrderedDict()
 _SHORTLIST_CACHE: "OrderedDict[tuple, FtffShortlist]" = OrderedDict()
@@ -49,9 +53,6 @@ def _catalog_digest(gears_digest: bytes, song_minis) -> str:
     return digest.hexdigest()
 
 
-_SLOTS = ("Hat", "Neck", "Face", "Shirt", "Back", "Pants")
-
-
 def _pool_registry(gears, song_minis, primary: str, secondary: str, base_fixed_stats: np.ndarray):
     """The song's item registry, GPU arrays, effective-loadout tables (gear name rank, mini signature id),
     reachable pre-gem (FT, FF) keys, and content-derived pool key."""
@@ -60,25 +61,28 @@ def _pool_registry(gears, song_minis, primary: str, secondary: str, base_fixed_s
     targeting_minis = tuple(sorted(mini.name for mini in song_minis if mini.targets_song))
     fixed_key = tuple(int(x) for x in base_fixed_stats.ravel())
     gears_digest = gears_digest_bytes(gears)
-    pool_key = (primary, secondary, _SLOTS, targeting_minis, fixed_key, _catalog_digest(gears_digest, song_minis))
-    if pool_key in _PREP_CACHE:
-        _PREP_CACHE.move_to_end(pool_key)
-        return *_PREP_CACHE[pool_key], pool_key
+    pool_key = (primary, secondary, GEAR_SLOTS, targeting_minis, fixed_key, _catalog_digest(gears_digest, song_minis))
+    with _CACHE_LOCK:
+        if pool_key in _PREP_CACHE:
+            _PREP_CACHE.move_to_end(pool_key)
+            return *_PREP_CACHE[pool_key], pool_key
     gear_pool, mini_pool = initialize_pools(
-        gears, song_minis, primary, list(_SLOTS), s_color=secondary, gears_digest=gears_digest
+        gears, song_minis, primary, list(GEAR_SLOTS), s_color=secondary, gears_digest=gears_digest
     )
-    registry = ItemRegistry(gear_pool, mini_pool, list(_SLOTS))
+    registry = ItemRegistry(gear_pool, mini_pool, list(GEAR_SLOTS))
     gpu_data = registry.to_gpu_arrays()
-    prepared = _PREP_CACHE[pool_key] = (
+    prepared = (
         registry, gpu_data, effective_tables(registry, primary, secondary),
         reachable_ftff_keys(gpu_data["item_stats"], gpu_data["slot_start"], gpu_data["slot_count"], base_fixed_stats),
     )
-    if len(_PREP_CACHE) > _PREP_CACHE_MAX:
-        _PREP_CACHE.popitem(last=False)
+    with _CACHE_LOCK:
+        _PREP_CACHE[pool_key] = prepared
+        if len(_PREP_CACHE) > _PREP_CACHE_MAX:
+            _PREP_CACHE.popitem(last=False)
     return *prepared, pool_key
 
 
-def prepare_native_song(task: SongTask) -> NativeSong:
+def prepare_native_song(task: SongTask, *, prefetch_fg: bool = True) -> NativeSong:
     """Prepare the song's item pools, FT/FF shortlist, and timeline frontier off the GPU owner thread."""
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 
@@ -87,7 +91,8 @@ def prepare_native_song(task: SongTask) -> NativeSong:
         fp=task.file_path, found_song_name=task.song_name, mode=task.mode, minis=context.minis, chart=task.chart
     )
     timed_song = core.song
-    fg_bundle_key, fg_prefetch = prefetch_response_frontier_bundle(timed_song, context.curves)
+    fg_bundle_key = fg_response_frontier_bundle_cache_key(timed_song, context.curves)
+    fg_prefetch = prefetch_response_frontier_bundle(fg_bundle_key) if prefetch_fg else None
     primary, secondary = timed_song.chart.primary, timed_song.chart.secondary
     base_fixed_stats = np.asarray(build_stats_array(core.fixed_stats), dtype=np.int32)
     registry, gpu_data, (fg_gear_name_rank, fg_mini_sig_id), reach, pool_key = _pool_registry(
@@ -100,15 +105,17 @@ def prepare_native_song(task: SongTask) -> NativeSong:
     payload = frontier_load.payload
     ephemeral = frontier_cache_is_ephemeral()
     shortlist_key = (frontier_load.cache_key, tuple(sorted(color_flags.items())), pool_key)
-    shortlist = None if ephemeral else _SHORTLIST_CACHE.get(shortlist_key)
-    if shortlist is not None:
-        _SHORTLIST_CACHE.move_to_end(shortlist_key)
-    else:
+    with _CACHE_LOCK:
+        shortlist = None if ephemeral else _SHORTLIST_CACHE.get(shortlist_key)
+        if shortlist is not None:
+            _SHORTLIST_CACHE.move_to_end(shortlist_key)
+    if shortlist is None:
         shortlist = ftff_shortlist(payload, reach=reach, color_flags=color_flags)
         if not ephemeral:
-            _SHORTLIST_CACHE[shortlist_key] = shortlist
-            if len(_SHORTLIST_CACHE) > _PREP_CACHE_MAX:
-                _SHORTLIST_CACHE.popitem(last=False)
+            with _CACHE_LOCK:
+                _SHORTLIST_CACHE[shortlist_key] = shortlist
+                if len(_SHORTLIST_CACHE) > _PREP_CACHE_MAX:
+                    _SHORTLIST_CACHE.popitem(last=False)
     song = NativeSong(
         config=NativeSongConfig(
             song_name=task.song_name,

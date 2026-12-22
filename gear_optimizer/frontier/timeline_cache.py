@@ -5,6 +5,7 @@ Host-side, no Taichi: scoring, the prebuild and the website read it here; gpu.de
 
 import contextlib
 import io
+from functools import cache
 import logging
 import time
 from pathlib import Path
@@ -31,7 +32,7 @@ from gear_optimizer.frontier.timeline_producer import (
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import MAX_STAT
 from gear_optimizer.settings import paths
-from gear_optimizer.solver.timing_envelope import TimedSong, fever_axes
+from gear_optimizer.domain.timing_envelope import TimedSong, fever_axes
 
 
 logger = logging.getLogger(__name__)
@@ -62,10 +63,12 @@ _TIMELINE_DP_SOURCES = (
     Path(__file__).resolve().parent / "timeline_producer.py",
     Path(__file__).resolve().parent / "timeline_cache_serde.py",
     Path(__file__).resolve().parent / "fg_cache_patterns.py",
-    Path(__file__).resolve().parents[1] / "solver" / "fever_timeline.py",
+    Path(__file__).resolve().parents[1] / "domain" / "fever_timeline.py",
     *FRONTIER_PRODUCER_SOURCES,
 )
-_FRONTIER_DISK_CACHE_VERSION = cache_version(_FRONTIER_DISK_CACHE_BASE_VERSION, _TIMELINE_DP_SOURCES)
+@cache
+def timeline_version() -> str:
+    return cache_version(_FRONTIER_DISK_CACHE_BASE_VERSION, _TIMELINE_DP_SOURCES)
 # Exact cache compatibility is explicit and non-transitive: a version reads an older version's payloads only when it
 # lists that version here, after a byte gate proved the persisted payloads identical. The version history is in git.
 _EXACT_COMPATIBLE_TIMELINE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
@@ -89,6 +92,11 @@ _EXACT_COMPATIBLE_TIMELINE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
     "exact-frontier-v12+logic-ee8cdeed4425": (
         "exact-frontier-v12+logic-82c968dfb744",
     ),
+    # Producer split: gate compared all 864 arrays across 16 charts and both modes.
+    "exact-frontier-v12+logic-ef490b1cc68f": (
+        "exact-frontier-v12+logic-ee8cdeed4425",
+        "exact-frontier-v12+logic-82c968dfb744",
+    ),
 }
 
 
@@ -96,7 +104,7 @@ def _song_cache_key(song: TimedSong, curves: StatCurves) -> tuple:
     """The key of the payload file serving `song`: the version, the song's timing and the FT/FF axes. The payload
     depends on no other curve, so the startup prebuild and runtime scoring share one file."""
     return (
-        _FRONTIER_DISK_CACHE_VERSION,
+        timeline_version(),
         song.timeline_key,
         bytes(array_sig16(curves.f32["Fever Time"])),
         bytes(array_sig16(curves.f32["Fever Fill Rate"])),
@@ -144,7 +152,7 @@ TIMELINE_FRONTIER_CACHE = FrontierCache(
     name="timeline",
     log_label="[TimelineCache]",
     directory=_frontier_disk_cache_dir,
-    version=lambda: _FRONTIER_DISK_CACHE_VERSION,
+    version=lambda: timeline_version(),
     predecessors=_EXACT_COMPATIBLE_TIMELINE_PREDECESSOR_VERSIONS,
     is_complete=timeline_frontier_cache_file_is_complete,
     song_key=_song_cache_key,
@@ -182,8 +190,9 @@ def _cached_frontier_payload(cache_key: tuple) -> tuple[TimelineFrontierGridPayl
     global _last_served_payload
     raw = _frontier_payload_memory.get(cache_key)
     if raw is not None:
-        if _last_served_payload is not None and _last_served_payload[0] is raw:
-            return _last_served_payload[1], "memory"
+        last = _last_served_payload
+        if last is not None and last[0] is raw:
+            return last[1], "memory"
         cached = _decode_frontier_payload_npz(raw)
         if cached is None:
             raise ValueError("timeline frontier memory cache holds an incompatible payload")
@@ -279,7 +288,7 @@ def build_or_load_timeline_frontier_payload(
     payload, cache_source = _cached_frontier_payload(cache_key)
     if payload is None:
         payload = build_timeline_payload(song, curves)
-        raw = encode_payload_npz(payload, _FRONTIER_DISK_CACHE_VERSION)
+        raw = encode_payload_npz(payload, timeline_version())
         _save_frontier_payload(cache_key, raw)
         _frontier_payload_memory.put(cache_key, raw)
         cache_source = "built"

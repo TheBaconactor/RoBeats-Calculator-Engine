@@ -10,7 +10,7 @@ import numpy as np
 from gear_optimizer.rules import MAX_STAT
 
 from .cache import FRONTIER_PRODUCER_SOURCES, cache_version
-from .types import FgResponseFrontierResult, FgResponseSurface, SurfacePool
+from gear_optimizer.domain.frontier_types import FgResponseFrontierResult, FgResponseSurface, SurfacePool
 
 # The FG response-frontier cache version: a hand-kept base version plus a fingerprint of every module that co-determines
 # the cached bundles (_FG_DP_SOURCES), so a logic change there rotates it by itself. Bump the base version when bundle
@@ -24,12 +24,14 @@ _HERE = Path(__file__).resolve().parent
 # build/search/pack path, add it here (the base version stays the human backstop).
 _FG_DP_SOURCES = (
     *FRONTIER_PRODUCER_SOURCES,
-    _HERE.parent / "solver" / "scoring" / "fg_policy.py",
+    _HERE.parent / "domain" / "fg_policy.py",
     _HERE / "fg_cache_keys.py",
     _HERE / "fg_cache_patterns.py",
     _HERE / "fg_cache_serde.py",
 )
-FG_RESPONSE_CACHE_VERSION = cache_version(_FG_RESPONSE_CACHE_BASE_VERSION, _FG_DP_SOURCES)
+@lru_cache(maxsize=1)
+def response_version() -> str:
+    return cache_version(_FG_RESPONSE_CACHE_BASE_VERSION, _FG_DP_SOURCES)
 
 
 @lru_cache(maxsize=1)

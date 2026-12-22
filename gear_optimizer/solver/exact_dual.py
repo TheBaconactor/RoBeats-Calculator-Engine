@@ -17,34 +17,38 @@ import numpy as np
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import (
+    ELEMENT_GEM_GAIN,
     GEM_BUDGET,
     MAX_STAT,
     STAT_GEM_ELEMENT_GAIN,
     STAT_GEM_GAIN_FEVER,
     STAT_GEM_GAIN_NORMAL,
-    ELEMENT_GEM_GAIN,
 )
 
+from .base_stats import color_weights
+from .lagrangian_dual import (
+    _BOUND_EPS,
+    add_gems,
+    eval_vertex,
+    gem_maxima,
+    gem_price_caps,
+    optimize_prices,
+    peak_target,
+    points_conjugate,
+    priced_items,
+    selected_stats,
+    timing_relief,
+)
 from .search_inputs import SearchInputs
 
-_BOUND_EPS = 1.0e-5
 _INIT_SHARPEN = 4
 _SUBGRAD_STEPS = 50
 _PINCER_SUBGRAD_STEPS = 90
 _PINCER_K_MAX = 12
-_STAT_GAINS = (
-    STAT_GEM_GAIN_NORMAL,
-    STAT_GEM_GAIN_NORMAL,
-    STAT_GEM_GAIN_FEVER,
-    STAT_GEM_GAIN_FEVER,
-    STAT_GEM_GAIN_FEVER,
-)
+_STAT_GAINS = (STAT_GEM_GAIN_NORMAL,) * 2 + (STAT_GEM_GAIN_FEVER,) * 3
 
 
-# --- 1. Exact Base Pareto Surface Extraction ------------------------------------------------------------------
-
-
-@jit(nopython=True, cache=True)
+@jit()
 def _build_cells_csr(n_u, counts, tri_u, tri_ft, tri_ff, n_tri):
     cstart = np.empty(n_u + 1, dtype=np.int32)
     cur = 0
@@ -174,15 +178,10 @@ def _extract_base_surfaces(grid_offset, grid_count, pool_arrays, ftff_box):
     return active_shapes, cstart, cft, cff
 
 
-# --- 2. Priced Loadout Space, 5-Price Dual, and 10-Price Gem-Capped Pincer Dual -------------------------------
-
-
 def _build_priced_space(inputs: SearchInputs):
     """Build compact `(space, orig_ids, min_clamped, max_gem, max_pre_pp)` in `[PP, CM, FM, FT, FF, elem]`."""
     cf = inputs.color_flags
-    p_cols = (cf["is_p_ft"], cf["is_p_ff"], cf["is_p_fm"], cf["is_p_cm"], cf["is_p_pp"])
-    s_cols = (cf["is_s_ft"], cf["is_s_ff"], cf["is_s_fm"], cf["is_s_cm"], cf["is_s_pp"])
-    elem_w = np.array([2 * p_cols[k] + s_cols[k] for k in range(5)], dtype=np.int64)
+    elem_w = color_weights(cf) @ np.array([2, 1], dtype=np.int64)
 
     def to_row6(arr: np.ndarray) -> np.ndarray:
         out = np.empty((*arr.shape[:-1], 6), dtype=np.int64)
@@ -191,44 +190,31 @@ def _build_priced_space(inputs: SearchInputs):
         return out
 
     fixed6 = to_row6(inputs.base_fixed_stats_arr)
-    slot_rows, slot_ids, starts = [], [], [0]
-    s_starts, s_counts = inputs.slot_start.tolist(), inputs.slot_count.tolist()
-    for s in range(7):
-        st, cnt = s_starts[s], s_counts[s]
-        if s < 6 and cnt == 0:
-            st, cnt = 0, 1  # Reserved empty gear row.
-        slot_rows.append(to_row6(inputs.item_stats[st : st + cnt]))
-        slot_ids.append(np.arange(st, st + cnt, dtype=np.int32))
-        starts.append(starts[-1] + cnt)
-    items6 = np.concatenate(slot_rows, axis=0)
-    orig_ids = np.concatenate(slot_ids, axis=0)
-    starts_arr = np.asarray(starts, dtype=np.int64)
+    slot_ids = []
+    for start, count in zip(inputs.slot_start[:7], inputs.slot_count[:7], strict=True):
+        # ID zero represents a missing gear slot.
+        slot_ids.append(np.arange(start, start + count, dtype=np.int32) if count else np.zeros(1, dtype=np.int32))
+    if len(slot_ids[6]) < 3:
+        raise ValueError("Exact search requires at least three distinct minis")
+    orig_ids = np.concatenate(slot_ids)
+    starts_arr = np.cumsum([0, *map(len, slot_ids)], dtype=np.int64)
+    items6 = to_row6(inputs.item_stats[orig_ids])
     # Lossless stat clamping: when no item or fixed base is negative in stat d, points above MAX_STAT can never change
     # clamped post-gem stats, pre-gem lower bounds (<= MAX_STAT), or hard upper bounds (< MAX_STAT).
     for d in range(5):
         if fixed6[d] >= 0 and items6[:, d].min() >= 0:
-            if fixed6[d] > MAX_STAT:
-                fixed6[d] = MAX_STAT
+            fixed6[d] = min(fixed6[d], MAX_STAT)
             np.minimum(items6[:, d], MAX_STAT, out=items6[:, d])
 
-    gems6 = np.zeros((6, 6), dtype=np.int64)
-    p_gem = (cf["is_p_pp"], cf["is_p_cm"], cf["is_p_fm"], cf["is_p_ft"], cf["is_p_ff"])
-    s_gem = (cf["is_s_pp"], cf["is_s_cm"], cf["is_s_fm"], cf["is_s_ft"], cf["is_s_ff"])
-    for d in range(5):
-        gems6[d, d] = _STAT_GAINS[d]
-        gems6[d, 5] = STAT_GEM_ELEMENT_GAIN * (2 * p_gem[d] + s_gem[d])
-    gems6[5, 5] = ELEMENT_GEM_GAIN * (2 * cf["is_p_ov"] + cf["is_s_ov"])
+    gems6 = np.diag([*_STAT_GAINS, 0]).astype(np.int64)
+    for d, kind in enumerate(("pp", "cm", "fm", "ft", "ff", "ov")):
+        gain = ELEMENT_GEM_GAIN if kind == "ov" else STAT_GEM_ELEMENT_GAIN
+        gems6[d, 5] = gain * (2 * cf[f"is_p_{kind}"] + cf[f"is_s_{kind}"])
 
-    min_s, max_s = fixed6[:5].copy(), fixed6[:5].copy()
-    for s in range(6):
-        span = items6[starts_arr[s] : starts_arr[s + 1], :5]
-        min_s += span.min(axis=0)
-        max_s += span.max(axis=0)
-    mspan = items6[starts_arr[6] : starts_arr[7], :5]
-    for d in range(5):
-        col = np.sort(mspan[:, d])
-        min_s[d] += col[0] + col[1] + col[2]
-        max_s[d] += col[-1] + col[-2] + col[-3]
+    gear = items6[:starts_arr[6], :5]
+    minis = np.sort(items6[starts_arr[6]:, :5], axis=0)
+    min_s = fixed6[:5] + np.minimum.reduceat(gear, starts_arr[:6]).sum(axis=0) + minis[:3].sum(axis=0)
+    max_s = fixed6[:5] + np.maximum.reduceat(gear, starts_arr[:6]).sum(axis=0) + minis[-3:].sum(axis=0)
     max_pre_pp = int(max_s[0])
     gains_arr = np.asarray(_STAT_GAINS, dtype=np.int64)
     return (
@@ -299,182 +285,53 @@ def _reduce_dual_space(space: tuple, orig_ids: np.ndarray, *, signed: bool) -> D
     return DualPool((items[take], reduced_starts, gems, fixed), orig_ids[take])
 
 
-@jit(inline="always")
-def _row_worth(row, prices):
-    return (
-        float(row[5]) + prices[0] * row[0] + prices[1] * row[1]
-        + prices[2] * row[2] + prices[3] * row[3] + prices[4] * row[4]
-    )
-
-
-@jit(nopython=True, cache=True)
-def _eval_vertex(space, points, pp_box, prices, used_out, winner_out):
-    items, starts, gems, fixed = space
-    min_pp, max_pp = pp_box
-    used_out[:] = fixed[:5]
-    total = _row_worth(fixed, prices)
-    for s in range(6):
-        best, chosen = -1.0e18, starts[s]
-        for i in range(starts[s], starts[s + 1]):
-            v = _row_worth(items[i], prices)
-            if v > best:
-                best, chosen = v, i
-        total += best
-        winner_out[s] = chosen
-        used_out += items[chosen, :5]
-    f1 = f2 = f3 = -1.0e18
-    i1 = i2 = i3 = starts[6]
-    for i in range(starts[6], starts[7]):
-        v = _row_worth(items[i], prices)
-        if v > f1:
-            f3, i3, f2, i2, f1, i1 = f2, i2, f1, i1, v, i
-        elif v > f2:
-            f3, i3, f2, i2 = f2, i2, v, i
-        elif v > f3:
-            f3, i3 = v, i
-    total += f1 + f2 + f3
-    winner_out[6], winner_out[7], winner_out[8] = i1, i2, i3
-    used_out += items[i1, :5] + items[i2, :5] + items[i3, :5]
-    gbest, gchosen = 0.0, -1
-    for g in range(gems.shape[0]):
-        v = _row_worth(gems[g], prices)
-        if v > gbest:
-            gbest, gchosen = v, g
-    total += GEM_BUDGET * gbest
-    if gchosen >= 0:
-        used_out += GEM_BUDGET * gems[gchosen, :5]
-    pp_best, pp_stat = -1.0e18, min_pp
-    for s in range(min_pp, max_pp + 1):
-        v = points[s] - prices[0] * s
-        if v > pp_best:
-            pp_best, pp_stat = v, s
-    total += pp_best
-    used_out[0] -= pp_stat
-    return total + _BOUND_EPS
-
-
-@jit(nopython=True, cache=True)
-def _optimize_vertex_at(space, points, pp_box, target_stats, init_prices, steps):
-    cur = np.maximum(init_prices, 0.0)
-    best_p = cur.copy()
-    best_b = best_v = 1.0e18
-    used = np.zeros(5, dtype=np.float64)
-    winner = np.empty(9, dtype=np.int64)
-    step, decay = 1.0, 0.02 ** (1.0 / steps)
-    for _ in range(steps):
-        v_tot = _eval_vertex(space, points, pp_box, cur, used, winner)
-        bound = v_tot
-        for d in range(1, 5):
-            bound -= cur[d] * target_stats[d]
-            used[d] -= target_stats[d]
-        if bound < best_b:
-            best_b, best_v = bound, v_tot
-            best_p[:] = cur
-        norm = np.sqrt(used[0] ** 2 + used[1] ** 2 + used[2] ** 2 + used[3] ** 2 + used[4] ** 2)
-        if norm < 1.0e-9:
-            break
-        for d in range(5):
-            nxt = cur[d] - step * used[d] / norm
-            cur[d] = nxt if nxt > 0.0 else 0.0
-        step *= decay
-    return best_v, best_p
-
-
 @jit(nopython=True, cache=True)
 def _precompute_pincer_costs(points, min_pp, gems6, k_max):
     """Exact 2D `(a FT, b FF)` + pure CM/FM worst-case `(pp+elem)` swap costs for Step-Up Base dominance.
 
     Rows `0..k_max`: exact `a` FT + `b` FF gems (`a + b <= k_max`); row `k_max + 1`: pure CM; row `k_max + 2`: pure FM.
     """
-    w_pp, w_cm, w_fm = float(gems6[0, 5]), float(gems6[1, 5]), float(gems6[2, 5])
-    w_ft, w_ff, w_ov = float(gems6[3, 5]), float(gems6[4, 5]), float(gems6[5, 5])
+    w_pp, w_cm, w_fm, w_ft, w_ff, w_ov = gems6[:, 5].astype(np.float64)
     w_ov_m_ft, w_ov_m_ff = w_ov - w_ft, w_ov - w_ff
-    c_ft = w_ov_m_ft if w_ov_m_ft > 0.0 else 0.0
-    c_ff = w_ov_m_ff if w_ov_m_ff > 0.0 else 0.0
-    c_cm = w_ov - w_cm if w_ov > w_cm else 0.0
-    c_fm = w_ov - w_fm if w_ov > w_fm else 0.0
+    c_ft, c_ff = max(0.0, w_ov_m_ft), max(0.0, w_ov_m_ff)
 
-    max_pp_drop = np.zeros(k_max + 1, dtype=np.float64)
-    for j in range(1, k_max + 1):
-        best = 0.0
+    # For a given gem count the worst loss is independent of the replacement gems.
+    pp_loss = np.zeros(k_max + 1)
+    free_loss = np.zeros(k_max + 1)
+    for k in range(1, k_max + 1):
         for s in range(min_pp, MAX_STAT + 1):
-            s0 = s - STAT_GEM_GAIN_NORMAL * j
-            if s0 < min_pp:
-                s0 = min_pp
-            d = points[s] - points[s0]
-            if d > best:
-                best = d
-        max_pp_drop[j] = best
+            lower = max(min_pp, s - STAT_GEM_GAIN_NORMAL * k)
+            pp_loss[k] = max(pp_loss[k], points[s] - points[lower])
+        for j in range(k + 1):
+            free_loss[k] = max(free_loss[k], pp_loss[j] + j * w_pp + (k - j) * w_ov)
 
-    n_rows = k_max + 3
-    cost_e = np.zeros((n_rows, k_max + 1), dtype=np.float64)
-    cost_f = np.zeros((n_rows, k_max + 1), dtype=np.float64)
-    for a in range(k_max + 1):
-        for b in range(k_max + 1 - a):
-            k = a + b
-            if k == 0:
-                continue
-            cost_e[a, b] = float(a) * c_ft + float(b) * c_ff
-            gain = float(a) * w_ft + float(b) * w_ff
-            best = 0.0
-            for j in range(k + 1):
-                loss = max_pp_drop[j] + j * w_pp + (k - j) * w_ov - gain
-                if loss > best:
-                    best = loss
-            cost_f[a, b] = best
-    for idx, (c_ax, w_ax) in enumerate(((c_cm, w_cm), (c_fm, w_fm))):
-        row = k_max + 1 + idx
-        for k in range(1, k_max + 1):
-            cost_e[row, k] = float(k) * c_ax
-            best = 0.0
-            for j in range(k + 1):
-                loss = max_pp_drop[j] + j * w_pp + (k - j) * w_ov - float(k) * w_ax
-                if loss > best:
-                    best = loss
-            cost_f[row, k] = best
+    cost_e = np.zeros((k_max + 3, k_max + 1))
+    cost_f = np.zeros_like(cost_e)
+    for k in range(1, k_max + 1):
+        for a in range(k + 1):
+            b = k - a
+            cost_e[a, b] = a * c_ft + b * c_ff
+            cost_f[a, b] = max(0.0, free_loss[k] - (a * w_ft + b * w_ff))
+        for row, worth in enumerate((w_cm, w_fm), k_max + 1):
+            cost_e[row, k] = k * max(0.0, w_ov - worth)
+            cost_f[row, k] = max(0.0, free_loss[k] - k * worth)
     return cost_e, cost_f, w_ov_m_ff, w_ov_m_ft
 
 
 @jit(nopython=True, cache=True)
 def _eval_10p_caps_batch(space, points, pp_box, max_pre_pp, lams, mus):
     """Exact gem-capped vertex values `v_elem[j, k]` (`g_ov <= k`) and `v_free[j, k]` (`g_pp+g_ov <= k`)."""
-    items, starts, gems, fixed = space
     min_pp, max_pp = pp_box
     n_j = lams.shape[0]
     v_elem = np.empty((n_j, GEM_BUDGET + 1), dtype=np.float64)
     v_free = np.empty((n_j, GEM_BUDGET + 1), dtype=np.float64)
+    item_prices = np.empty(5)
     pp_prefix = np.empty(max_pp - min_pp + 1, dtype=np.float64)
     for j in range(n_j):
-        lam, mu = lams[j], mus[j]
-        tot_p = lam + mu
-        v_items = _row_worth(fixed, tot_p)
-        for s in range(6):
-            best = -1.0e18
-            for i in range(starts[s], starts[s + 1]):
-                w = _row_worth(items[i], tot_p)
-                if w > best:
-                    best = w
-            v_items += best
-        f1 = f2 = f3 = -1.0e18
-        for i in range(starts[6], starts[7]):
-            w = _row_worth(items[i], tot_p)
-            if w > f1:
-                f3, f2, f1 = f2, f1, w
-            elif w > f2:
-                f3, f2 = f2, w
-            elif w > f3:
-                f3 = w
-        v_items += f1 + f2 + f3
-
-        b_all = b_ne = b_s4 = 0.0
-        for g in range(6):
-            w = _row_worth(gems[g], lam)
-            if w > b_all:
-                b_all = w
-            if g < 5 and w > b_ne:
-                b_ne = w
-            if 1 <= g <= 4 and w > b_s4:
-                b_s4 = w
+        lam = lams[j]
+        np.add(lam, mus[j], item_prices)
+        v_items = priced_items(space, item_prices)
+        (b_all, _), (b_ne, _), (b_s4, _) = gem_maxima(space[2], lam)
 
         pp_all = -1.0e18
         for s in range(min_pp, max_pp + 1):
@@ -496,106 +353,54 @@ def _optimize_10p_at(space, points, pp_box, max_pre_pp, target_post, pre_lo, k_c
 
     Allows `lam[d] < 0` for `d in 1..4` whenever `0 < target_post[d] < MAX_STAT` (exact equality `S_d + gain_d g_d = t_d`).
     """
-    items, starts, gems, fixed = space
+    gems = space[2]
     min_pp, max_pp = pp_box
     ke, kf = int(k_caps[0]), int(k_caps[1])
     pp_hi_f = min(max_pp, max(min_pp, max_pre_pp + STAT_GEM_GAIN_NORMAL * kf))
     lam = init_lam.copy()
-    if lam[0] < 0.0:
-        lam[0] = 0.0
-    free_sign = np.zeros(5, dtype=np.bool_)
-    for d in range(1, 5):
-        if 0.0 < target_post[d] < float(MAX_STAT):
-            free_sign[d] = True
-        elif lam[d] < 0.0:
-            lam[d] = 0.0
+    free_sign = np.empty(5, dtype=np.bool_)
+    for d in range(5):
+        free_sign[d] = d > 0 and 0.0 < target_post[d] < MAX_STAT
+        if not free_sign[d]:
+            lam[d] = max(0.0, lam[d])
     mu = np.zeros(5, dtype=np.float64)
     best_lam, best_mu = lam.copy(), mu.copy()
     best_win = np.empty(9, dtype=np.int64)
     win = np.empty(9, dtype=np.int64)
     best_b = 1.0e18
-    used = np.zeros(5, dtype=np.float64)
-    pre = np.zeros(5, dtype=np.float64)
-    g_lam = np.zeros(5, dtype=np.float64)
-    g_mu = np.zeros(5, dtype=np.float64)
+    item_prices = np.empty(5)
+    g_lam, g_mu = np.empty(5), np.empty(5)
     steps = _PINCER_SUBGRAD_STEPS
     step, decay = 3.0, 0.005 ** (1.0 / steps)
 
     for _ in range(steps):
-        tot_p = lam + mu
-        pre[:] = fixed[:5]
-        v_tot = _row_worth(fixed, tot_p)
-        for s in range(6):
-            best, ch = -1.0e18, starts[s]
-            for i in range(starts[s], starts[s + 1]):
-                w = _row_worth(items[i], tot_p)
-                if w > best:
-                    best, ch = w, i
-            v_tot += best
-            win[s] = ch
-            pre += items[ch, :5]
-        f1 = f2 = f3 = -1.0e18
-        i1 = i2 = i3 = starts[6]
-        for i in range(starts[6], starts[7]):
-            w = _row_worth(items[i], tot_p)
-            if w > f1:
-                f3, i3, f2, i2, f1, i1 = f2, i2, f1, i1, w, i
-            elif w > f2:
-                f3, i3, f2, i2 = f2, i2, w, i
-            elif w > f3:
-                f3, i3 = w, i
-        v_tot += f1 + f2 + f3
-        win[6], win[7], win[8] = i1, i2, i3
-        pre += items[i1, :5] + items[i2, :5] + items[i3, :5]
-        used[:] = pre
-
-        b_all, g_all = 0.0, -1
-        b_ne, g_ne = 0.0, -1
-        b_s4, g_s4 = 0.0, -1
-        for g in range(gems.shape[0]):
-            w = _row_worth(gems[g], lam)
-            if w > b_all:
-                b_all, g_all = w, g
-            if g < 5 and w > b_ne:
-                b_ne, g_ne = w, g
-            if 1 <= g <= 4 and w > b_s4:
-                b_s4, g_s4 = w, g
-        pp_f, s_f = -1.0e18, min_pp
-        for s in range(min_pp, pp_hi_f + 1):
-            v = points[s] - lam[0] * s
-            if v > pp_f:
-                pp_f, s_f = v, s
-        pp_all, s_all = pp_f, s_f
-        for s in range(pp_hi_f + 1, max_pp + 1):
-            v = points[s] - lam[0] * s
-            if v > pp_all:
-                pp_all, s_all = v, s
+        np.add(lam, mu, item_prices)
+        v_items = priced_items(space, item_prices, win)
+        selected_stats(space, win, g_mu)
+        g_lam[:] = g_mu
+        (b_all, g_all), (b_ne, g_ne), (b_s4, g_s4) = gem_maxima(gems, lam)
+        pp_f, s_f = points_conjugate(points, lam[0], min_pp, pp_hi_f)
+        pp_all, s_all = points_conjugate(points, lam[0], pp_hi_f + 1, max_pp)
+        if pp_f >= pp_all:
+            pp_all, s_all = pp_f, s_f
         val_e = pp_all + ke * b_all + (GEM_BUDGET - ke) * b_ne
         val_f = pp_f + kf * b_all + (GEM_BUDGET - kf) * b_s4
         if val_e <= val_f:
-            v_tot += val_e + _BOUND_EPS
-            if g_all >= 0 and ke > 0:
-                used += ke * gems[g_all, :5]
-            if g_ne >= 0 and ke < GEM_BUDGET:
-                used += (GEM_BUDGET - ke) * gems[g_ne, :5]
-            used[0] -= s_all
+            value, cap, other, stat = val_e, ke, g_ne, s_all
         else:
-            v_tot += val_f + _BOUND_EPS
-            if g_all >= 0 and kf > 0:
-                used += kf * gems[g_all, :5]
-            if g_s4 >= 0 and kf < GEM_BUDGET:
-                used += (GEM_BUDGET - kf) * gems[g_s4, :5]
-            used[0] -= s_f
+            value, cap, other, stat = val_f, kf, g_s4, s_f
+        add_gems(g_lam, gems, g_all, cap)
+        add_gems(g_lam, gems, other, GEM_BUDGET - cap)
+        g_lam[0] -= stat
 
-        bound = v_tot
-        g_lam[0] = used[0]
+        bound = v_items + (value + _BOUND_EPS)
         for d in range(1, 5):
             bound -= lam[d] * target_post[d]
-            g_lam[d] = used[d] - target_post[d]
+            g_lam[d] -= target_post[d]
         for d in range(5):
             if pre_lo[d] > 0.0:
                 bound -= mu[d] * pre_lo[d]
-                g_mu[d] = pre[d] - pre_lo[d]
+                g_mu[d] -= pre_lo[d]
             else:
                 g_mu[d] = 0.0
         if bound < best_b:
@@ -607,26 +412,22 @@ def _optimize_10p_at(space, points, pp_box, max_pre_pp, target_post, pre_lo, k_c
         norm = np.sqrt(n2)
         if norm < 1.0e-9:
             break
-        nl0 = lam[0] - step * g_lam[0] / norm
-        lam[0] = nl0 if nl0 > 0.0 else 0.0
-        for d in range(1, 5):
-            nl = lam[d] - step * g_lam[d] / norm
-            lam[d] = nl if (free_sign[d] or nl > 0.0) else 0.0
         for d in range(5):
-            if pre_lo[d] > 0.0:
-                nm = mu[d] - step * g_mu[d] / norm
-                mu[d] = nm if nm > 0.0 else 0.0
+            nl = lam[d] - step * g_lam[d] / norm
+            lam[d] = nl if free_sign[d] else max(0.0, nl)
+            mu[d] = max(0.0, mu[d] - step * g_mu[d] / norm)
         step *= decay
     return best_lam, best_mu, best_win
 
 
 @jit(nopython=True, cache=True)
-def _cell_relief(cells_ft, cells_ff, prices):
+def _cell_relief(cells_ft, cells_ff, prices, relief=None):
     """Keep the same reachable timing pair across all price vectors in a proof row."""
-    relief = np.empty((len(cells_ft), len(prices)), dtype=np.float64)
+    if relief is None:
+        relief = np.empty((len(cells_ft), len(prices)))
     for k in range(len(cells_ft)):
         for j in range(len(prices)):
-            relief[k, j] = -prices[j, 3] * cells_ft[k] - prices[j, 4] * cells_ff[k]
+            relief[k, j] = timing_relief(prices[j], cells_ft[k], cells_ff[k])
     return relief
 
 
@@ -753,36 +554,10 @@ def _fg_dual_ceiling_jit(sh_e, u_mm, box4, lams_nn, ve_nn, combo, fever):
     return best
 
 
-def _seed_dual_vertices(space: tuple, orig_ids: np.ndarray, points: np.ndarray, pp_box: tuple[int, int]):
-    gems6 = space[2]
-    best_elem_gem = float(gems6[5, 5])
-    caps = np.array([max(0.0, (best_elem_gem - float(gems6[d, 5])) / float(_STAT_GAINS[d])) for d in range(5)])
-    prices = np.vstack((
-        np.array([0.8, caps[1], caps[2], caps[3], caps[4]], dtype=np.float64),
-        np.array([1.4, 0.7 * caps[1], 0.7 * caps[2], 0.7 * caps[3], 0.7 * caps[4]], dtype=np.float64),
-    ))
-    used, win = np.zeros(5, dtype=np.float64), np.empty(9, dtype=np.int64)
-    values = np.empty(2, dtype=np.float64)
-    winners: list[tuple[int, ...]] = []
-    for j in range(2):
-        values[j] = _eval_vertex(space, points, pp_box, prices[j], used, win)
-        ids = orig_ids[win].tolist()
-        g_ids = (*ids[:6], *sorted(ids[6:9]))
-        if g_ids not in winners:
-            winners.append(g_ids)
-    return values, prices, winners
-
-
-def _worst_cell_target(
-    u: int, cm: int, fm: int, cells_csr: tuple[np.ndarray, np.ndarray, np.ndarray],
-    values: np.ndarray, prices: np.ndarray,
-) -> np.ndarray:
-    cell_start, cells_ft, cells_ff = cells_csr
-    c0, c1 = cell_start[u].item(), cell_start[u + 1].item()
-    cft, cff = cells_ft[c0:c1], cells_ff[c0:c1]
-    st_mat = np.column_stack((np.full(c1 - c0, cm), np.full(c1 - c0, fm), cft, cff))
-    ci = int(np.argmax((values[None, :] - st_mat @ prices[:, 1:].T).min(axis=1)))
-    return np.array([0.0, float(cm), float(fm), float(cft[ci]), float(cff[ci])], dtype=np.float64)
+def winner_ids(orig_ids, wins):
+    ids = orig_ids[wins]
+    ids[:, 6:].sort(axis=1)
+    return list(dict.fromkeys(map(tuple, ids.tolist())))
 
 
 def _clip_cmfm_box(
@@ -807,20 +582,22 @@ def _initial_dual(space: tuple, orig_ids: np.ndarray, curves: StatCurves, surfac
     pp_box, cmfm_box = boxes
     points = curves.f64["Perfect Points"]
     multipliers = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
-    values, prices, winners = _seed_dual_vertices(space, orig_ids, points, pp_box)
-    relief = _cell_relief(cells_ft, cells_ff, prices)
-    used, win = np.zeros(5, dtype=np.float64), np.empty(9, dtype=np.int64)
-    for _ in range(_INIT_SHARPEN):
-        _best, bu, bcm, bfm = _ceiling_peak(shapes, cell_start, multipliers, cmfm_box, (values, prices, relief))
-        target = _worst_cell_target(bu, bcm, bfm, (cell_start, cells_ft, cells_ff), values, prices)
-        init_j = int(np.argmin(values - prices[:, 1:] @ target[1:]))
-        _nv, np_vec = _optimize_vertex_at(space, points, pp_box, target, prices[init_j], _SUBGRAD_STEPS)
-        nv = _eval_vertex(space, points, pp_box, np_vec, used, win)
-        ids = orig_ids[win].tolist()
-        g_ids = (*ids[:6], *sorted(ids[6:9]))
-        if g_ids not in winners:
-            winners.append(g_ids)
-        values = np.append(values, nv)
-        prices = np.vstack((prices, np_vec))
-        relief = np.hstack((relief, _cell_relief(cells_ft, cells_ff, np_vec[None, :])))
-    return values, prices, relief, winners
+    count = 2 + _INIT_SHARPEN
+    prices = np.empty((count, 5))
+    values = np.empty(count)
+    relief = np.empty((len(cells_ft), count))
+    wins = np.empty((count, 9), dtype=np.int64)
+    used = np.empty(5)
+    caps = gem_price_caps(space[2])
+    prices[0], prices[1] = caps, 0.7 * caps
+    prices[:2, 0] = 0.8, 1.4
+    for j in range(count):
+        if j >= 2:
+            dual = values[:j], prices[:j], relief[:, :j]
+            _, u, cm, fm = _ceiling_peak(shapes, cell_start, multipliers, cmfm_box, dual)
+            span = slice(cell_start[u], cell_start[u + 1])
+            target, initial = peak_target(cm, fm, cells_ft[span], cells_ff[span], values[:j], prices[:j])
+            _, prices[j] = optimize_prices(space, points, pp_box, target, initial, _SUBGRAD_STEPS)
+        values[j] = eval_vertex(space, points, pp_box, prices[j], used, wins[j])
+        _cell_relief(cells_ft, cells_ff, prices[j:j + 1], relief[:, j:j + 1])
+    return values, prices, relief, winner_ids(orig_ids, wins)

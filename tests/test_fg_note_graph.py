@@ -16,7 +16,7 @@ from tests.fg_response_frontier_oracles import response_surface
 from tests.fg_song_inputs import fg_song_inputs
 
 
-from gear_optimizer.solver.timing_envelope import FRAME_MARGIN_MS, judgment_bounds
+from gear_optimizer.domain.timing_envelope import FRAME_MARGIN_MS, judgment_bounds
 from gear_optimizer.trace import note_graph as production
 from gear_optimizer.trace.reconstruct import UnplayableTrace
 from tests.trace_support import force_greats_note_graph as _exact_force_greats_note_graph
@@ -30,7 +30,7 @@ def _press(note):
 
 
 def _build_options(n, non_fever_base, real_fever_time):
-    from gear_optimizer.solver.timing_envelope import precise_envelopes
+    from gear_optimizer.domain.timing_envelope import precise_envelopes
     from gear_optimizer.frontier.producer_batch import action_table
     from tests.fg_response_frontier_oracles import edge_surface_option_details
 
@@ -449,11 +449,11 @@ def test_mopemope_wasted_boundary_reconstructs_exact_cross_lane_body_order():
         validate_force_greats_physical_replay,
     )
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
     from gear_optimizer.trace.reconstruct import (
         reconstruct_force_greats_response_trace,
     )
-    from gear_optimizer.frontier.types import FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseSurface
 
     root = Path(__file__).resolve().parents[1]
     song = time_song(load_chart(str(root / "Data" / "Easy" / "Mopemope (Easy) by LeaF (7eaF).txt")), "precise")
@@ -502,11 +502,11 @@ def test_alice_same_time_boundary_reconstructs_exact_judgments_and_order():
         validate_force_greats_physical_replay,
     )
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
     from gear_optimizer.trace.reconstruct import (
         reconstruct_force_greats_response_trace,
     )
-    from gear_optimizer.frontier.types import FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseSurface
 
     root = Path(__file__).resolve().parents[1]
     song = time_song(load_chart(str(root / "Data" / "Hard" / "Alice in Misanthrope (Hard) by LeaF (7eaF).txt")), "precise")
@@ -544,11 +544,11 @@ def test_light_it_up_late_great_cluster_reconstructs_exact_judgments_and_order()
         validate_force_greats_physical_replay,
     )
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
     from gear_optimizer.trace.reconstruct import (
         reconstruct_force_greats_response_trace,
     )
-    from gear_optimizer.frontier.types import FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseSurface
 
     root = Path(__file__).resolve().parents[1]
     song = time_song(load_chart(str(root / "Data" / "Normal" / "Light it up by Camellia.txt")), "precise")
@@ -1143,7 +1143,7 @@ def test_base_non_precise_activation_does_not_retime_chord():
 
 def test_base_note_graph_matches_production_fever_timeline():
     """base fever mask is the production fever timeline's full per-note is_fever buffer."""
-    from gear_optimizer.solver.fever_timeline import calculate_fever_timeline_indices
+    from gear_optimizer.domain.fever_timeline import calculate_fever_timeline_indices
     from tests.trace_support import base_note_graph
 
     n = 130
@@ -1510,11 +1510,11 @@ def test_fever_end_cluster_held_tail_intersection():
 def test_fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever():
     from gear_optimizer.core.team_buff import OPTIMIZER_BASELINE_TEAM_BUFF, team_buff_effect
     from gear_optimizer.store import db, schema
-    from gear_optimizer.store.legacy import fg_payload
+    from gear_optimizer.gamedata import STATS
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.settings import paths
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
 
     song = "Decoy World VIP by INTERCOM feat. Park Avenue [Monstercat]"
     loadout_hash = "9466514779a185ba64c4198786581230"
@@ -1531,13 +1531,12 @@ def test_fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever():
         trace = db.load_traces(conn, PRECISE, song, "T5", [loadout_hash])[loadout_hash].fg
     finally:
         conn.close()
-    fd = fg_payload(board[loadout_hash], trace)
     timed = time_song(load_chart("Data/Normal/Decoy World VIP by INTERCOM feat. Park Avenue [Monstercat].txt"), "precise")
     si = timed.fg_inputs
     nt = timed.chart.note_types
     ts = np.asarray(si.timestamps)
     n = si.total_notes
-    trace = fd["ForceGreats"]["frontier_trace"]
+    trace = trace["frontier_trace"]
 
     from tests.trace_support import force_greats_note_graph
 
@@ -1545,7 +1544,7 @@ def test_fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever():
         frontier_trace=trace, total_notes=n, timestamps=ts, note_types=nt
     )
 
-    stats = fd["Stats"]
+    stats = dict(zip(STATS, board[loadout_hash].fg.stats, strict=True))
     for key, val in {
         k: team_buff_effect("T1", "Rush").get(k, 0)
         - team_buff_effect(OPTIMIZER_BASELINE_TEAM_BUFF, "Rush").get(k, 0)
@@ -1691,7 +1690,7 @@ def test_physical_replay_validates_exact_surface_and_event_time_fever() -> None:
     from gear_optimizer.trace.physical_replay import (
         validate_force_greats_physical_replay,
     )
-    from gear_optimizer.frontier.types import FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseSurface
 
     trace = [{
         "section": 1,
@@ -1733,7 +1732,7 @@ def test_physical_replay_preserves_exact_body_cross_lane_prefix_swap() -> None:
     from gear_optimizer.trace.physical_replay import (
         validate_force_greats_physical_replay,
     )
-    from gear_optimizer.frontier.types import FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseSurface
 
     n = 104
     timestamps = np.concatenate(
@@ -1801,3 +1800,28 @@ def test_physical_replay_models_one_wasted_exit_hit_without_frame_extension() ->
     )
     assert status == _REPLAY_OK
     assert fever.tolist() == [0, 1, 0, 0]
+
+
+def test_oracle_uses_the_scheduled_activation_and_checks_the_early_great_hit():
+    from tools.verify.verify_fg_game_oracle import measured_legality_checks
+
+    # The proposed activation at 1010 ms closes fever before the second note
+    # can be a Great. Scheduling the activation at 1030 ms admits its 1120 ms hit.
+    trace = [{"activation_index": 0, "activation_judgment": "perfect", "activation_hit_ms": 1010,
+              "activation_hit_offset_ms": 10, "activation_hit_window_lower_ms": 1000,
+              "activation_hit_window_upper_ms": 1040, "fever_duration_ms": 100, "fever_window_end_ms": 1110,
+              "early_great_start": 1, "early_great_end": 2}]
+
+    def verify(activation, hit):
+        return measured_legality_checks(
+            trace=trace, chart_ms=np.array([1000, 1210]), scheduled_ms=np.array([activation, hit]),
+            note_types=np.array([1, 1]), fever_mask=np.array([True, True]), great_mask=np.array([False, True]),
+        )
+
+    assert verify(1030, 1120)["early_tail_notes"] == 1
+    with pytest.raises(ValueError, match="early-Great note"):
+        verify(1010, 1120)
+    with pytest.raises(ValueError, match="early-Great note"):
+        verify(1030, 1130)
+    with pytest.raises(ValueError, match="outside its witness"):
+        verify(1041, 1120)

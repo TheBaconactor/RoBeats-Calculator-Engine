@@ -1,8 +1,7 @@
 """A run's queue solved by worker processes around a few GPU processes.
 
 Each worker owns a database connection and takes one task at a time: it solves the song and stores it
-(pipeline.solve.solve_song, pipeline.storing.store_solve: the service worker's path), its Base search on whichever of the run's
-GPU processes takes it first. Each GPU process owns a Taichi runtime and runs one search at a time: a runtime commits
+(pipeline.solve.solve_song, pipeline.storing.store_solve: the service worker's path), its entire Base and FG search leased to one of the run's GPU processes. Each GPU process owns a Taichi runtime and runs one search at a time: a runtime commits
 ~1.3 GiB up front on Windows, too much to hold one per worker. The parent hands out the tasks, counts progress from the
 workers' events, replaces a worker that left to release memory or died in a task, and stops them all on a stop request
 or a lost GPU. A task travels without its run context: each worker loads the run's catalog. Each worker reports on a
@@ -16,10 +15,17 @@ import multiprocessing
 import os
 import queue
 import signal
+import sys
 import threading
 import traceback
 from collections.abc import Callable
 from multiprocessing.connection import wait
+if sys.platform == "win32":
+    from multiprocessing.connection import PipeConnection as WorkerConnection
+else:
+    from multiprocessing.connection import Connection as WorkerConnection
+from multiprocessing.process import BaseProcess
+from typing import Any
 
 from gear_optimizer.domain.jobs import SongTask
 from gear_optimizer.gpu.executor import GpuFatalError, is_fatal_gpu_error
@@ -30,29 +36,43 @@ logger = logging.getLogger(__name__)
 _POLL_S = 0.2
 # A worker's exit code when it left to release memory (0: the queue ended, a stop request or a lost GPU).
 _EXIT_FOR_MEMORY = 3
-# The run's GPU processes, each with its own Taichi runtime: one song's Base search leaves the GPU mostly idle, so a few run side
-# by side. 16 workers, 200 solves on an RX 7900 XTX: 19.9 s with 1, 14.2 s with 2, 12.5 s with 3, 12.2 s with 4.
-_GPU_PROCESSES = 3
+# Six runtimes with ten clients peaked near 13.5 GiB of private commit on Windows.
+_AUTO_LEASES = 6
+_BYTES_PER_LEASE = 5 * 1024**3 // 2  # 2.5 GiB including the corresponding CPU clients
 # How long a GPU process may take to finalize Taichi (persisting the offline kernel cache) once the run ends.
 _GPU_EXIT_S = 60.0
+
+
+def _pool_sizes(workers: int, gpu_leases: int = 0, memory_limit_bytes: int = 0) -> tuple[int, int]:
+    """Keep one client per lease, with extra clients for replay and SQLite on larger pools."""
+    if gpu_leases < 0:
+        raise ValueError("gpu_leases must be nonnegative")
+    if not gpu_leases:
+        gpu_leases = min(_AUTO_LEASES, max(3, (workers + 2) // 3))
+        if memory_limit_bytes:
+            gpu_leases = min(gpu_leases, max(1, memory_limit_bytes // _BYTES_PER_LEASE))
+    leases = min(gpu_leases, max(1, workers // 2))
+    return max(1, workers - leases), leases
 
 
 def solve_queue(
     tasks: list[SongTask],
     *,
     workers: int,
+    gpu_leases: int = 0,
     memory_limit_bytes: int,
     stop_requested: Callable[[], bool],
     on_done: Callable[[str, int, int], None],
     on_failed: Callable[[str], None],
 ) -> int:
-    """Solve and store `tasks` on `workers` processes; the number of tasks stored.
+    """Divide the worker budget between CPU clients and GPU leases and return the number of tasks stored.
 
-    A worker's RSS stays under memory_limit_bytes / workers (0: no limit): past it the worker leaves after its task and
+    Each CPU worker gets a share of memory_limit_bytes (0: no limit): past it the worker leaves after its task and
     a new one takes its place. on_done(label, the board's best before, after) and on_failed(label) report each task; a
-    task whose worker died fails. A stop request takes no further task and aborts the GAs in progress. Raises
+    task whose worker died fails. A stop request takes no further task and aborts searches in progress. Raises
     GpuFatalError when the GPU is lost and RuntimeError when a worker died outside a task, after stopping the
     others."""
+    workers, leases = _pool_sizes(workers, gpu_leases, memory_limit_bytes)
     ctx = multiprocessing.get_context("spawn")
     pending, stop = ctx.Queue(), ctx.Event()
     pending.cancel_join_thread()  # a stopped run leaves tasks unread; exiting must not wait for them
@@ -62,13 +82,14 @@ def solve_queue(
     for _ in range(workers):
         pending.put(None)
     # The run's processes call no BLAS: one OpenBLAS thread, where one per core commits ~0.7 GiB per process on import.
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    from gear_optimizer import settings
+    settings.configure_worker_blas()
     gpu_calls, gpu_replies = ctx.Queue(), [ctx.Queue() for _ in range(workers)]
-    gpus = [ctx.Process(target=_gpu_main, args=(gpu_calls, gpu_replies, stop), name=f"SolveGpu-{index}", daemon=True)
-            for index in range(min(workers, _GPU_PROCESSES))]
+    gpus = [ctx.Process(target=_gpu_main, args=(gpu_calls, gpu_replies, stop, leases), name=f"SolveGpu-{index}", daemon=True)
+            for index in range(leases)]
     for gpu in gpus:
         gpu.start()
-    running: dict[int, tuple[multiprocessing.process.BaseProcess, object]] = {}  # worker -> (process, its pipe)
+    running: dict[int, tuple[BaseProcess, WorkerConnection]] = {}  # worker -> (process, its pipe)
     working: dict[int, int] = {}  # worker -> the task it is solving
     finished = stored = 0
     error: Exception | None = None
@@ -136,7 +157,11 @@ def solve_queue(
         while running:
             if not stop.is_set() and stop_requested():
                 stop.set()
-            by_handle = {gpu.sentinel: (index, "gpu") for index, gpu in enumerate(gpus) if gpu.exitcode is None}
+            for index, gpu in enumerate(gpus):
+                if gpu.exitcode is not None and not stop.is_set():
+                    error = GpuFatalError(f"GPU process {index} exited (exit code {gpu.exitcode})")
+                    stop.set()
+            by_handle: dict[Any, tuple[int, str]] = {gpu.sentinel: (index, "gpu") for index, gpu in enumerate(gpus) if gpu.exitcode is None}
             for worker, (process, reader) in running.items():
                 by_handle[reader] = (worker, "pipe")
                 by_handle[process.sentinel] = (worker, "exit")
@@ -174,8 +199,7 @@ def solve_queue(
 def _worker_main(worker: int, workers: int, pending, events, stop, memory_limit_bytes: int,
                  executor: _GpuClient) -> None:
     """One worker: solve and store tasks until the queue ends, a stop request or a lost GPU (exit code 0), or until its
-    memory limit (exit code _EXIT_FOR_MEMORY). `events` is the write end of its pipe to the parent; `executor` runs its
-    GAs on the run's GPU processes."""
+    memory limit (exit code _EXIT_FOR_MEMORY). `events` is the write end of its pipe to the parent; `executor` leases one GPU process for each search."""
     from gear_optimizer import settings
     from gear_optimizer.core.cpu_affinity import pin_solve_worker
     from gear_optimizer.core.logging_config import configure_default_logging
@@ -184,10 +208,11 @@ def _worker_main(worker: int, workers: int, pending, events, stop, memory_limit_
     from gear_optimizer.domain.jobs import SharedRunContext
     from gear_optimizer.data.game_export import load_catalog
     from gear_optimizer.gamedata import stat_curves
-    from gear_optimizer.pipeline.solve import solve_song
+    from gear_optimizer.pipeline.prepare import prepare_native_song
+    from gear_optimizer.pipeline.solve import finish_song
+    from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
     from gear_optimizer.pipeline.storing import store_solve
     from gear_optimizer.gpu.executor import is_stop_abort_exception
-    from gear_optimizer.solver.gem_search import configure_fg_cpu_search_workers
     from gear_optimizer.store import schema, tables
 
     # Ctrl+C reaches every process of the console: the parent turns it into the stop event the worker watches.
@@ -197,7 +222,6 @@ def _worker_main(worker: int, workers: int, pending, events, stop, memory_limit_
         suppress_stderr(True)
     configure_default_logging()
     pin_solve_worker(worker, workers)
-    configure_fg_cpu_search_workers(max(1, min(4, (os.cpu_count() or 1) // max(1, workers))))
     paths = settings.paths()
     catalog = load_catalog(paths.game_export)
     gears, minis = catalog.gears, catalog.minis
@@ -212,8 +236,15 @@ def _worker_main(worker: int, workers: int, pending, events, stop, memory_limit_
             index, (file_path, song_name, mode, repeat_index, repeat_total) = item
             events.send(("start", index))
             try:
-                solved = solve_song(SongTask(file_path, song_name, mode, context, repeat_index, repeat_total),
-                                    executor)
+                task = SongTask(file_path, song_name, mode, context, repeat_index, repeat_total)
+                song = prepare_native_song(task, prefetch_fg=False)
+                inputs = song.gpu_inputs.as_search_inputs()
+
+                def search(limit):
+                    return executor.search(inputs, song.runtime.fg.fg_bundle_key, limit)
+
+                first = search(LOADOUTS_PER_SONG_LIMIT)
+                solved = finish_song(song, (first, search))
                 events.send(("done", *store_solve(conn, solved, gears, minis, checkpoint=False)))
             except GpuFatalError as exc:
                 events.send(("fatal", f"{type(exc).__name__}: {exc}"))
@@ -231,24 +262,18 @@ def _worker_main(worker: int, workers: int, pending, events, stop, memory_limit_
 
 
 class _GpuClient:
-    """A worker's GPU executor: call(fn, *args) runs fn(*args) on one of the run's GPU processes and returns its result.
-    A stop request ends the wait with the executor's stop abort; the GPU process's error comes back as GpuFatalError
-    when the GPU is lost, else as RuntimeError, with its traceback."""
+    """One prepared song per message. A lease ends before physical replay or SQLite work."""
 
     def __init__(self, worker: int, calls, replies, stop) -> None:
         self._worker, self._calls, self._replies, self._stop = worker, calls, replies, stop
         self._sent = 0
 
-    def call(self, fn, *args, on_submitted: Callable[[], None] | None = None):
-        from gear_optimizer.pipeline.song import NativeSongGPUInputs
-
-        if args and isinstance(args[0], NativeSongGPUInputs):
-            args = (args[0].as_search_inputs(), *args[1:])
+    def search(self, inputs, bundle_key, limit):
+        if self._stop.is_set():
+            raise RuntimeError("GpuExecutor aborted: stop requested")
         self._sent += 1
         tag = (os.getpid(), self._sent)
-        self._calls.put((self._worker, tag, fn, args))
-        if on_submitted is not None:
-            on_submitted()
+        self._calls.put((self._worker, tag, inputs, bundle_key, limit))
         while True:
             try:
                 reply_tag, result, error = self._replies.get(timeout=_POLL_S)
@@ -268,7 +293,7 @@ class _GpuClient:
         self._calls.cancel_join_thread()
 
 
-def _gpu_main(calls, replies, stop) -> None:
+def _gpu_main(calls, replies, stop, leases: int) -> None:
     """One of the run's GPU processes: a GPU executor (its Taichi runtime) running the workers' calls it takes, one at a
     time, until the run stops. A call answers on its worker's reply queue: (tag, result, None) or (tag, None, (fatal,
     str(error), traceback))."""
@@ -283,6 +308,12 @@ def _gpu_main(calls, replies, stop) -> None:
         suppress_stderr(True)
     configure_default_logging()
     executor = start_gpu_executor()
+    executor.wait_ready()
+    if leases > 1:
+        # Parallelize across songs. A separate OpenMP team per lease competes with kernel submission.
+        import numba
+
+        numba.set_num_threads(1)
 
     def abort_on_stop() -> None:
         stop.wait()
@@ -290,22 +321,64 @@ def _gpu_main(calls, replies, stop) -> None:
 
     threading.Thread(target=abort_on_stop, name="StopWatch", daemon=True).start()
     try:
-        _serve(calls, replies, stop, executor)
+        _serve(calls, replies, stop, lambda *job: _search_lease(executor, *job))
     finally:
         executor.stop()
 
 
-def _serve(calls, replies, stop, executor) -> None:
-    """Run each call on `executor` and answer it, until the stop event."""
+def _search_lease(executor, inputs, bundle_key, limit):
+    """Execute the full proof locally. Only the ranked page crosses back to the CPU worker."""
+    from gear_optimizer.frontier.fg_cache import release_fg_response_song_memory
+    from gear_optimizer.pipeline.song import SearchSong
+    from gear_optimizer.pipeline.solve import run_exact_search
+
+    song = SearchSong(inputs)
+    song.runtime.fg.fg_bundle_key = bundle_key
+    try:
+        page, _ = run_exact_search(song, executor, limit)
+        # A replay refill requests a larger exact page in a new lease. Never pickle a local closure.
+        return page._replace(refill=None)
+    finally:
+        if song.runtime.fg.fg_response_scoring_bundle is not None:
+            release_fg_response_song_memory(song.runtime.fg.fg_response_scoring_bundle.cache_key)
+
+
+def _serve(calls, replies, stop, search) -> None:
+    """Unpickle at most one next song while the current lease runs. Only this thread enters search."""
     for reply in replies:
-        reply.cancel_join_thread()  # the answer to a worker that died is never read; exiting must not wait for it
+        reply.cancel_join_thread()
+    ready = queue.Queue(maxsize=1)
+    consumed = threading.Event()
+    consumed.set()
+
+    def prefetch():
+        while not stop.is_set():
+            if not consumed.wait(_POLL_S):
+                continue
+            try:
+                item = calls.get(timeout=_POLL_S)
+            except queue.Empty:
+                continue
+            except Exception as exc:
+                ready.put(exc)
+                return
+            consumed.clear()
+            ready.put(item)
+
+    threading.Thread(target=prefetch, name="SearchPrefetch", daemon=True).start()
     while not stop.is_set():
         try:
-            worker, tag, fn, args = calls.get(timeout=_POLL_S)
+            item = ready.get(timeout=_POLL_S)
         except queue.Empty:
             continue
+        if stop.is_set():
+            return
+        if isinstance(item, Exception):
+            raise item
+        consumed.set()
+        worker, tag, inputs, bundle_key, limit = item
         try:
-            answer = (tag, executor.call(fn, *args), None)
+            answer = (tag, search(inputs, bundle_key, limit), None)
         except Exception as exc:
             answer = (tag, None, (is_fatal_gpu_error(exc), str(exc), traceback.format_exc()))
         replies[worker].put(answer)

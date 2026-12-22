@@ -178,7 +178,7 @@ def test_an_fg_result_without_a_replay_trace_is_rejected():
 def test_real_song_base_result_is_the_exhaustive_gem_optimum_scored_by_exact_replay():
     """Be Right There (Hard), T5: the canonical meta result of a frozen loadout (the old persistence contract)."""
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 
     frozen = json.loads(

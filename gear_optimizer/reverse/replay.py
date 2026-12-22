@@ -14,10 +14,10 @@ from math import ceil
 import numpy as np
 
 from gear_optimizer.core.timing_modes import PRECISE
-from gear_optimizer.frontier.types import FgResponseSurface
+from gear_optimizer.domain.frontier_types import FgResponseSurface
 from gear_optimizer.rules import MAX_STAT
 from gear_optimizer.score import HEAD_NOTES
-from gear_optimizer.solver.timing_envelope import fever_axes, fever_fill_denominators, time_song
+from gear_optimizer.domain.timing_envelope import fever_axes, fever_fill_denominators, time_song
 from gear_optimizer.trace.note_graph import force_greats_plan, reconcile_force_greats_plan, timeline_frontier_plan
 from gear_optimizer.trace.physical_replay import validate_base_physical_replay, validate_force_greats_physical_replay
 from gear_optimizer.trace.reconstruct import UnplayableTrace, reconstruct_base_trace, reconstruct_force_greats_response_trace

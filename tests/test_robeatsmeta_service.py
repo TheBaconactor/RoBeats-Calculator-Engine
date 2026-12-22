@@ -14,9 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from gear_optimizer import robeatsmeta_service as service
+from gear_optimizer import settings
+from gear_optimizer.core import memory
 from gear_optimizer.core.timing_modes import PRECISE
 from gear_optimizer.data.game_export import load_catalog
+from gear_optimizer.service import catalog as charts
+from gear_optimizer.service import errors, rebuild, solves, validation, workers
+from gear_optimizer.service import http as service
+from gear_optimizer.service import runtime as state
+from gear_optimizer.service.runtime import runtime
 from gear_optimizer.settings import paths
 
 
@@ -57,9 +63,9 @@ def data_root(tmp_path, monkeypatch):
     monkeypatch.setenv("ROBEATSMETA_OPTIMIZER_DATA_DIR", str(tmp_path / "Data"))
     monkeypatch.setenv("ROBEATSMETA_OPTIMIZER_SERVICE_RUN_DIR", str(tmp_path / "runs"))
     monkeypatch.setenv("EVOLUTION_DB_PATH", str(tmp_path / "evolution.db"))
-    service.clear_official_charts()
+    charts.clear_official_charts()
     yield tmp_path
-    service.clear_official_charts()
+    charts.clear_official_charts()
 
 
 @pytest.fixture
@@ -69,17 +75,17 @@ def worker(monkeypatch):
 
     def request(self, payload):
         requests.append({**payload, "worker": self})
-        return [{"loadout_hash": "h"}]
+        return b'{"loadouts":[{"loadout_hash":"h"}],"traces":{}}'
 
-    monkeypatch.setattr(service._SolveWorker, "request", request)
-    monkeypatch.setattr(service._SolveWorker, "stop", lambda self: None)
+    monkeypatch.setattr(workers._SolveWorker, "request", request)
+    monkeypatch.setattr(workers._SolveWorker, "stop", lambda self: None)
     return requests
 
 
 def test_list_official_songs_reads_headers(data_root):
     _write_chart(data_root, "Normal", "Canon in D [Normal]")
     _write_chart(data_root, "Hard", "Feeding [Hard]")
-    songs = {s["songId"]: s for s in service.list_official_songs()}
+    songs = {s["songId"]: s for s in charts.list_official_songs()}
     assert songs["Canon in D [Normal]"]["difficulty"] == "Normal"
     assert songs["Canon in D [Normal]"]["primaryElement"] == "Beat"
     assert songs["Feeding [Hard]"]["difficulty"] == "Hard"
@@ -89,13 +95,13 @@ def test_a_title_loses_its_difficulty_suffix(data_root):
     folder = data_root / "Data" / "Hard"
     folder.mkdir(parents=True)
     (folder / "song.txt").write_text("Song Name\tSong\nTitle\tSong (Hard)\nSong Data\n", encoding="utf-8")
-    assert service.list_official_songs()[0]["title"] == "Song"
+    assert charts.list_official_songs()[0]["title"] == "Song"
 
 
 def test_an_unreadable_chart_stays_out_of_the_list(data_root):
     _write_chart(data_root, "Normal", "Good")
     (data_root / "Data" / "Normal" / "bad.txt").write_text("no tab\n", encoding="utf-8")
-    assert [song["songId"] for song in service.list_official_songs()] == ["Good"]
+    assert [song["songId"] for song in charts.list_official_songs()] == ["Good"]
 
 
 def test_the_list_comes_from_a_configured_library(data_root, monkeypatch):
@@ -106,10 +112,10 @@ def test_the_list_comes_from_a_configured_library(data_root, monkeypatch):
     _write_chart(data_root, "Normal", "Private Calculator Chart")
     monkeypatch.setenv("ROBEATSMETA_OPTIMIZER_CATALOG_DATA_DIR", str(library))
 
-    assert [song["songId"] for song in service.list_official_songs()] == ["Library Chart"]
-    assert service.find_official_chart("Library Chart").parent == library / "Normal Songs"
-    with pytest.raises(service.RequestError):
-        service.find_official_chart("Private Calculator Chart")
+    assert [song["songId"] for song in charts.list_official_songs()] == ["Library Chart"]
+    assert charts.find_official_chart("Library Chart").parent == library / "Normal Songs"
+    with pytest.raises(errors.RequestError):
+        charts.find_official_chart("Private Calculator Chart")
 
 
 def test_a_configured_library_needs_every_difficulty(data_root, monkeypatch):
@@ -117,14 +123,14 @@ def test_a_configured_library_needs_every_difficulty(data_root, monkeypatch):
     (library / "Hard Songs").mkdir(parents=True)
     monkeypatch.setenv("ROBEATSMETA_OPTIMIZER_CATALOG_DATA_DIR", str(library))
     with pytest.raises(RuntimeError, match="Easy Songs.*Normal Songs"):
-        service.list_official_songs()
+        charts.list_official_songs()
 
 
 def test_find_official_chart_is_an_exact_match(data_root):
     _write_chart(data_root, "Normal", "Canon in D [Normal]")
-    assert service.find_official_chart("Canon in D [Normal]").name == "song.txt"
-    with pytest.raises(service.RequestError):
-        service.find_official_chart("Canon in D")
+    assert charts.find_official_chart("Canon in D [Normal]").name == "song.txt"
+    with pytest.raises(errors.RequestError):
+        charts.find_official_chart("Canon in D")
 
 
 def test_a_refresh_rereads_the_charts_and_wakes_the_updater(data_root, monkeypatch):
@@ -137,15 +143,15 @@ def test_a_refresh_rereads_the_charts_and_wakes_the_updater(data_root, monkeypat
     handler.server = type("Server", (), {"updater": type("U", (), {"request_check": lambda _: calls.append("wake")})()})()
     monkeypatch.setattr(handler, "_send", lambda status, payload: calls.append((status, payload)))
 
-    assert len(service.list_official_songs()) == 1
+    assert len(charts.list_official_songs()) == 1
     _write_chart(data_root, "Normal", "Second", "second.txt")
     # Requests never stat the library: the chart appears once the publisher's refresh arrives.
-    assert len(service.list_official_songs()) == 1
+    assert len(charts.list_official_songs()) == 1
 
     handler.do_POST()
 
     assert calls == ["wake", (service.HTTPStatus.ACCEPTED, {"queued": True})]
-    assert len(service.list_official_songs()) == 2
+    assert len(charts.list_official_songs()) == 2
 
 
 def test_requests_need_the_token(data_root, monkeypatch):
@@ -164,18 +170,18 @@ def test_the_next_image_serves_on_the_handed_over_listening_socket(monkeypatch):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
-    monkeypatch.setenv(service._LISTENER_FD_ENV, str(listener.fileno()))
+    monkeypatch.setenv(settings.LISTENER_FD_ENV, str(listener.fileno()))
     server = service._http_server("127.0.0.1", listener.getsockname()[1])
     try:
         assert server.socket.fileno() == listener.fileno()
         assert server.server_address == listener.getsockname()
-        assert service._LISTENER_FD_ENV not in os.environ
+        assert settings.LISTENER_FD_ENV not in os.environ
     finally:
         server.socket.detach()
         listener.close()
 
 
-def test_a_self_update_hands_the_listening_socket_to_the_next_image(monkeypatch):
+def test_a_self_update_hands_the_listening_socket_to_the_next_image(monkeypatch, data_root):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
@@ -215,14 +221,14 @@ def test_a_self_update_hands_the_listening_socket_to_the_next_image(monkeypatch)
         def stop(self):
             calls.append("stop")
 
-    monkeypatch.delenv(service._LISTENER_FD_ENV, raising=False)
+    monkeypatch.delenv(settings.LISTENER_FD_ENV, raising=False)
     monkeypatch.setattr(service, "ThreadingHTTPServer", _Server)
     monkeypatch.setattr(service.threading, "Thread", _Thread)
     monkeypatch.setattr(service, "ServiceUpdater", _Updater)
     monkeypatch.setattr(service, "warm_lookups", lambda: calls.append("lookups"))
-    monkeypatch.setattr(service._warm_worker, "stop", lambda: calls.append("worker"))
+    monkeypatch.setattr(runtime().worker, "stop", lambda: calls.append("worker"))
     monkeypatch.setattr(
-        service.os, "execv", lambda _exe, args: executed.update(args=args, fd=os.environ[service._LISTENER_FD_ENV])
+        service.os, "execv", lambda _exe, args: executed.update(args=args, fd=os.environ[settings.LISTENER_FD_ENV])
     )
     try:
         service.main(["--host", "127.0.0.1", "--port", "0"])
@@ -231,13 +237,13 @@ def test_a_self_update_hands_the_listening_socket_to_the_next_image(monkeypatch)
         assert executed["fd"] == str(listener.fileno()) and listener.get_inheritable()
         assert executed["args"][1:3] == ["-m", "gear_optimizer.robeatsmeta_service"]
     finally:
-        os.environ.pop(service._LISTENER_FD_ENV, None)
+        os.environ.pop(settings.LISTENER_FD_ENV, None)
         listener.close()
 
 
 def test_an_official_request_keeps_its_song_identity(data_root):
     _write_chart(data_root, "Normal", "Canon in D [Normal]")
-    request = service.parse_request({"jobId": "job/1", "targetSongId": "Canon in D [Normal]", "timingMode": PRECISE})
+    request = validation.parse_request({"jobId": "job/1", "targetSongId": "Canon in D [Normal]", "timingMode": PRECISE})
     assert (request.job, request.song_name, request.uploaded, request.promotes) == ("job_1", "Canon in D [Normal]", False, True)
     assert "Song Name\tCanon in D [Normal]\n" in request.chart_text
     assert "Timing Mode\tprecise\n" in request.chart_text
@@ -245,13 +251,13 @@ def test_an_official_request_keeps_its_song_identity(data_root):
 
 
 def test_an_uploaded_chart_takes_the_job_as_its_name_and_never_promotes():
-    request = service.parse_request({"jobId": "job", "chartText": "Song Name\tMine\nSong Data\n1000\t0\t0\t1\n"})
+    request = validation.parse_request({"jobId": "job", "chartText": "Song Name\tMine\nSong Data\n1000\t0\t0\t1\n"})
     assert (request.song_name, request.uploaded, request.promotes) == ("job", True, False)
     assert request.chart_text.splitlines()[:2] == ["Timing Mode\tnon-precise", "Song Name\tjob"]
 
 
 def test_the_solve_headers_come_first_when_a_chart_lacks_them():
-    request = service.parse_request({"jobId": "job", "chartText": "Title\tMine\nSong Data\n1000\t0\t0\t1\n"})
+    request = validation.parse_request({"jobId": "job", "chartText": "Title\tMine\nSong Data\n1000\t0\t0\t1\n"})
     assert request.chart_text.splitlines()[:3] == ["Song Name\tjob", "Timing Mode\tnon-precise", "Title\tMine"]
 
 
@@ -263,27 +269,27 @@ def test_the_solve_headers_come_first_when_a_chart_lacks_them():
     pytest.param({"chartText": "Song Data\n", "timingMode": "zero_ms"}, id="unknown-timing-mode"),
 ])
 def test_a_bad_request_is_refused(data_root, request_payload):
-    with pytest.raises(service.RequestError):
-        service.parse_request(request_payload)
+    with pytest.raises(errors.RequestError):
+        validation.parse_request(request_payload)
 
 
 def test_legacy_reasoning_field_is_ignored(data_root):
     _write_chart(data_root, "Hard", "Feeding [Hard]")
-    plain = service.parse_request({"jobId": "job", "targetSongId": "Feeding [Hard]"})
-    legacy = service.parse_request({"jobId": "job", "targetSongId": "Feeding [Hard]", "reasoning": "max"})
+    plain = validation.parse_request({"jobId": "job", "targetSongId": "Feeding [Hard]"})
+    legacy = validation.parse_request({"jobId": "job", "targetSongId": "Feeding [Hard]", "reasoning": "max"})
     assert legacy == plain and legacy.key() == plain.key() and "reasoning" not in legacy.worker_payload()
 
 
 @pytest.mark.parametrize("value", ["..", "...", "", None])
 def test_a_job_id_cannot_climb_out_of_the_run_root(value):
-    assert service._job_slug(value) == "job"
+    assert validation._job_slug(value) == "job"
 
 
 def test_a_clean_official_solve_runs_warm_and_promotes(data_root, worker):
     _write_chart(data_root, "Hard", "Feeding [Hard]")
-    assert service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]"}) == [{"loadout_hash": "h"}]
+    assert solves.solve({"jobId": "job", "targetSongId": "Feeding [Hard]"}) == {"loadouts": [{"loadout_hash": "h"}], "traces": {}}
     (request,) = worker
-    assert request["worker"] is service._warm_worker
+    assert request["worker"] is runtime().worker
     assert request["promoteTo"] == str(paths().database)
     assert (request["songName"], request["uploaded"]) == ("Feeding [Hard]", False)
     assert "reasoning" not in request
@@ -291,17 +297,17 @@ def test_a_clean_official_solve_runs_warm_and_promotes(data_root, worker):
 
 def test_a_custom_pool_runs_warm_and_never_promotes(data_root, worker):
     _write_chart(data_root, "Hard", "Feeding [Hard]")
-    service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "excludeGear": ["Some Hat"]})
+    solves.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "excludeGear": ["Some Hat"]})
     (request,) = worker
-    assert request["worker"] is service._warm_worker
+    assert request["worker"] is runtime().worker
     assert request["promoteTo"] is None
     assert request["customPool"]["excludeGear"] == ["Some Hat"]
 
 
 def test_an_uploaded_chart_runs_warm_with_ephemeral_frontiers_and_never_promotes(data_root, worker):
-    service.solve({"jobId": "job", "chartText": "Song Data\n1000\t0\t0\t1\n"})
+    solves.solve({"jobId": "job", "chartText": "Song Data\n1000\t0\t0\t1\n"})
     (request,) = worker
-    assert request["worker"] is service._warm_worker
+    assert request["worker"] is runtime().worker
     assert request["promoteTo"] is None and request["uploaded"] is True
     assert not (data_root / "runs").exists()
 
@@ -310,9 +316,9 @@ def test_a_failed_upload_leaves_no_workspace(data_root, monkeypatch):
     def fail(_self, _payload):
         raise RuntimeError("no T5")
 
-    monkeypatch.setattr(service._SolveWorker, "request", fail)
+    monkeypatch.setattr(workers._SolveWorker, "request", fail)
     with pytest.raises(RuntimeError, match="no T5"):
-        service.solve({"jobId": "job", "chartText": "Song Data\n1000\t0\t0\t1\n"})
+        solves.solve({"jobId": "job", "chartText": "Song Data\n1000\t0\t0\t1\n"})
     assert not (data_root / "runs").exists()
 
 
@@ -326,9 +332,9 @@ def _hold_solves(monkeypatch) -> tuple[threading.Event, threading.Event, list[di
         assert release.wait(timeout=5.0)
         if "Timing Mode\tprecise" in payload["chartText"]:
             raise RuntimeError("solve failed")
-        return [{"songName": payload["songName"]}]
+        return json.dumps({"songName": payload["songName"]}).encode()
 
-    monkeypatch.setattr(service._SolveWorker, "request", request)
+    monkeypatch.setattr(workers._SolveWorker, "request", request)
     return started, release, requests
 
 
@@ -338,20 +344,20 @@ def test_a_retry_joins_the_running_job(data_root, monkeypatch):
     results: list[object] = []
 
     def call() -> None:
-        results.append(service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]"}))
+        results.append(solves.solve({"jobId": "job", "targetSongId": "Feeding [Hard]"}))
 
     threads = [threading.Thread(target=call) for _ in range(2)]
     threads[0].start()
     assert started.wait(timeout=5.0)
     threads[1].start()
-    while len(service._in_flight) != 1:  # pragma: no cover - the owner registered before it started
+    while len(runtime().in_flight) != 1:  # pragma: no cover - the owner registered before it started
         time.sleep(0.01)
     time.sleep(0.05)
     release.set()
     for thread in threads:
         thread.join(timeout=5.0)
-    assert results == [[{"songName": "Feeding [Hard]"}]] * 2
-    assert len(requests) == 1 and service._in_flight == {}
+    assert results == [{"songName": "Feeding [Hard]"}] * 2
+    assert len(requests) == 1 and runtime().in_flight == {}
 
 
 def test_a_joined_failure_reaches_both_callers(data_root, monkeypatch):
@@ -361,7 +367,7 @@ def test_a_joined_failure_reaches_both_callers(data_root, monkeypatch):
 
     def call() -> None:
         try:
-            service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "timingMode": "precise"})
+            solves.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "timingMode": "precise"})
         except RuntimeError as exc:
             errors.append(str(exc))
 
@@ -381,19 +387,19 @@ def test_the_same_job_with_other_inputs_solves_apart(data_root, monkeypatch):
     _started, release, requests = _hold_solves(monkeypatch)
     release.set()
     for excluded in ([], ["Some Hat"]):
-        service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "excludeGear": excluded})
+        solves.solve({"jobId": "job", "targetSongId": "Feeding [Hard]", "excludeGear": excluded})
     assert [request["customPool"]["excludeGear"] for request in requests] == [[], ["Some Hat"]]
 
 
 def test_a_draining_service_refuses_new_solves(data_root, worker):
     _write_chart(data_root, "Hard", "Feeding [Hard]")
-    service._drain_solves()
+    runtime().drain()
     try:
-        with pytest.raises(service.ServiceNotReady):
-            service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]"})
+        with pytest.raises(errors.ServiceNotReady):
+            solves.solve({"jobId": "job", "targetSongId": "Feeding [Hard]"})
     finally:
-        service._resume_solves()
-    assert service.solve({"jobId": "job", "targetSongId": "Feeding [Hard]"}) == [{"loadout_hash": "h"}]
+        runtime().resume()
+    assert solves.solve({"jobId": "job", "targetSongId": "Feeding [Hard]"}) == {"loadouts": [{"loadout_hash": "h"}], "traces": {}}
 
 
 def test_a_drain_waits_for_running_solves(monkeypatch):
@@ -401,7 +407,7 @@ def test_a_drain_waits_for_running_solves(monkeypatch):
     entered, release = threading.Event(), threading.Event()
 
     def solve() -> None:
-        with service._solve_slot():
+        with runtime().solve_slot():
             entered.set()
             assert release.wait(timeout=5.0)
             finished.append("solve")
@@ -410,9 +416,9 @@ def test_a_drain_waits_for_running_solves(monkeypatch):
     thread.start()
     assert entered.wait(timeout=5.0)
     threading.Timer(0.05, release.set).start()
-    service._drain_solves()
+    runtime().drain()
     finished.append("drained")
-    service._resume_solves()
+    runtime().resume()
     thread.join(timeout=5.0)
     assert finished == ["solve", "drained"]
 
@@ -421,23 +427,23 @@ def test_read_json_rejects_an_oversize_body():
     handler = service.RoBeatsMetaServiceHandler.__new__(service.RoBeatsMetaServiceHandler)
     handler.headers = {"Content-Length": str(service.service_settings().max_body_bytes + 1)}
     handler.rfile = io.BytesIO()
-    with pytest.raises(service.RequestTooLarge):
+    with pytest.raises(errors.RequestTooLarge):
         handler._read_json()
 
 
 def _peak_concurrent_slots(workers: int, available: int, min_free: int, monkeypatch) -> int:
     """Drive N threads through the memory gate and return the peak simultaneous slots."""
-    monkeypatch.setattr(service, "_MIN_FREE_BYTES", min_free)
-    monkeypatch.setattr(service, "_available_bytes", lambda: available)
+    monkeypatch.setattr(state, "_MIN_FREE_BYTES", min_free)
+    monkeypatch.setattr(memory, "available_bytes", lambda: available)
     peak = {"n": 0}
     peak_lock = threading.Lock()
     start = threading.Barrier(workers)
 
     def worker() -> None:
         start.wait()  # release together to maximize contention
-        with service._solve_slot():
+        with runtime().solve_slot():
             with peak_lock:
-                peak["n"] = max(peak["n"], service._active_solves)
+                peak["n"] = max(peak["n"], runtime().active)
             time.sleep(0.05)  # hold the slot so overlap is observable
 
     threads = [threading.Thread(target=worker) for _ in range(workers)]
@@ -465,16 +471,16 @@ def test_available_bytes_on_macos_counts_only_what_frees_without_compressing(mon
         "hw.pagesize": 16384,
     }
     monkeypatch.setattr(service.sys, "platform", "darwin")
-    monkeypatch.setattr(service, "_sysctl_uint", counters.__getitem__)
-    assert service._available_bytes() == (100 + 1000 + 10) * 16384
+    monkeypatch.setattr(memory, "_sysctl_uint", counters.__getitem__)
+    assert memory.available_bytes() == (100 + 1000 + 10) * 16384
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="reads macOS VM counters")
 def test_sysctl_uint_reads_real_counters():
-    assert service._sysctl_uint("vm.page_free_count") > 0  # a 4-byte counter
-    assert service._sysctl_uint("hw.pagesize") > 0  # an 8-byte value
+    assert memory._sysctl_uint("vm.page_free_count") > 0  # a 4-byte counter
+    assert memory._sysctl_uint("hw.pagesize") > 0  # an 8-byte value
     with pytest.raises(OSError):
-        service._sysctl_uint("vm.no_such_counter")
+        memory._sysctl_uint("vm.no_such_counter")
 
 
 _CUSTOM_GEAR = {"name": "Test Hat", "type": "Hat", "chill": 30, "ppoint": 20}
@@ -506,12 +512,12 @@ _SONG = {"chartText": "Song Data\n"}
     pytest.param({"excludeMinis": [f"Mini {i}" for i in range(201)]}, id="exclude-over-mini-cap"),
 ])
 def test_an_invalid_custom_pool_is_refused(request_payload):
-    with pytest.raises(service.RequestError):
-        service.parse_request(_SONG | request_payload)
+    with pytest.raises(errors.RequestError):
+        validation.parse_request(_SONG | request_payload)
 
 
 def test_custom_pool_accepts_fifteen_items_of_each_kind():
-    request = service.parse_request(_SONG | {
+    request = validation.parse_request(_SONG | {
         "customGear": [dict(_CUSTOM_GEAR, name=f"Hat {i}") for i in range(15)],
         "customMinis": [dict(_CUSTOM_MINI, name=f"Mini {i}") for i in range(15)],
     })
@@ -521,7 +527,7 @@ def test_custom_pool_accepts_fifteen_items_of_each_kind():
 
 def test_excluded_names_accept_real_catalog_names_with_punctuation():
     # Real names carry characters a user may not invent ("(The) Red * Room", commas, unicode).
-    pool = service.parse_request(_SONG | {
+    pool = validation.parse_request(_SONG | {
         "excludeGear": ["Juggernaut's Goggles", "  "], "excludeMinis": ["(The) Red * Room", "t+pazolite"],
     }).custom_pool
     assert pool["excludeGear"] == ["Juggernaut's Goggles"]
@@ -531,9 +537,9 @@ def test_excluded_names_accept_real_catalog_names_with_punctuation():
 def test_a_custom_item_cannot_redefine_a_catalog_item_that_stays(data_root):
     _write_export(data_root)
     for field, item in (("customGear", _CUSTOM_GEAR | {"name": "CATALOG hat"}), ("customMinis", _CUSTOM_MINI | {"name": "catalog mini"})):
-        with pytest.raises(service.RequestError, match="taken"):
-            service.parse_request(_SONG | {field: [item]})
-    pool = service.parse_request(_SONG | {
+        with pytest.raises(errors.RequestError, match="taken"):
+            validation.parse_request(_SONG | {field: [item]})
+    pool = validation.parse_request(_SONG | {
         "customGear": [_CUSTOM_GEAR | {"name": "Catalog Hat"}], "excludeGear": ["catalog hat"],
     }).custom_pool
     assert [item["name"] for item in pool["customGear"]] == ["Catalog Hat"]
@@ -563,9 +569,9 @@ def test_a_catalog_pass_solves_the_described_charts_the_catalog_lacks(data_root,
         solved.append(request)
         return []
 
-    monkeypatch.setattr(service, "solve", solve)
+    monkeypatch.setattr(rebuild, "solve_bytes", solve)
 
-    service.build_missing_catalog_songs()
+    rebuild.build_missing_catalog_songs()
 
     # As clean official requests (no custom pool), so their results are promoted into the catalog.
     assert [(r["targetSongId"], r["timingMode"]) for r in solved] == [
@@ -582,10 +588,10 @@ def test_a_catalog_pass_with_nothing_to_build_warms_the_solver_without_promoting
     _write_export(data_root, (1, "B", "Artist"), (2, "A (Hard)", "Artist"))
     _store_catalog(data_root, "B by Artist", "A (Hard) by Artist")
 
-    service.build_missing_catalog_songs()
+    rebuild.build_missing_catalog_songs()
 
     (request,) = worker
-    assert request["worker"] is service._warm_worker
+    assert request["worker"] is runtime().worker
     assert request["songName"] == "A (Hard) by Artist"
     assert "Timing Mode\tprecise\n" in request["chartText"]
     assert request["promoteTo"] is None
@@ -602,11 +608,11 @@ def test_a_catalog_pass_goes_past_a_failed_chart_and_yields_to_a_drain(data_root
         attempted.append((request["targetSongId"], request["timingMode"]))
         if request["targetSongId"] == "A by Artist":
             raise RuntimeError("no T5")
-        raise service.ServiceNotReady("a code update is draining")
+        raise errors.ServiceNotReady("a code update is draining")
 
-    monkeypatch.setattr(service, "solve", solve)
+    monkeypatch.setattr(rebuild, "solve_bytes", solve)
 
-    service.build_missing_catalog_songs()
+    rebuild.build_missing_catalog_songs()
 
     assert attempted == [("A by Artist", "non-precise"), ("A by Artist", "precise"), ("B by Artist", "non-precise")]
 
@@ -632,19 +638,19 @@ def test_a_data_refresh_builds_every_chart_in_both_modes_and_rereads_the_list(da
             task()
             return type("Done", (), {"result": lambda _: None})()
 
-    monkeypatch.setattr(service, "ProcessPoolExecutor", _Executor)
+    monkeypatch.setattr(rebuild, "ProcessPoolExecutor", _Executor)
     monkeypatch.setattr(startup_prebuild, "run_startup_cpu_work", lambda **kwargs: seen.append(kwargs))
     built: list[str] = []
-    monkeypatch.setattr(service, "build_missing_catalog_songs", lambda: built.append("pass"))
-    assert len(service.list_official_songs()) == 2
+    monkeypatch.setattr(rebuild, "build_missing_catalog_songs", lambda: built.append("pass"))
+    assert len(charts.list_official_songs()) == 2
     _write_chart(data_root, "Normal", "C")
 
-    service.refresh_data()
+    rebuild.refresh_data()
 
     (call,) = seen
     assert call["authorize_destructive_rotation"] is True
     assert {mode: len(charts) for mode, charts in call["charts_by_mode"].items()} == {"precise": 3, "non-precise": 3}
-    assert built == ["pass"] and len(service.list_official_songs()) == 3
+    assert built == ["pass"] and len(charts.list_official_songs()) == 3
 
 
 def test_a_data_refresh_prebuilds_a_configured_library(data_root, monkeypatch):
@@ -660,7 +666,7 @@ def test_a_data_refresh_prebuilds_a_configured_library(data_root, monkeypatch):
     seen: list[dict] = []
     monkeypatch.setattr(startup_prebuild, "run_startup_cpu_work", lambda **kwargs: seen.append(kwargs))
 
-    service._build_frontier_caches()
+    rebuild._build_frontier_caches()
 
     (call,) = seen
     assert call["charts_by_mode"] == {"precise": (str(lib_chart),), "non-precise": (str(lib_chart),)}
@@ -684,8 +690,8 @@ def test_a_lookup_takes_its_own_queue_and_no_solve_slot(data_root, monkeypatch):
         taken.append(payload)
         return {"verdict": "sets"}
 
-    monkeypatch.setattr(service._LookupWorker, "request", request)
-    monkeypatch.setattr(service, "_solve_slot", lambda: pytest.fail("a lookup waited for a solve slot"))
+    monkeypatch.setattr(workers._LookupWorker, "request", request)
+    monkeypatch.setattr(runtime(), "solve_slot", lambda: pytest.fail("a lookup waited for a solve slot"))
     handler, answers = _lookup_handler(monkeypatch, {"targetSongId": "Feeding [Hard]", "score": 5, "accuracy": 99.91, "gearPower": 40})
     handler.do_POST()
     assert answers == [(service.HTTPStatus.OK, {"verdict": "sets"})]
@@ -698,8 +704,8 @@ def test_a_lookup_takes_its_own_queue_and_no_solve_slot(data_root, monkeypatch):
 def test_a_prepare_readies_the_song_in_the_lookup_queue(data_root, monkeypatch):
     _write_chart(data_root, "Hard", "Feeding [Hard]")
     taken: list[dict] = []
-    monkeypatch.setattr(service._LookupWorker, "request", lambda _self, payload: taken.append(payload) or {"prepared": True})
-    monkeypatch.setattr(service, "_solve_slot", lambda: pytest.fail("a prepare waited for a solve slot"))
+    monkeypatch.setattr(workers._LookupWorker, "request", lambda _self, payload: taken.append(payload) or {"prepared": True})
+    monkeypatch.setattr(runtime(), "solve_slot", lambda: pytest.fail("a prepare waited for a solve slot"))
     handler, answers = _lookup_handler(monkeypatch, {"targetSongId": "Feeding [Hard]", "accuracy": 99.5}, "/reverse/prepare")
     handler.do_POST()
     assert answers == [(service.HTTPStatus.OK, {"prepared": True})]
@@ -716,9 +722,9 @@ def test_the_lookup_worker_warms_up_on_the_first_official_chart(data_root, monke
     _write_chart(data_root, "Normal", "B by Artist", "b.txt")
     _write_chart(data_root, "Hard", "A (Hard) by Artist", "a.txt")
     taken: list[dict] = []
-    monkeypatch.setattr(service._LookupWorker, "request", lambda _self, payload: taken.append(payload) or {"prepared": True})
+    monkeypatch.setattr(workers._LookupWorker, "request", lambda _self, payload: taken.append(payload) or {"prepared": True})
 
-    service.warm_lookups()
+    solves.warm_lookups()
 
     assert [(payload["prepare"], Path(payload["chartPath"]).name) for payload in taken] == [(True, "a.txt")]
     assert "lookup worker warm (A (Hard) by Artist)" in capsys.readouterr().out
@@ -732,9 +738,9 @@ def test_a_lookup_worker_that_does_not_warm_up_leaves_the_service_running(data_r
     def request(_self, _payload):
         raise RuntimeError("the solve worker disconnected")
 
-    monkeypatch.setattr(service._LookupWorker, "request", request)
+    monkeypatch.setattr(workers._LookupWorker, "request", request)
 
-    service.warm_lookups()
+    solves.warm_lookups()
 
     assert "lookup worker warm" not in capsys.readouterr().out
     assert "the lookup worker did not warm up" in caplog.text
@@ -770,15 +776,15 @@ def test_lookups_run_in_arrival_order_and_refuse_past_the_queue(monkeypatch):
             order.append(payload["n"])
             return {"n": payload["n"]}
 
-    monkeypatch.setattr(service, "_LOOKUPS_QUEUED", 3)
-    lookups = service._LookupQueue(Held())
+    monkeypatch.setattr(workers, "_LOOKUPS_QUEUED", 3)
+    lookups = workers._LookupQueue(Held())
     threads = []
     for n in range(3):
         threads.append(threading.Thread(target=lookups.lookup, args=({"n": n},)))
         threads[-1].start()
         while lookups._places._value > 2 - n:
             pass
-    with pytest.raises(service.ServiceNotReady):
+    with pytest.raises(errors.ServiceNotReady):
         lookups.lookup({"n": 3})
     release.set()
     for thread in threads:
@@ -788,7 +794,7 @@ def test_lookups_run_in_arrival_order_and_refuse_past_the_queue(monkeypatch):
 
 def _wait_for_rebuild() -> dict:
     deadline = time.monotonic() + 10
-    while (status := service.catalog_rebuild_status())["running"]:
+    while (status := rebuild.catalog_rebuild_status())["running"]:
         assert time.monotonic() < deadline
         time.sleep(0.01)
     return status
@@ -809,9 +815,9 @@ def test_a_rebuild_resolves_every_described_chart_built_or_not(data_root, monkey
             raise RuntimeError("no T5")
         return []
 
-    monkeypatch.setattr(service, "solve", solve)
+    monkeypatch.setattr(rebuild, "solve_bytes", solve)
 
-    started = service.start_catalog_rebuild()
+    started = rebuild.start_catalog_rebuild()
     status = _wait_for_rebuild()
 
     assert started["total"] == 4
@@ -840,12 +846,12 @@ def test_one_rebuild_runs_at_a_time_and_a_drain_ends_it(data_root, monkeypatch):
         assert wait_for_promotion is True
         attempted.append(request["targetSongId"])
         release.wait(5)
-        raise service.ServiceNotReady("a code update is draining")
+        raise errors.ServiceNotReady("a code update is draining")
 
-    monkeypatch.setattr(service, "solve", solve)
+    monkeypatch.setattr(rebuild, "solve_bytes", solve)
 
-    first = service.start_catalog_rebuild()
-    second = service.start_catalog_rebuild()
+    first = rebuild.start_catalog_rebuild()
+    second = rebuild.start_catalog_rebuild()
     release.set()
     status = _wait_for_rebuild()
 

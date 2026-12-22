@@ -75,3 +75,22 @@ def test_digest_reads_values_not_their_order_or_container():
     assert gate.digest({"a": np.arange(3)}) == gate.digest({"a": np.arange(3)})
     assert gate.digest({"a": np.arange(3)}) != gate.digest({"a": np.arange(3).astype(np.float64)})
     assert gate.digest({"a": 1}) != gate.digest({"a": 2})
+
+
+def test_parallel_gate_ignores_only_sequence_numbers_between_songs(tmp_path):
+    from contextlib import closing
+    from gear_optimizer.store import db, schema
+    from tests.store_support import fg_row
+
+    path = tmp_path / "gate.db"
+    with closing(schema.connect(path, write=True)) as conn:
+        db.store_results(conn, "precise", "Song A", "T5", [fg_row(name, 10, 11) for name in ("a", "b")])
+        raw = gate._rows(path, "rows")
+        expected = gate._rows(path, "rows", local_order=True)
+        conn.execute("UPDATE loadouts SET meta_seq=meta_seq+100, fg_seq=fg_seq+100")
+        conn.commit()
+        assert gate._rows(path, "rows") != raw
+        assert gate._rows(path, "rows", local_order=True) == expected
+        conn.execute("UPDATE loadouts SET meta_seq=999 WHERE meta_seq=(SELECT MIN(meta_seq) FROM loadouts)")
+        conn.commit()
+        assert gate._rows(path, "rows", local_order=True) != expected

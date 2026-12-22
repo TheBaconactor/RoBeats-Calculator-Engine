@@ -3,6 +3,7 @@ holds."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from gear_optimizer.gamedata import Gear, Mini
 from gear_optimizer.pipeline.canonical import canonical_rows
 from gear_optimizer.pipeline.results import SongSolve
@@ -12,7 +13,7 @@ from gear_optimizer.store.records import Loadout
 
 
 def store_solve(
-    conn, solve: SongSolve, gears: dict[str, Gear], minis: dict[str, Mini], *, checkpoint: bool = True
+    conn, solve: SongSolve, gears: Mapping[str, Gear], minis: Mapping[str, Mini], *, checkpoint: bool = True
 ) -> tuple[int, int]:
     """Canonicalize a solved song, merge it into its boards and print the stored bests; the boards' best score (base or
     FG) before and after."""
@@ -28,10 +29,10 @@ def store_solve(
 
 
 def _best_overall(boards: Boards) -> int:
-    return max([x.score for x in boards.meta[:1]] + [x.fg_score for x in boards.fg[:1]] + [0])
+    return max([x.score for x in boards.meta[:1]] + [x.fg_score for x in boards.fg[:1] if x.fg_score is not None] + [0])
 
 
-def _stored_text(solve: SongSolve, boards: Boards, before: int, after: int, gears: dict[str, Gear]) -> str:
+def _stored_text(solve: SongSolve, boards: Boards, before: int, after: int, gears: Mapping[str, Gear]) -> str:
     meta = boards.meta[0] if boards.meta else None
     fg = boards.fg[0] if boards.fg else None
     lines = [
@@ -49,7 +50,7 @@ def _stored_text(solve: SongSolve, boards: Boards, before: int, after: int, gear
     return "\n".join(lines) + "\n"
 
 
-def _loadout_lines(title: str, loadout: Loadout, result, gears: dict[str, Gear]) -> list[str]:
+def _loadout_lines(title: str, loadout: Loadout, result, gears: Mapping[str, Gear]) -> list[str]:
     allocation = dict(zip(GEM_KINDS, result.gems))
     return [
         f"\n[{title}]",

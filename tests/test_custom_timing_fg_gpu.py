@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from tests.store_support import replay_catalog
 from tests.curves_support import synthetic_curves
 from tests.songs_support import make_chart
 from tests.items_support import make_gear, make_song_mini
@@ -64,7 +65,7 @@ _TIMESTAMPS = np.asarray([0.0, 0.2, 0.5, 1.0, 1.2, 2.0, 3.4, 3.5, 3.6], dtype=np
 
 
 def _song(baseline_offset=None):
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
 
     return time_song(make_chart(_TIMESTAMPS, name="pytest_custom_timing_fg"), "non-precise", baseline_offset)
 
@@ -117,7 +118,7 @@ def test_leaderboard_under_nonzero_baseline_offset_is_valid(tmp_path, monkeypatc
     """End-to-end: a non-zero baseline T produces valid per-tier meta + FG leaderboards
     (replay AND optimize -- gems/greats re-solved, scores exact under chart + T)."""
     from gear_optimizer.rules import MAX_STAT
-    from gear_optimizer.solver.team_buff_tiers import build_team_buff_tier_db_batches
+    from gear_optimizer.pipeline.team_buff_tiers import build_team_buff_tier_db_batches
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 
     monkeypatch.setenv("FG_RESPONSE_FRONTIER_CACHE_DIR", str(tmp_path / "fg_cache"))
@@ -138,40 +139,13 @@ def test_leaderboard_under_nonzero_baseline_offset_is_valid(tmp_path, monkeypatc
         "Beat": 0,
         "Vibe": 0,
     }
-    entry = {
-        "loadout_hash": "pytest_custom_t_loadout",
-        "score": 1,
-        "fg_score": 1,
-        "gear": [
-            make_gear(
-                "G1",
-                **{
-                    "Perfect Points": 120,
-                    "Combo Multiplier": 80,
-                    "Fever Multiplier": 60,
-                    "Fever Time": 80,
-                    "Fever Fill Rate": 100,
-                    "Rush": 200,
-                    "Flow": 150,
-                },
-            ),
-            *(make_gear(f"G{i}") for i in range(2, 7)),
-        ],
-        # Minis already as the song sees them (zero stats), so the pre-gem row is just the gear sum.
-        "minis": [make_song_mini(f"M{i}") for i in range(1, 4)],
-        "details": {"Stats": stats},
-        "force": {
-            "Stats": stats,
-            "ForceGreats": {"config": {"NonFever1": 1}},
-            "response_surface": [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
-        },
-    }
+    entries, catalog = replay_catalog(song, {"single": stats})
 
     # Prebuild the candidate-independent timeline-frontier cache for this prepared (chart + T)
     # song, mirroring the on-demand path (the base gem re-solve needs it).
     build_or_load_timeline_frontier_payload(song, curves)
 
-    batches = build_team_buff_tier_db_batches(entries=[entry], song=song, curves=curves)
+    batches = build_team_buff_tier_db_batches(entries=entries, catalog=catalog, song=song, curves=curves)
 
     assert batches, "custom-T tier replay produced no tiers"
     for tier_name, (row,) in batches.items():

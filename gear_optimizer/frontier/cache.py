@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import json
+import orjson
 import logging
 import os
 import threading
@@ -34,7 +34,7 @@ from gear_optimizer.core.file_lock import exclusive_file_lock
 from gear_optimizer.core.logic_fingerprint import module_logic_fingerprint
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.frontier.cache_scope import frontier_cache_is_ephemeral
-from gear_optimizer.solver.timing_envelope import TimedSong, time_song
+from gear_optimizer.domain.timing_envelope import TimedSong, time_song
 
 logger = logging.getLogger(__name__)
 
@@ -55,14 +55,20 @@ _FRONTIER = Path(__file__).resolve().parent
 FRONTIER_PRODUCER_SOURCES = (
     _FRONTIER.parent / "rules.py",
     _FRONTIER.parent / "core" / "time_quantize.py",
-    _FRONTIER.parent / "solver" / "timing_envelope.py",
+    _FRONTIER.parent / "domain" / "timing_envelope.py",
     _FRONTIER / "fill_crossing.py",
-    _FRONTIER / "types.py",
+    _FRONTIER.parent / "domain" / "frontier_types.py",
     _FRONTIER / "producer_batch.py",
     _FRONTIER / "producer_scheduler.py",
     _FRONTIER / "producer_precompute.py",
     _FRONTIER / "producer_reducer.py",
     _FRONTIER / "producer_kernels.py",
+    _FRONTIER / "producer_activation.py",
+    _FRONTIER / "producer_region.py",
+    _FRONTIER / "producer_cone.py",
+    _FRONTIER / "producer_body.py",
+    _FRONTIER / "producer_state.py",
+    _FRONTIER / "producer_dp.py",
     _FRONTIER / "producer_surfaces.py",
 )
 
@@ -191,8 +197,8 @@ class FrontierCache:
         """(The version the manifest was written for, its entries); ("", {}) unless that version is the current one or
         one of its ratified predecessors."""
         try:
-            payload = json.loads(self.manifest_path().read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            payload = orjson.loads(self.manifest_path().read_bytes())
+        except (OSError, orjson.JSONDecodeError):
             return "", {}
         written_for = payload.get(self.manifest_version_field)
         if payload.get("schema") != _MANIFEST_SCHEMA or written_for not in self.compatible_versions():
@@ -207,9 +213,8 @@ class FrontierCache:
     def _save_manifest(self, entries: dict[str, dict]) -> None:
         # An entry stays useful while its (content-addressed) file exists, whichever directory its chart lies in.
         kept = {key: entry for key, entry in entries.items() if os.path.exists(entry["cache_file"])}
-        text = json.dumps({"schema": _MANIFEST_SCHEMA, self.manifest_version_field: self.version(), "entries": kept},
-                          separators=(",", ":"))
-        write_atomically(self.manifest_path(), lambda tmp: tmp.write_text(text, encoding="utf-8"))
+        text = orjson.dumps({"schema": _MANIFEST_SCHEMA, self.manifest_version_field: self.version(), "entries": kept})
+        write_atomically(self.manifest_path(), lambda tmp: tmp.write_bytes(text))
 
     def _manifest_key(self, version: str, timing_mode: str, axes_signature: str, chart_digest: str) -> str:
         """A chart's identity in the manifest under `version`: the version, the timing mode, the FT/FF axes and stat

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from gear_optimizer.service_update import ServiceUpdater
+from gear_optimizer.service.updater import ServiceUpdater
 
 
 def _git(cwd: Path, *args: str) -> str:

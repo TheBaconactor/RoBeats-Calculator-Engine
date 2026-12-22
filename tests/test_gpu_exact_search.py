@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import taichi as ti
 
-from gear_optimizer.gpu import device, fields, exact_search, kernels
+from gear_optimizer.gpu import device, fields, exact_search, base_eval_kernels, fg_eval, upload_kernels
 from gear_optimizer.gpu.scoring import (
     GpuColorFlags,
     _best_pp_gems,
@@ -180,7 +180,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params
     )
     monkeypatch.setattr(exact_search, "MAX_PINCER_SURFACES", 5)
-    g_sl, _gwpt, _gwpre, _gwk, g_cp, g_pmn, g_box, g_alive, (gb_sl, gb_cp, gb_mn, gb_pmn, gb_cells) = exact_search.voronoi_pincer_scan(
+    g_sl, _gwpt, _gwpre, _gwk, g_cp, g_pmn, g_box, g_alive, (gb_sl, gb_cp, gb_mn, gb_pmn, gb_cells) = _scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params, lambda: False
     )
 
@@ -203,18 +203,18 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
 
     # Sound tile-compacting coarse stride (`stride=4, do_sub=False`) must also enclose exact CPU `c_alive` and `c_box`.
     params_s4 = (*params[:7], False, True, 4, False)
-    _s4_sl, _s4_wpt, _s4_wpre, _s4_wk, _s4_cp, _s4_pmn, g4_box, g4_alive, g4_subs = exact_search.voronoi_pincer_scan(
+    _s4_sl, _s4_wpt, _s4_wpre, _s4_wk, _s4_cp, _s4_pmn, g4_box, g4_alive, g4_subs = _scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box, params_s4, lambda: False
     )
     # Adjacent cut rounds share a grid. The tighter scan must agree with a cold scan,
     # including witnesses and the per-surface mask across chunk boundaries.
     spans = np.full((n_u, (box[1] - box[0]) // 4 + 1), (box[2] << 8) | box[3], dtype=np.int32)
     args = ((s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f), box)
-    exact_search.voronoi_pincer_scan(*args, (600_000.0, *params_s4[1:]), lambda: False, spans)
+    _scan(*args, (600_000.0, *params_s4[1:]), lambda: False, spans)
     assert np.any(spans != ((box[2] << 8) | box[3]))
     tighter = (610_000.0, *params_s4[1:])
-    cold = exact_search.voronoi_pincer_scan(*args, tighter, lambda: False)
-    reused = exact_search.voronoi_pincer_scan(*args, tighter, lambda: False, spans)
+    cold = _scan(*args, tighter, lambda: False)
+    reused = _scan(*args, tighter, lambda: False, spans)
     for i in (0, 1, 2, 3, 6, 7):
         np.testing.assert_array_equal(reused[i], cold[i])
     # Changing chunk boundaries must not change the winning point or its paired caps.
@@ -222,7 +222,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     for scan_params, previous in (
         (params, (_gwpt, _gwpre, _gwk)), (params_s4, (_s4_wpt, _s4_wpre, _s4_wk)),
     ):
-        again = exact_search.voronoi_pincer_scan(
+        again = _scan(
             (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f),
             box, scan_params, lambda: False,
         )
@@ -233,7 +233,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     assert g4_box[0] <= c_box[0] and g4_box[1] >= c_box[1]
     assert g4_box[2] <= c_box[2] and g4_box[3] >= c_box[3]
 
-    _, _, _, _, _, _, tile_box, tile_alive, (tile_sl, tile_cp, tile_mn, tile_pmn, tile_cells) = exact_search.voronoi_pincer_scan(
+    _, _, _, _, _, _, tile_box, tile_alive, (tile_sl, tile_cp, tile_mn, tile_pmn, tile_cells) = _scan(
         (s.timeline_key, payload), (eff, grt, mm),
         (lams, mus, v_elem, v_free, cost_e, cost_f), box, (*params[:-2], 2, True), lambda: False,
     )
@@ -269,7 +269,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
     assert len(points) > 0
     assert np.all(np.any(covered, axis=1))
 
-    probe = exact_search.voronoi_pincer_scan(
+    probe = _scan(
         (s.timeline_key, payload), (eff, grt, mm), (lams, mus, v_elem, v_free, cost_e, cost_f),
         box, (*params[:-1], False), lambda: False,
     )
@@ -278,7 +278,7 @@ def test_voronoi_pincer_scan_bounds_cpu_reference(monkeypatch):
         np.testing.assert_array_equal(actual, expected)
     assert not probe[8][-1].size
 
-    higher_floor = exact_search.voronoi_pincer_scan(
+    higher_floor = _scan(
         (s.timeline_key, payload), (eff, grt, mm),
         (lams, mus, v_elem, v_free, cost_e, cost_f), box, (1.0e9, *params[1:]), lambda: False,
     )
@@ -308,7 +308,7 @@ def test_pincer_voronoi_ties_choose_first_point_across_chunks(monkeypatch):
         params = (10_000.0, 0.0, 1.0e6, 0, 0, 0.0, 0.0, do_sub, False, stride, False)
         for chunk_size in (7, n_u):
             monkeypatch.setattr(exact_search, "MAX_PINCER_SURFACES", chunk_size)
-            slack, witness, _, _, _, _, _, _, _ = exact_search.voronoi_pincer_scan(
+            slack, witness, _, _, _, _, _, _, _ = _scan(
                 (s.timeline_key, payload),
                 (eff, grt, mm),
                 (lams, mus, v_elem, v_free, cost_e, cost_f),
@@ -333,8 +333,8 @@ def test_the_memo_serves_a_repeated_population_and_ends_with_the_song():
     np.testing.assert_array_equal(again[1], fresh[1])
     flags = gpu_color_flags(second.color_flags)
     shortlist = device.upload_shortlist(second.ftff_shortlist)
-    kernels.evaluate_kernel(16, flags, *shortlist, 0)
-    kernels.evaluate_kernel(16, flags, *shortlist, 0)
+    base_eval_kernels.evaluate_kernel(16, flags, *shortlist, 0)
+    base_eval_kernels.evaluate_kernel(16, flags, *shortlist, 0)
     assert int(fields.ga_search_count[0]) == 0
 
 
@@ -357,15 +357,15 @@ def test_a_floored_evaluation_does_not_populate_the_base_memo():
 @ti.kernel
 def _find_representatives(n_genomes: ti.i32):
     """The test harness's representative pass: the production stages of evaluate_kernel, on stats the test uploaded."""
-    kernels._prepare_evals(n_genomes)
+    base_eval_kernels._prepare_evals()
     for g in range(n_genomes):
-        kernels._memo_lookup(g)
-    kernels._resolve_representatives(n_genomes)
+        base_eval_kernels._memo_lookup(g)
+    base_eval_kernels._resolve_representatives(n_genomes)
 
 
 @ti.kernel
 def _scatter_results(n_genomes: ti.i32):
-    kernels._scatter_results(n_genomes, 0)
+    base_eval_kernels._scatter_results(n_genomes, 0)
 
 
 def _prepare_memo(stats):
@@ -380,7 +380,7 @@ def _prepare_memo(stats):
 
 @ti.kernel
 def _finish_lanes(n_genomes: ti.i32):
-    kernels._finish_lanes(n_genomes)
+    base_eval_kernels._finish_lanes(n_genomes)
 
 
 def test_a_tie_between_lanes_goes_to_the_lowest_combo():
@@ -392,6 +392,32 @@ def test_a_tie_between_lanes_goes_to_the_lowest_combo():
             fields.ga_lane_best_results[0, lane, column] = value
     _finish_lanes(1)
     assert fields.chunk_best_results.to_numpy()[0].tolist() == [9, 3, 2, 2, 2, 2]
+
+
+@ti.kernel
+def _read_fg_winners(out: ti.types.ndarray(dtype=ti.i32, ndim=2)):
+    fg_eval._finish_winners(out.shape[0], out, 0)
+
+
+def test_fg_lane_winners_prefer_score_then_ft_then_ff():
+    device.ensure_ready()
+    fields.fg_lane_winners.fill([-1, 0, 0, 0, 0, 0])
+    fields.fg_seed[0] = [100, 1, 0, 3, 8, 10]
+    fields.fg_seed[1] = [-1, 0, 0, 0, 0, 0]
+    # Lane zero's second strip has a higher FT than lane three's first strip.
+    fields.fg_lane_winners[0] = [100, 2, 0, fields.FG_CELL_LANES, 0, 11]
+    fields.fg_lane_winners[1] = [99, 3, 0, 1, 0, 12]
+    fields.fg_lane_winners[3] = [100, 4, 0x030201, 3, 7, 13]
+    fields.fg_seed[2] = [-1, 0, 0, 0, 0, 0]
+    fields.fg_lane_winners[fields.FG_CELL_LANES] = [100, 5, 0, fields.FG_CELL_LANES, 0, 14]
+    fields.fg_lane_winners[fields.FG_CELL_LANES + 2] = [100, 6, 0, 2, 8, 15]
+    rows = np.empty((3, 8), dtype=np.int32)
+    _read_fg_winners(rows)
+    assert rows.tolist() == [
+        [100, 4, 1, 2, 3, 3, 7, 13],
+        [100, 6, 0, 0, 0, 2, 8, 15],
+        [-1, 0, 0, 0, 0, 0, 0, 0],
+    ]
 
 
 def _publish(n):
@@ -515,14 +541,14 @@ def test_an_unchanged_upload_is_not_transferred_again(monkeypatch):
     device.ensure_ready()
     device._ga_uploads.clear()
     calls = 0
-    real_kernel = kernels.upload_items_kernel
+    real_kernel = upload_kernels.upload_items_kernel
 
     def counting_kernel(*args):
         nonlocal calls
         calls += 1
         return real_kernel(*args)
 
-    monkeypatch.setattr(kernels, "upload_items_kernel", counting_kernel)
+    monkeypatch.setattr(upload_kernels, "upload_items_kernel", counting_kernel)
     args = _item_upload_args(0)
     device.upload_items(*args)
     device.upload_items(*args)
@@ -535,12 +561,12 @@ def test_a_failed_upload_is_not_remembered(monkeypatch):
     device.ensure_ready()
     args = _item_upload_args(0)
     device.upload_items(*args)
-    real_kernel = kernels.upload_items_kernel
+    real_kernel = upload_kernels.upload_items_kernel
 
     def failing(*_args):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(kernels, "upload_items_kernel", failing)
+    monkeypatch.setattr(upload_kernels, "upload_items_kernel", failing)
     with pytest.raises(RuntimeError):
         device.upload_items(*_item_upload_args(1))
     assert "items" not in device._ga_uploads
@@ -551,7 +577,7 @@ def test_a_failed_upload_is_not_remembered(monkeypatch):
         calls += 1
         return real_kernel(*a)
 
-    monkeypatch.setattr(kernels, "upload_items_kernel", counting)
+    monkeypatch.setattr(upload_kernels, "upload_items_kernel", counting)
     device.upload_items(*args)
     assert calls == 1
 
@@ -581,7 +607,7 @@ def test_shortlist_upload_reuses_and_grows_device_buffer_and_handles_empty_and_m
         s = np.zeros(n_keys, dtype=np.int32)
         c = np.zeros(n_keys, dtype=np.int32)
         c[0] = len(combos)
-        arrs = (s, c, np.ascontiguousarray(combos, dtype=np.int32))
+        arrs = (s, c, np.ascontiguousarray(combos, dtype=np.int16))
         if readonly:
             for a in arrs:
                 a.setflags(write=False)
@@ -591,24 +617,27 @@ def test_shortlist_upload_reuses_and_grows_device_buffer_and_handles_empty_and_m
     assert buf0.shape[0] >= device._SHORTLIST_MIN_CAPACITY
 
     calls = 0
-    real_kernel = kernels.upload_shortlist_kernel
+    real_kernel = upload_kernels.upload_shortlist_kernel
 
     def counting_kernel(*args):
         nonlocal calls
         calls += 1
         return real_kernel(*args)
 
-    monkeypatch.setattr(kernels, "upload_shortlist_kernel", counting_kernel)
+    monkeypatch.setattr(upload_kernels, "upload_shortlist_kernel", counting_kernel)
     small = make_sl(np.arange(128, dtype=np.int32))
+    with pytest.raises(TypeError, match="int16"):
+        device.upload_shortlist(small._replace(combos=small.combos.astype(np.int32)))
     (buf1,) = device.upload_shortlist(small)
     assert buf1 is buf0 and calls == 1
     (buf2,) = device.upload_shortlist(small)
     assert buf2 is buf0 and calls == 1
 
     big_n = buf0.shape[0] + 64
-    big_vals = np.arange(big_n, dtype=np.int32)
+    big_vals = np.arange(big_n, dtype=np.int32) % fields.MAX_FTFF_COMBOS
     (buf3,) = device.upload_shortlist(make_sl(big_vals))
     assert buf3 is not buf0 and buf3.shape[0] >= big_n and calls == 2
+    assert buf3.to_numpy().dtype == np.int16
     np.testing.assert_array_equal(buf3.to_numpy()[:big_n], big_vals)
 
     writable = make_sl(np.array([10, 20, 30], dtype=np.int32), readonly=False)
@@ -629,7 +658,7 @@ def _score_every_pair(n_genomes: ti.i32, n_combos: ti.i32, flags: GpuColorFlags,
         result = ti.Vector([-1, 0, 0, 0, 0], dt=ti.i32)
         ft, ff = fields.ftff_combo_ft[combo], fields.ftff_combo_ff[combo]
         if stats[5] + (ft * 3) <= MAX_STAT and stats[6] + (ff * 3) <= MAX_STAT:
-            option = kernels._combo_option(combo, stats, flags)
+            option = base_eval_kernels._combo_option(combo, stats, flags)
             for pool_idx in range(option[0], option[0] + option[1]):
                 ctx = search_context(option[2], stats, option[3], flags, pool_idx)
                 best = ti.Vector([-1, 0, 0, 0, 0], dt=ti.i32)
@@ -651,7 +680,7 @@ def _reference_bounds(n_genomes: ti.i32, n_combos: ti.i32, flags: GpuColorFlags,
     w_ov: ti.i32 = gem_weights(flags)[3]
     for genome, combo in ti.ndrange(n_genomes, n_combos):
         stats = ti.cast(fields.genome_base_stats[genome], ti.i32)
-        option = kernels._combo_option(combo, stats, flags)
+        option = base_eval_kernels._combo_option(combo, stats, flags)
         base = ti.cast(option[3] + (option[2] * w_ov), ti.f32)
         bound: ti.f32 = 0.0
         for pool_idx in range(option[0], option[0] + option[1]):
@@ -685,13 +714,13 @@ def test_the_culled_shortlist_search_finds_the_exhaustive_winners_every_time(n_n
     device.ensure_ready()
     device.upload_timeline(inputs.timed_song.timeline_key, exact_search.build_or_load_timeline_frontier_payload(inputs.timed_song, inputs.curves).payload)
     device.upload_items(inputs.item_stats, inputs.slot_start, inputs.slot_count, inputs.base_fixed_stats_arr)
-    kernels.load_population_kernel(sample_genomes(inputs, n_genomes), n_genomes)
+    upload_kernels.load_population_kernel(sample_genomes(inputs, n_genomes), n_genomes)
     flags = gpu_color_flags(inputs.color_flags)
     shortlist = device.upload_shortlist(inputs.ftff_shortlist)
 
     def search() -> np.ndarray:
         fields.ga_eval_cache_results.fill(0)
-        kernels.evaluate_kernel(n_genomes, flags, *shortlist, 0)
+        base_eval_kernels.evaluate_kernel(n_genomes, flags, *shortlist, 0)
         return fields.chunk_best_results.to_numpy()[:n_genomes].copy()
 
     winners = search()
@@ -741,7 +770,7 @@ def test_the_score_of_a_cell_is_its_best_surface():
 )
 def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, secondary, burst_n):
     """GPU `eval_fg_batch` must match CPU `score_fg_base_components` bit-for-bit across 1-color, 2-color, Beat
-    (PP-active), unfloored, exact/above/below floors, mixed floor batches, and forced `FG_MAX_WORK` chunk splitting."""
+    (PP-active), unfloored, exact/above/below floors, mixed floor batches, and forced batch splitting."""
     from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
     from gear_optimizer.gpu import fg_scoring
     from gear_optimizer.solver.fg_scoring import score_fg_base_components
@@ -812,9 +841,9 @@ def test_gpu_fg_scoring_matches_cpu_bit_exact(tmp_path, monkeypatch, primary, se
         signed[::-1], timed, primary, bundle, floors=required[::-1], abort_requested=lambda: False
     ) == expected
 
-    # Force work-queue overflow halving path on the 2-color case.
+    # Use uneven batches on the 2-color case.
     if primary == "Rush":
-        monkeypatch.setattr(fg_scoring, "FG_MAX_WORK", 512)
+        monkeypatch.setattr(fg_scoring, "FG_MAX_BATCH", 3)
         gpu_split = fg_scoring.eval_fg_batch(stats[:16], timed, primary, bundle, floors=floors[:16], abort_requested=lambda: False)
         sub_cpu = {tuple(row): cpu_f[tuple(row)] for row in stats[:16].tolist() if tuple(row) in cpu_f}
         assert gpu_split == sub_cpu
@@ -824,7 +853,7 @@ def test_gpu_extract_fg_pincer_bounds_cpu_reference(tmp_path):
     """GPU `extract_fg_pincer_gpu` must soundly enclose every CPU-surviving FG Pincer surface and CM/FM box."""
     from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
     from gear_optimizer.frontier.timeline_cache import build_timeline_payload
-    from gear_optimizer.gpu import fg_scoring
+    from gear_optimizer.gpu import fg_extract
     from tests.exact_bnb_support import cpu_fg_pincer_extractor
     from tests.fg_cache_support import ensure_cache, load_scoring_bundle
     from tests.songs_support import make_song
@@ -846,7 +875,7 @@ def test_gpu_extract_fg_pincer_bounds_cpu_reference(tmp_path):
     frontiers = (bundle, (timed.timeline_key, payload))
 
     c_eff, c_grt, c_mm, c_box = cpu_fg_pincer_extractor(curves)(frontiers, inputs.ftff_shortlist, notes, boxes, (values, prices), fg_params)
-    g_eff, g_grt, g_mm, g_box = fg_scoring.extract_fg_pincer_gpu(
+    g_eff, g_grt, g_mm, g_box = _extract(
         frontiers, inputs.ftff_shortlist, notes, boxes, (values, prices), fg_params, lambda: False
     )
     assert c_eff.shape[0] > 0 and c_box[0] <= c_box[1]
@@ -858,8 +887,62 @@ def test_gpu_extract_fg_pincer_bounds_cpu_reference(tmp_path):
     assert g_eff.shape[0] >= c_eff.shape[0]
     timing_keys = g_mm[:, 0] * fields.GRID_SIZE + g_mm[:, 2]
     assert np.all(timing_keys[1:] >= timing_keys[:-1])
-    again = fg_scoring.extract_fg_pincer_gpu(
+    again = _extract(
         frontiers, inputs.ftff_shortlist, notes, boxes, (values, prices), fg_params, lambda: False
     )
     for actual, expected in zip(again[:3], (g_eff, g_grt, g_mm), strict=True):
         np.testing.assert_array_equal(actual, expected)
+
+
+def _scan(timeline, surfaces, tables, box, params, abort, spans=None):
+    from dataclasses import astuple, fields
+    from gear_optimizer.solver.search_contracts import PincerDual, PincerScanRequest
+    request = PincerScanRequest(*timeline, surfaces, PincerDual(*tables), box, *params, spans)
+    result = exact_search.voronoi_pincer_scan(request, abort)
+    return tuple(getattr(result, f.name) for f in fields(result))
+
+
+def _extract(frontiers, shortlist, notes, boxes, dual, params, abort_requested):
+    from gear_optimizer.gpu.fg_extract import extract_fg_pincer_gpu
+    from gear_optimizer.solver.search_contracts import FgExtractRequest
+    bundle, timeline = frontiers
+    return extract_fg_pincer_gpu(FgExtractRequest(bundle, *timeline, shortlist, notes, boxes[:4], boxes[4:], dual, *params), abort_requested)
+
+
+def test_fg_dispatch_rejects_inconsistent_batch_layouts():
+    from gear_optimizer.gpu import fg_scoring
+
+    rows = np.empty((2, 8), dtype=np.int32)
+    with pytest.raises(ValueError, match="FG output shape"):
+        fg_scoring.score_into(rows, GEM_BUDGET, {}, 0, (None, None, None), min_floor=0)
+    with pytest.raises(ValueError, match="one floor per output row"):
+        fg_scoring.score_into(rows, GEM_BUDGET, {}, 0, (None, None, None),
+                              stats=np.zeros((2, 7), dtype=np.int32), floors=np.zeros(1, dtype=np.int32))
+
+
+def test_fused_base_fg_matches_separate_dispatch_with_split_batches(tmp_path, monkeypatch):
+    from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
+    from gear_optimizer.gpu import fg_scoring
+    from tests.fg_cache_support import ensure_cache, load_scoring_bundle
+
+    timed = song(n_notes=140, name="fused FG parity")
+    with temporary_frontier_cache_scope(tmp_path):
+        inputs = search_inputs(timed)
+        ensure_cache(timed, inputs.curves)
+        bundle = load_scoring_bundle(timed, inputs.curves)
+        genomes = sample_genomes(inputs, n=14)
+        genomes[5] = genomes[1]
+        base, stats = exact_search.eval_genomes(inputs, genomes, lambda: False)
+        aborted = iter((False, True))
+        with pytest.raises(RuntimeError, match="aborted: before fg_score_chunk"):
+            exact_search.eval_base_then_fg(inputs, genomes, bundle, 0, lambda: next(aborted))
+        monkeypatch.setattr(exact_search, "_BATCH_GENOMES", 6)
+        monkeypatch.setattr(fields, "FG_MAX_BATCH", 3)
+        for floor in (0, int(np.median(base[:, 0]))):
+            required = np.maximum(base[:, 0] + 1, floor)
+            expected = fg_scoring.eval_fg_batch(stats, timed, PRIMARY, bundle,
+                                                 floors=required, abort_requested=lambda: False)
+            actual, totals, fg = exact_search.eval_base_then_fg(inputs, genomes, bundle, floor, lambda: False)
+            np.testing.assert_array_equal(actual, base)
+            np.testing.assert_array_equal(totals, stats)
+            assert fg == expected

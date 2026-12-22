@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from gear_optimizer.frontier.timeline_producer import build_timeline_frontier_grid_payload
-from gear_optimizer.solver.timing_envelope import fever_durations, fever_fill_denominators, fever_fill_thresholds
+from gear_optimizer.domain.timing_envelope import fever_durations, fever_fill_denominators, fever_fill_thresholds
 from gear_optimizer.frontier import timeline_cache as timeline_api
 from tests.songs_support import make_song
 
@@ -113,7 +113,7 @@ def test_issue161_perfect_edge_rotation_rejects_all_predecessors(tmp_path: Path,
     monkeypatch.setenv("TIMELINE_FRONTIER_CACHE_DIR", str(tmp_path))
     _forget_payloads()
     with monkeypatch.context() as predecessor_context:
-        predecessor_context.setattr(timeline_api, "_FRONTIER_DISK_CACHE_VERSION", "exact-frontier-v12+logic-73245c017cbd")
+        predecessor_context.setattr(timeline_api, "timeline_version", lambda: "exact-frontier-v12+logic-73245c017cbd")
         predecessor = timeline_api.build_or_load_timeline_frontier_payload(_song("Unlisted Predecessor"), _curves())
     assert predecessor.disk_path.exists()
     _forget_payloads()
@@ -259,11 +259,11 @@ def test_cache_info_reports_predecessor_disk_path_when_only_predecessor_exists(
     monkeypatch.setitem(timeline_api._EXACT_COMPATIBLE_TIMELINE_PREDECESSOR_VERSIONS, current, (older,))
     song, curves = _song("Predecessor Info Timeline"), _curves()
     _forget_payloads()
-    monkeypatch.setattr(timeline_api, "_FRONTIER_DISK_CACHE_VERSION", older)
+    monkeypatch.setattr(timeline_api, "timeline_version", lambda: older)
     predecessor_path = timeline_api.build_or_load_timeline_frontier_payload(song, curves).disk_path
     assert predecessor_path.exists()
 
-    monkeypatch.setattr(timeline_api, "_FRONTIER_DISK_CACHE_VERSION", current)
+    monkeypatch.setattr(timeline_api, "timeline_version", lambda: current)
     _forget_payloads()
     info = timeline_api.timeline_frontier_payload_cache_info(song, curves)
 

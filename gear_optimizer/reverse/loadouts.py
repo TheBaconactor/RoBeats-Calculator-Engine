@@ -12,18 +12,18 @@ openings in order of item shortfall and verifies gem spending and distinct minis
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from math import prod
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import numpy as np
-from numba.cpython.unsafe.numbers import trailing_zeros
-
 from gear_optimizer.core.jit_setup import jit
+from numba.cpython.unsafe.numbers import trailing_zeros as _trailing_zeros
+
 from gear_optimizer.core.team_buff import TEAM_BUFF_TIER_EFFECTS
 from gear_optimizer.data.game_export import Catalog
-from gear_optimizer.gamedata import ELEMENTS, Gear, song_minis
+from gear_optimizer.gamedata import ELEMENTS, GEAR_SLOTS, Gear, song_minis
 from gear_optimizer.rules import (
     ELEMENT_GEM_GAIN,
     GEM_BUDGET,
@@ -33,18 +33,20 @@ from gear_optimizer.rules import (
     STAT_GEM_GAIN_NORMAL,
 )
 from gear_optimizer.stats import STAT_GEMS
+from gear_optimizer.solver.lagrangian_dual import NO_FIXED_STATS, points_conjugate, optimize_prices, row_worth
 
-from .gpu_loadouts import catalog as gpu_catalog
+from gear_optimizer.gpu.reverse_loadouts import catalog as gpu_catalog
+
+# The Python decorator exposes its compiler callback. Compiled calls return the input integer type.
+trailing_zeros = cast(Callable[[np.int64], np.int64], _trailing_zeros)
 
 # An item row: stats in PRICED order, then the song's primary and secondary element (a one-color song's in both).
 PRICED = ("Perfect Points", "Combo Multiplier", "Fever Multiplier", "Fever Time", "Fever Fill Rate")
 PRIMARY, SECONDARY = len(PRICED), len(PRICED) + 1
 _ROW = len(PRICED) + 2
-GEAR_SLOTS = ("Hat", "Neck", "Face", "Shirt", "Back", "Pants")
 # What a selected element gem adds: to the primary, to the secondary, to neither.
 _ELEMENT_ROWS = 3
 _GEM_ROWS = len(STAT_GEMS) + _ELEMENT_ROWS
-_LAST_STEP = 0.02
 # Over a bound's float sum: a loadout can sit exactly on the bound, and every test against it keeps that loadout.
 BOUND_ROUNDING = 1.0e-6
 
@@ -133,97 +135,6 @@ def fixed_stats(space: LoadoutSpace, tiers: Sequence[str]) -> list[FixedStats]:
     return out
 
 
-@jit(nopython=True, cache=True)
-def _row_value(row, prices):
-    return float(2 * row[5] + row[6]) + prices[0] * row[0] + prices[1] * row[1] + prices[2] * row[2] + prices[3] * row[3] + prices[4] * row[4]
-
-
-@jit(nopython=True, cache=True)
-def relaxed_best(items, starts, gems, prices, used):
-    """The best of each choice at these prices, every choice alone: its value, and into `used` the stats it spends."""
-    used[:] = 0.0
-    total = 0.0
-    mini_slot = starts.shape[0] - 2
-    for slot in range(mini_slot):
-        best, chosen = -1.0e18, -1
-        for i in range(starts[slot], starts[slot + 1]):
-            value = _row_value(items[i], prices)
-            if value > best:
-                best, chosen = value, i
-        total += best
-        used += items[chosen, :5]
-    first = second = third = -1.0e18
-    first_i = second_i = third_i = -1
-    for i in range(starts[mini_slot], starts[mini_slot + 1]):
-        value = _row_value(items[i], prices)
-        if value > first:
-            third, third_i, second, second_i = second, second_i, first, first_i
-            first, first_i = value, i
-        elif value > second:
-            third, third_i = second, second_i
-            second, second_i = value, i
-        elif value > third:
-            third, third_i = value, i
-    total += first + second + third
-    used += items[first_i, :5] + items[second_i, :5] + items[third_i, :5]
-    best, chosen = 0.0, -1
-    for g in range(gems.shape[0]):
-        value = _row_value(gems[g], prices)
-        if value > best:
-            best, chosen = value, g
-    total += GEM_BUDGET * best
-    if chosen >= 0:
-        used += GEM_BUDGET * gems[chosen, :5]
-    return total
-
-
-@jit(nopython=True, cache=True)
-def points_conjugate(points, price):
-    """The most Perfect Points' points exceed price x the stat, and the stat there."""
-    best, chosen = -1.0e18, 0
-    for stat in range(points.shape[0]):
-        value = points[stat] - price * stat
-        if value > best:
-            best, chosen = value, stat
-    return best, chosen
-
-
-@jit(nopython=True, cache=True)
-def _price_bound(items, starts, gems, points, target, prices, used):
-    """The bound at these prices on the base value of a target (place 0: minus the fixed Perfect Points; 1..4: CM, FM,
-    FT, FF), before the fixed elements; `used` gets its subgradient."""
-    conjugate, stat = points_conjugate(points, prices[0])
-    value = relaxed_best(items, starts, gems, prices, used) + conjugate
-    used[0] -= stat
-    for d in range(5):
-        value -= prices[d] * target[d]
-        used[d] -= target[d]
-    return value
-
-
-@jit(nopython=True, cache=True)
-def lowest_bound(items, starts, gems, points, target, prices, steps):
-    """The lowest bound subgradient steps find from these prices (changed in place to the best found), and it."""
-    best = 1.0e18
-    best_prices = prices.copy()
-    current = prices.copy()
-    used = np.zeros(5)
-    step = 1.0
-    decay = _LAST_STEP ** (1.0 / steps)
-    for _ in range(steps):
-        value = _price_bound(items, starts, gems, points, target, current, used)
-        if value < best:
-            best = value
-            best_prices[:] = current
-        norm = np.sqrt(np.sum(used * used))
-        if norm < 1.0e-9:
-            break
-        current -= step * used / norm
-        step *= decay
-    prices[:] = best_prices
-    return best
-
-
 class ValueTables(NamedTuple):
     """What a loadout's items are worth once its gems are accounted, per choice of element gem.
 
@@ -262,7 +173,8 @@ _DIGITS = np.array(np.unravel_index(np.arange(_RESIDUES), _GAINS))
 
 def _previous(rows: np.ndarray) -> np.ndarray:
     """Subtract each item's five stat digits independently, wrapping at the corresponding gem gain."""
-    return np.ravel_multi_index(_DIGITS[:, :, None] - rows[:, :5].T[:, None, :], _GAINS, mode="wrap").astype(np.int32)
+    digits = _DIGITS[:, :, None] - rows[:, :5].T[:, None, :]
+    return np.asarray(np.ravel_multi_index(digits, _GAINS, mode="wrap"), dtype=np.int32)
 
 
 def value_tables(space: LoadoutSpace, fixed: np.ndarray) -> ValueTables:
@@ -315,7 +227,7 @@ def shortfalls(items, starts, prices, fixed, points):
         first = starts[slot]
         values = np.empty(starts[slot + 1] - first)
         for i in range(values.shape[0]):
-            values[i] = _row_value(items[first + i], prices)
+            values[i] = row_worth(items[first + i], prices)
         ranked = np.sort(values)
         reference = ranked[ranked.shape[0] - (3 if slot == starts.shape[0] - 2 else 1)]
         short[first : starts[slot + 1]] = np.maximum(reference - values, 0.0)
@@ -410,7 +322,8 @@ def lowest_at(space, fixed, points, stats, prices, steps):
     items, starts, gems = space
     top = np.max(fixed[:, 0])
     stats[0] = -top
-    bound = lowest_bound(items, starts, gems, points, stats, prices, steps)
+    bound, best = optimize_prices((items, starts, gems, NO_FIXED_STATS), points, (0, len(points) - 1), stats, prices, steps, True)
+    prices[:] = best
     return bound + _gift(fixed, prices[0]) - prices[0] * top + BOUND_ROUNDING
 
 
@@ -453,10 +366,11 @@ def _target_loadouts(space, tables, fixed, points, vertices, query, scratch, fou
             final[0] = stat
             value = start + table_prices[e, 0] * stat - 2 * int(points[stat])
             if 0 <= value < teams.shape[2]:
-                mask = teams[e, _residue(final), value]
+                # Numba returns the bit index in the mask's dtype. Search rows store signed int64 indices.
+                mask = np.int64(teams[e, _residue(final), value])
                 while mask:
-                    f = np.int64(trailing_zeros(mask))
-                    mask &= mask - np.uint32(1)
+                    f = trailing_zeros(mask)
+                    mask &= mask - 1
                     slack = bound - gift + 2.0 * fixed[f, 5] + fixed[f, 6] + prices[0] * fixed[f, 0] - base
                     room = slack - best_points + points[stat] - prices[0] * stat
                     if slack >= 0 and room >= 0:
@@ -606,13 +520,3 @@ def time_gem_losses(space: LoadoutSpace, prices: np.ndarray) -> np.ndarray:
         return prices @ rows[:, : len(PRICED)].T + 2.0 * rows[:, PRIMARY] + rows[:, SECONDARY]
 
     return np.maximum(worth(space.gems.astype(np.float64)).max(axis=1), 0.0) - worth(time_gems).max(axis=1)
-
-
-def prices_at_gems(space: LoadoutSpace) -> np.ndarray:
-    """The prices a stat cannot pass while a gem buys it: what the best element gem gives up for one point of it."""
-    element = 2 * space.gems[len(PRICED):, PRIMARY] + space.gems[len(PRICED):, SECONDARY]
-    best = float(element.max())
-    prices = np.zeros(5)
-    for d in range(5):
-        prices[d] = max(0.0, (best - float(2 * space.gems[d, PRIMARY] + space.gems[d, SECONDARY])) / float(space.gems[d, d]))
-    return prices

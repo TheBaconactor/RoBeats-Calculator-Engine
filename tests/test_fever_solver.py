@@ -16,7 +16,7 @@ def test_real_song_gem_search_finds_the_exact_optimum_past_a_float32_near_tie():
     """Kanpai (Hard), baseline T5: a float32 ranking prefers 7 FM / 19 FF / 64 element (float32 66,025,156, exact
     66,023,473); the exact optimum moves one element gem to Fever Fill Rate (66,024,847)."""
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.solver.timing_envelope import time_song
+    from gear_optimizer.domain.timing_envelope import time_song
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 
     song = time_song(load_chart(Path(__file__).resolve().parents[1] / "Data" / "Hard" / "Kanpai (Hard) by Kagi.txt"), "precise")

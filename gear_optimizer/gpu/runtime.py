@@ -12,9 +12,10 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+
+from gear_optimizer import settings
 from gear_optimizer.core.file_lock import exclusive_file_lock
 from gear_optimizer.core.output import quiet_stdio
-from gear_optimizer import settings
 
 _ti_initialized = False
 # Whether THIS process has ever completed a Taichi materialization. Distinct from
@@ -29,7 +30,7 @@ _reset_hooks: list[Callable[[], None]] = []
 _GPU_BLOCK_DIM = 32 if sys.platform == "darwin" else 256
 logger = logging.getLogger(__name__)
 
-os.environ.setdefault("TI_ENABLE_PYBUF", "0")
+settings.configure_taichi()
 # Taichi prints a version banner at import time. On Windows, spawned child processes can inherit an invalid console
 # handle that makes print() raise OSError [WinError 1]; quiet_stdio covers both Python-level and native writes.
 with quiet_stdio(not settings.output_enabled()):
@@ -150,7 +151,8 @@ def _select_vulkan_device() -> None:
             if raw:
                 logger.warning("[Taichi] TAICHI_VULKAN_VISIBLE_DEVICE=%s: no discrete GPU found; using the default", raw)
             return
-        target = os.environ["TAICHI_VULKAN_VISIBLE_DEVICE"] = str(discrete)
+        target = str(discrete)
+        settings.configure_taichi(target)
     elif all(token.strip().isdigit() for token in raw.split(",")):
         target = raw
     else:
@@ -174,7 +176,7 @@ def _get_offline_cache_dir() -> str:
     pkg_root = os.path.dirname(taichi_root)
     repo_root = os.path.dirname(pkg_root)
     extra = (
-        os.path.join(pkg_root, "reverse", "gpu_lines.py"),
+        os.path.join(pkg_root, "domain", "reverse.py"),
         os.path.join(pkg_root, "rules.py"),
     )
     sources = sorted({

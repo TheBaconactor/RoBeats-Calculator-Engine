@@ -3,11 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from gear_optimizer.solver.timing_envelope import TimedSong, fever_fill_denominators
+from gear_optimizer.domain.timing_envelope import TimedSong, fever_fill_denominators
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import MAX_STAT
 from gear_optimizer.solver.scoring.exact_rescore import score_force_greats_response_surface_exact
-from gear_optimizer.frontier.types import FgResponseFrontierSolveResult
+from gear_optimizer.domain.frontier_types import FgResponseFrontierSolveResult
 from gear_optimizer.trace.reconstruct import FgTraceEdgeOptionsCache, reconstruct_force_greats_response_trace
 
 

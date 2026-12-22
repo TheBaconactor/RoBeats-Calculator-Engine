@@ -1,22 +1,16 @@
-"""Regression tests for the precise persistence break (commit 9c38d2d2).
+"""Replay native name records through the catalog, including a custom job catalog."""
 
-The canonical persistence path (`canonicalize_and_assemble` -> `_normalize_entry_shape`)
-stores a loadout's gear/minis as NAME STRINGS (the loadout hash is derived from names). The
-per-tier gem re-solve, made unconditional for `precise` by 9c38d2d2, calls
-`_entry_loadout_items`, which needs the 6 gear + 3 minis. Before the fix that mismatch raised
-"tier re-solve needs 6 gear + 3 mini stat-dicts, got 0" for every song.
-
-These exercise the real resolver against the live Gears.csv/Minis.csv -- no monkeypatch.
-"""
+from dataclasses import replace
 
 import pytest
 
-from gear_optimizer.data.game_export import load_catalog
+from gear_optimizer.data.game_export import Catalog, load_catalog
 from gear_optimizer.gamedata import ASCENSION_PERFECT_POINTS, Gear, SongMini
-from gear_optimizer.solver.team_buff_tiers import _entry_loadout_items
+from gear_optimizer.pipeline.team_buff_tiers import _entry_loadout_items
 from gear_optimizer.settings import paths
 from tests.items_support import make_song_mini
 from tests.songs_support import make_chart
+from tests.store_support import loadout, meta_result
 
 # No mini targets this song, so every mini only gains the flat ascension Perfect Points.
 _CHART = make_chart([1.0, 2.0], name="Untargeted Test Song", primary="Rush", secondary="Flow")
@@ -40,43 +34,27 @@ def _assert_resolved(items, gear_names, mini_names):
         assert item.stats["Perfect Points"] == minis[name].stats["Perfect Points"] + ASCENSION_PERFECT_POINTS
 
 
-def test_entry_loadout_items_resolves_persisted_name_strings():
-    gear_names, mini_names = _real_gear_and_mini_names()
-    if len(gear_names) < 6 or len(mini_names) < 3:
-        pytest.skip("Gears.csv/Minis.csv not available in this environment")
+def _record(gear, minis):
+    return replace(loadout("items", score=100, meta=meta_result()), gear=tuple(gear), minis=tuple((m,) for m in minis))
 
-    # Persistence shape: gear/minis are bare NAME STRINGS.
-    entry = {"loadout_hash": "name-strings", "gear": list(gear_names), "minis": list(mini_names)}
-    _assert_resolved(_entry_loadout_items(entry, _CHART), gear_names, mini_names)
+
+def test_entry_loadout_items_resolves_persisted_name_strings():
+    gear, minis = _real_gear_and_mini_names()
+    items = _entry_loadout_items(_record(gear, minis), _CHART, load_catalog(paths().game_export))
+    _assert_resolved(items, gear, minis)
 
 
 def test_entry_loadout_items_fails_loud_on_unresolvable_names():
-    entry = {"loadout_hash": "bad", "gear": ["__no_such_gear__"] * 6, "minis": ["__no_such_mini__"] * 3}
-    with pytest.raises(ValueError):
-        _entry_loadout_items(entry, _CHART)
+    with pytest.raises(ValueError, match="6 gear"):
+        _entry_loadout_items(_record(["missing"] * 6, ["unknown"] * 3), _CHART, load_catalog(paths().game_export))
 
 
-def test_entry_loadout_items_accepts_already_expanded_items():
-    """The optimizer-replay path passes entries whose gear/minis are already catalog items (custom-pool
-    items included); they are used directly and the minis ascend for the chart's song."""
-    gear_names, mini_names = _real_gear_and_mini_names()
-    if len(gear_names) < 6 or len(mini_names) < 3:
-        pytest.skip("Gears.csv/Minis.csv not available in this environment")
-    gears = load_catalog(paths().game_export).gears
-    minis = load_catalog(paths().game_export).minis
-    entry = {
-        "loadout_hash": "items",
-        "gear": [gears[n] for n in gear_names],
-        "minis": [minis[n] for n in mini_names],
-    }
-    _assert_resolved(_entry_loadout_items(entry, _CHART), gear_names, mini_names)
-
-
-def test_entry_loadout_items_keeps_song_minis_as_they_are():
-    gear_names, _mini_names = _real_gear_and_mini_names()
-    if len(gear_names) < 6:
-        pytest.skip("Gears.csv not available in this environment")
-    gears = load_catalog(paths().game_export).gears
-    song_minis = [make_song_mini(f"M{i}", **{"Perfect Points": 20 + i}) for i in range(3)]
-    entry = {"loadout_hash": "song-minis", "gear": [gears[n] for n in gear_names], "minis": song_minis}
-    assert _entry_loadout_items(entry, _CHART)[6:] == song_minis
+def test_entry_loadout_items_resolves_the_jobs_own_catalog():
+    gear, minis = _real_gear_and_mini_names()
+    catalog = load_catalog(paths().game_export)
+    item = replace(catalog.gears[gear[0]], name="Custom Hat")
+    gear[0] = item.name
+    custom = Catalog({**catalog.gears, item.name: item}, catalog.minis)
+    items = _entry_loadout_items(_record(gear, minis), _CHART, custom)
+    assert items[0] is item
+    _assert_resolved(items, gear, minis)

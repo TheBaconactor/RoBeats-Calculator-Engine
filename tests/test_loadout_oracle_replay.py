@@ -6,16 +6,11 @@ from tools.verify.loadout_oracle_replay import _events_from_note_graph, _visible
 
 
 def test_persisted_visible_stats_are_not_regemmed() -> None:
-    payload = {
-        "BaseStats": {"Fever Time": 43, "Fever Fill Rate": 58, "Rush": 120},
-        "GemCounts": {"Fever Time": 43, "Fever Fill Rate": 58, "Rush": 20},
-        "Selected Element": "Rush",
-    }
-
-    stats, selected = _visible_stats(payload)
-
-    assert stats == payload["BaseStats"]
-    assert stats is not payload["BaseStats"]
+    from gear_optimizer.gamedata import STATS
+    from tests.store_support import fg_result
+    result = fg_result(element="Rush")
+    stats, selected = _visible_stats(result)
+    assert stats == dict(zip(STATS, result.stats, strict=True))
     assert selected == "Rush"
 
 

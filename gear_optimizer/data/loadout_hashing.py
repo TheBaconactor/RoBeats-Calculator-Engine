@@ -8,10 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, List
+from typing import Any
 
-from gear_optimizer.gamedata import Gear, Mini, SongMini
-
+from gear_optimizer.gamedata import Mini, SongMini
 
 
 def loadout_hash_from_sig_strings(gear_names, mini_sig_strings) -> str:
@@ -19,23 +18,6 @@ def loadout_hash_from_sig_strings(gear_names, mini_sig_strings) -> str:
     g = sorted(n for n in (gear_names or ()) if n)
     m = sorted(mini_sig_strings or ())
     return hashlib.md5(f"GEAR:{'|'.join(g)}::MINIS:{'|'.join(m)}".encode("utf-8")).hexdigest()
-
-
-def effective_loadout_hash_from_names(
-    gear_names: List[str],
-    mini_sigs: List[tuple[Any, ...]],
-) -> str:
-    return loadout_hash_from_sig_strings(gear_names, ("|".join(str(x) for x in sig) for sig in (mini_sigs or ())))
-
-
-def compact_gear_names(gear_items) -> list[str]:
-    """Gear given as Gear items or names, as names (empty entries dropped)."""
-    out: list[str] = []
-    for item in gear_items or []:
-        name = item.name if isinstance(item, Gear) else (str(item) if item else "")
-        if name:
-            out.append(name)
-    return out
 
 
 def compact_mini_names(mini_items) -> list[str]:

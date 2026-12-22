@@ -7,14 +7,14 @@ before a surface is uploaded or persisted.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from gear_optimizer.domain.frontier_types import TimelineFrontierGridPayload
 
 import numpy as np
 
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import MAX_STAT
-from gear_optimizer.solver.fever_timeline import calculate_fever_timeline_surface_grid, intern_fixed_timing_surfaces
-from gear_optimizer.solver.timing_envelope import TimedSong, fever_axes
+from gear_optimizer.domain.fever_timeline import calculate_fever_timeline_surface_grid, intern_fixed_timing_surfaces
+from gear_optimizer.domain.timing_envelope import TimedSong, fever_axes
 
 from .fg_cache_patterns import surface_head_coeffs
 
@@ -29,23 +29,6 @@ def configure_timeline_pair_build_threads(max_threads: int) -> int:
     from .producer_reducer import configure_frontier_build_threads
 
     return configure_frontier_build_threads(max_threads)
-
-
-@dataclass(frozen=True, slots=True)
-class TimelineFrontierGridPayload:
-    grid_count_body_fever: np.ndarray
-    grid_count_body_normal: np.ndarray
-    grid_head_len: np.ndarray
-    grid_fever_masks_bits: np.ndarray
-    grid_frontier_count: np.ndarray
-    grid_frontier_offset: np.ndarray
-    grid_frontier_body_fever_pool: np.ndarray
-    grid_frontier_body_normal_pool: np.ndarray
-    grid_frontier_masks_bits_pool: np.ndarray
-    grid_frontier_head_coeffs_pool: np.ndarray
-    grid_gap: np.ndarray
-    grid_fever_activations: np.ndarray
-    frontier_pool_used: int
 
 
 def build_timeline_frontier_grid_payload(

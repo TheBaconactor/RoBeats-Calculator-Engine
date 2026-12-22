@@ -7,6 +7,7 @@ prototypes, or proposals that were never adopted. Use the parent
 
 ## Files
 
+- [GPU scheduling and storage verification](OPTIMIZER_REFACTOR.md) covers worker parity, service timings and v21 migration.
 - `inventory_coverage_complexity.md` — NP-completeness proof, reduction analysis, structural theorems for the inventory coverage problem
 - `math_first_rewrite_proposal.md` — mathematical reduction directions for the exact optimizer
 - `INNER_EVALUATION_REDUCTIONS.md` — patch report on removing repeated exact inner-evaluation work

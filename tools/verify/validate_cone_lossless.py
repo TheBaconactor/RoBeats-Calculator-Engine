@@ -26,7 +26,7 @@ from gear_optimizer.frontier.fg_cache_store import FG_RESPONSE_FRONTIER_CACHE, r
 from gear_optimizer.gamedata import stat_curves  # noqa: E402
 from gear_optimizer.settings import DIFFICULTIES, paths  # noqa: E402
 from gear_optimizer.solver.gem_search import _surface_score  # noqa: E402
-from gear_optimizer.solver.timing_envelope import TIMING_MODES, time_song  # noqa: E402
+from gear_optimizer.domain.timing_envelope import TIMING_MODES, time_song  # noqa: E402
 
 
 @njit(cache=True)

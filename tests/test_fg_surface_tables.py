@@ -17,7 +17,7 @@ from tests.fg_cache_support import expand_surface_rows, surface_frontier
 from gear_optimizer.frontier.fg_cache_store import read_compatible_bundle, save_payload
 from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierCachePayload
 from gear_optimizer.frontier.fg_cache_patterns import surface_head_coeffs
-from gear_optimizer.frontier.types import FgResponseFrontierResult, FgResponseSurface
+from gear_optimizer.domain.frontier_types import FgResponseFrontierResult, FgResponseSurface
 from tests.fg_response_frontier_oracles import intern_surface_rows
 
 pytestmark = pytest.mark.filterwarnings("ignore")

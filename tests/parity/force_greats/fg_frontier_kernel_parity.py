@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from gear_optimizer.solver.timing_envelope import precise_envelopes
+from gear_optimizer.domain.timing_envelope import precise_envelopes
 from gear_optimizer.frontier.producer_batch import compact_action_table, song_arrays
 from gear_optimizer.frontier.producer_precompute import fever_ends
 from gear_optimizer.frontier.producer_kernels import (

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from gear_optimizer.solver.fever_timeline import (
+from gear_optimizer.domain.fever_timeline import (
     calculate_fever_timeline_indices,
     calculate_fever_timeline_surface_grid,
     intern_fixed_timing_surfaces,

@@ -17,16 +17,18 @@ surviving stat lines, and O(L * (G_cap / _GRID_COARSE)^2) coarse tile checks acr
 tiles, cells, surfaces, and exact scores.
 """
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
-import threading
 from typing import Any
 
 import numpy as np
 
+from gear_optimizer.core.color_flags import build_color_flags
+from gear_optimizer.score import _fg_surface_score_numba
 from gear_optimizer.core.jit_setup import jit
-from gear_optimizer.frontier.types import SurfacePool
+from gear_optimizer.domain.frontier_types import SurfacePool
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import (
     ELEMENT_GEM_GAIN,
@@ -36,6 +38,7 @@ from gear_optimizer.rules import (
     STAT_GEM_GAIN_FEVER,
     STAT_GEM_GAIN_NORMAL,
 )
+from gear_optimizer.solver.base_stats import unpack_totals
 from gear_optimizer.stats import STAT_GEMS
 
 # (CM, FM) gem pairs per bound block: CM has low curvature (3 keeps column count low), FM is steep (2 sharpens bounds).
@@ -47,8 +50,8 @@ _GRID_FINE = 3
 # Contiguous chunks of loadouts scored on separate threads.
 _FG_CPU_SEARCH_WORKERS = max(1, min(4, (os.cpu_count() or 1)))
 _FG_CPU_SEARCH_CHUNKS_PER_WORKER = 2
-_fg_cpu_search_pool: ThreadPoolExecutor | None = None
-_fg_cpu_search_pool_lock = threading.Lock()
+# The executor starts threads only on the first parallel CPU query.
+_fg_cpu_search_pool = ThreadPoolExecutor(max_workers=_FG_CPU_SEARCH_WORKERS, thread_name_prefix="fg-cpu-search")
 
 
 @dataclass(slots=True)
@@ -56,11 +59,7 @@ class GemMemo:
     """Song-level cache shared across batches of one song and pool: frontier bound shapes and the 161 x 161 2D prefix
     grid (~600 KB per song)."""
 
-    frontier_shapes: np.ndarray | None = None
-    grid_bounds: tuple[Any, ...] | None = None
-    frontier_idx_ref: np.ndarray | None = None
-    pool_ref: SurfacePool | None = None
-    body_total: int = -1
+    entry: tuple[SurfacePool, int, np.ndarray, tuple[Any, ...]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,69 +78,27 @@ class GemWinner:
 def color_flags(primary_color: str, secondary_color: str, selected_color: str) -> tuple[int, ...]:
     """Which gem elements raise the song's colors: (PP->primary, PP->secondary, CM->p, CM->s, FM->p, FM->s,
     element->p, element->s, single color)."""
-    gem_flags = []
-    for stat in ("Perfect Points", "Combo Multiplier", "Fever Multiplier"):
-        element = STAT_GEMS[stat][1]
-        gem_flags += [int(primary_color == element), int(secondary_color == element)]
-    return (
-        *gem_flags,
-        int(bool(selected_color) and primary_color == selected_color),
-        int(bool(selected_color) and secondary_color == selected_color),
-        int(primary_color == secondary_color),
-    )
+    flags = build_color_flags(primary_color, secondary_color, selected_color)
+    return (*(flags[f"is_{side}_{gem}"] for gem in ("pp", "cm", "fm", "ov") for side in ("p", "s")),
+            int(primary_color == secondary_color))
 
 
 @jit(inline="always")
 def _stat_row(stat):
-    if stat < 0:
-        return 0
-    if stat > MAX_STAT:
-        return MAX_STAT
-    return stat
+    return min(MAX_STAT, max(0, stat))
 
 
 @jit(nopython=True, cache=True)
 def _surface_score(words, surface, notes, primary_val, secondary_val, pp_factor, multipliers, single_color):
     """Exact score of one surface at a gem-allocated stat line: the game's per-note values with their per-term floor
     order. A Great note scores the lower of its Perfect and Great value."""
-    body_fever, body_great, body_fever_great = surface
     head_len, body_total = notes
-    combo_mul, combo_ramp, fever_mul = multipliers
-    base_value = float((primary_val * 2) + secondary_val) + pp_factor
-    combo_val = int(np.floor(base_value * combo_mul))
-    fever_val = int(np.floor(base_value * combo_mul * fever_mul))
-    score = body_fever * fever_val + (body_total - body_fever) * combo_val
-
-    great_or = int(words[4]) | int(words[5]) | int(words[6]) | int(words[7])
-    great_base = 0.0
-    if body_great > 0 or great_or != 0:
-        great_base = float(
-            primary_val * 2 + 150 if single_color else
-            int(np.floor(float(primary_val) * (4.0 / 3.0))) + int(np.floor(float(secondary_val) * (2.0 / 3.0))) + 150
-        )
-        if body_great > 0:
-            score -= (body_great - body_fever_great) * max(0, combo_val - int(np.floor(great_base * combo_mul)))
-            score -= body_fever_great * max(0, fever_val - int(np.floor(great_base * combo_mul * fever_mul)))
-
-    if great_or == 0:
-        for i in range(head_len):
-            scaling = combo_ramp[i]
-            if ((int(words[i >> 5]) >> (i & 31)) & 1) != 0:
-                score += int(np.floor(base_value * scaling * fever_mul))
-            else:
-                score += int(np.floor(base_value * scaling))
-        return score
-
-    for i in range(head_len):
-        wi, b = i >> 5, i & 31
-        is_fever = (int(words[wi]) >> b) & 1
-        scaling = combo_ramp[i]
-        perfect_val = int(np.floor(base_value * scaling * fever_mul)) if is_fever else int(np.floor(base_value * scaling))
-        if ((int(words[4 + wi]) >> b) & 1) != 0:
-            great_val = int(np.floor(great_base * scaling * fever_mul)) if is_fever else int(np.floor(great_base * scaling))
-            perfect_val = min(perfect_val, great_val)
-        score += perfect_val
-    return score
+    combo, ramp, fever = multipliers
+    base = float((primary_val * 2) + secondary_val) + pp_factor
+    great = float(primary_val * 2 + 150 if single_color else
+                  int(np.floor(float(primary_val) * (4.0 / 3.0))) + int(np.floor(float(secondary_val) * (2.0 / 3.0))) + 150)
+    return _fg_surface_score_numba((base, combo, fever, great), ramp, words[:4], words[4:],
+                                   surface, head_len, body_total)
 
 
 @jit(inline="always")
@@ -655,13 +612,12 @@ def _score_group(g_row, cur_stats, caches, tables, surfaces, refs, flags_info, w
 @jit(nopython=True, cache=True)
 def _score_grid_loadouts(loadouts, budgets, floors, grid_info, surfaces, color_flags, curves, song_cfg):
     """Each loadout's best gem allocation over its reachable (FT, FF) splits on the 161 x 161 frontier grid:
-    (rows, winning [ft_gems, ff_gems, frontier_id]). Row columns: [best_score, best_surface, g_pp, g_cm, g_fm, g_ov]."""
+    the same [score, surface, PP, CM, FM, FT, FF, frontier] columns as fg_finish_winners_kernel."""
     frontier_idx_by_stat, pref_a, pref_f, cell_a, cell_f, s_ae, s_fg = grid_info
     head_len, body_total, ft_p, ft_s, ff_p, ff_s = song_cfg
     ref_pp, ref_cm, ref_ramp, ref_fm = curves
-    out = np.zeros((loadouts.shape[0], 6), dtype=np.int64)
+    out = np.zeros((loadouts.shape[0], 8), dtype=np.int64)
     out[:, 0] = -1
-    win_ftff = np.zeros((loadouts.shape[0], 3), dtype=np.int32)
 
     pp_p, pp_s = STAT_GEM_ELEMENT_GAIN * int(color_flags[0]), STAT_GEM_ELEMENT_GAIN * int(color_flags[1])
     cm_p, cm_s = STAT_GEM_ELEMENT_GAIN * int(color_flags[2]), STAT_GEM_ELEMENT_GAIN * int(color_flags[3])
@@ -772,7 +728,7 @@ def _score_grid_loadouts(loadouts, budgets, floors, grid_info, surfaces, color_f
                 if sc >= 0:
                     loadout_best, win_a, win_b, win_fid = sc, seed_a, seed_b, fid
                     row = out[c]
-                    row[0], row[1], row[2], row[3], row[4], row[5] = sc, surf, g_pp, g_cm, g_fm, r_s - g_pp - g_cm - g_fm
+                    row[0], row[1], row[2], row[3], row[4] = sc, surf, g_pp, g_cm, g_fm
                     candidate_best = max(candidate_best, sc)
 
         for a0 in range(0, ft_cap + 1, _GRID_COARSE):
@@ -854,34 +810,53 @@ def _score_grid_loadouts(loadouts, budgets, floors, grid_info, surfaces, color_f
                                 ):
                                     loadout_best, win_a, win_b, win_fid = sc, aa, bb, fid
                                     row = out[c]
-                                    row[0], row[1], row[2], row[3], row[4], row[5] = sc, surf, g_pp, g_cm, g_fm, r - g_pp - g_cm - g_fm
+                                    row[0], row[1], row[2], row[3], row[4] = sc, surf, g_pp, g_cm, g_fm
                                     candidate_best = max(candidate_best, sc)
-        win_ftff[c, 0], win_ftff[c, 1], win_ftff[c, 2] = win_a, win_b, win_fid
-    return out, win_ftff
+        out[c, 5], out[c, 6], out[c, 7] = win_a, win_b, win_fid
+    return out
+
+
+def decoded_winners(
+    pool: SurfacePool, rows: np.ndarray, stats: np.ndarray, floors: np.ndarray, budgets: int | np.ndarray,
+) -> Iterator[tuple[int, tuple[int, ...], GemWinner]]:
+    """Decode successful CPU or GPU rows, retaining the input position and the seven-stat lookup key."""
+    hits = np.flatnonzero((rows[:, 0] >= 0) & (rows[:, 0] >= floors))
+    if not len(hits):
+        return
+    selected = rows[hits]
+    surfaces = pool.frontier_offsets[selected[:, 7]] + selected[:, 1]
+    words = pool.pattern_words[pool.pattern_ids[surfaces]].tolist()
+    counts = pool.counts[surfaces].tolist()
+    limits = np.broadcast_to(budgets, len(rows))[hits].tolist()
+    for i, key in enumerate(unpack_totals(stats[hits])):
+        score, surface, pp, cm, fm, ft, ff, _ = selected[i].tolist()
+        yield int(hits[i]), key, GemWinner(
+            ft=ft,
+            ff=ff,
+            ft_stat=min(max(key[5] + ft * STAT_GEM_GAIN_FEVER, 0), MAX_STAT),
+            ff_stat=min(max(key[6] + ff * STAT_GEM_GAIN_FEVER, 0), MAX_STAT),
+            inner_row=(score, surface, pp, cm, fm, limits[i] - ft - ff - pp - cm - fm),
+            surface=(*words[i], *counts[i]),
+        )
 
 
 def _prepare_grid_memo(
-    memo: GemMemo, frontier_idx_by_stat: np.ndarray, pool: SurfacePool, body_total: int
+    memo: GemMemo | None, frontier_idx_by_stat: np.ndarray, pool: SurfacePool, body_total: int
 ) -> tuple[np.ndarray, tuple[Any, ...]]:
     """Build or reuse the song's frontier shapes and 2D prefix grid bounds."""
-    if (
-        memo.grid_bounds is not None
-        and memo.frontier_idx_ref is frontier_idx_by_stat
-        and memo.pool_ref is pool
-        and memo.body_total == body_total
-    ):
-        return memo.frontier_shapes, memo.grid_bounds
+    entry = memo.entry if memo is not None else None
+    if entry is not None:
+        cached_pool, cached_body, shapes, grid_bounds = entry
+        if cached_pool is pool and cached_body == body_total and grid_bounds[0] is frontier_idx_by_stat:
+            return shapes, grid_bounds
     frontier_count = pool.frontier_offsets.shape[0]
     shapes = np.zeros((frontier_count, 4), dtype=np.float64)
     done = np.zeros(frontier_count, dtype=np.bool_)
     pool_shapes = (pool.frontier_offsets, pool.frontier_lengths, pool.pattern_ids, pool.counts, pool.head_coeffs)
     _frontier_shapes(frontier_idx_by_stat.ravel(), pool_shapes, body_total, shapes, done)
     grid_bounds = (frontier_idx_by_stat, *_build_grid_bounds(frontier_idx_by_stat, shapes))
-    memo.frontier_shapes = shapes
-    memo.grid_bounds = grid_bounds
-    memo.frontier_idx_ref = frontier_idx_by_stat
-    memo.pool_ref = pool
-    memo.body_total = body_total
+    if memo is not None:
+        memo.entry = pool, body_total, shapes, grid_bounds
     return shapes, grid_bounds
 
 
@@ -911,7 +886,7 @@ def gem_winners(
     allow_pp = bool(flags[0] or flags[1])
     order = np.lexsort(loadouts[:, 2::-1].T) if allow_pp else np.lexsort(loadouts[:, 2:0:-1].T)
     ordered = np.ascontiguousarray(loadouts[order], dtype=np.int32)
-    shapes, grid_info = _prepare_grid_memo(GemMemo() if memo is None else memo, frontier_idx_by_stat, pool, body_total)
+    shapes, grid_info = _prepare_grid_memo(memo, frontier_idx_by_stat, pool, body_total)
     surfaces = (
         pool.frontier_offsets, pool.frontier_lengths, shapes, pool.pattern_ids, pool.pattern_words, pool.counts,
         pool.head_coeffs, pool.head_greats,
@@ -925,65 +900,27 @@ def gem_winners(
         int(primary == ff_el) * STAT_GEM_ELEMENT_GAIN, int(secondary == ff_el) * STAT_GEM_ELEMENT_GAIN,
     )
     shared = (grid_info, surfaces, np.asarray(flags, dtype=np.int32), tables, song_cfg)
-    rows, win_ftff = _score_on_cpu_cores(
-        ordered, np.ascontiguousarray(budgets_arr[order], dtype=np.int32), np.ascontiguousarray(floors_arr[order], dtype=np.int64), shared
-    )
+    limits, required = budgets_arr[order], floors_arr[order]
+    rows = _score_on_cpu_cores(ordered, limits, required, shared)
     winners: list[GemWinner | None] = [None] * count
-    hits = np.flatnonzero((rows[:, 0] >= 0) & (rows[:, 0] >= floors_arr[order]))
-    for position in hits.tolist():
-        index = int(order[position])
-        ft, ff, frontier = int(win_ftff[position, 0]), int(win_ftff[position, 1]), int(win_ftff[position, 2])
-        base_ft, base_ff = int(loadouts[index, 5]), int(loadouts[index, 6])
-        surface = int(pool.frontier_offsets[frontier]) + int(rows[position, 1])
-        winners[index] = GemWinner(
-            ft=ft,
-            ff=ff,
-            ft_stat=min(max(base_ft + ft * STAT_GEM_GAIN_FEVER, 0), MAX_STAT),
-            ff_stat=min(max(base_ff + ff * STAT_GEM_GAIN_FEVER, 0), MAX_STAT),
-            inner_row=tuple(rows[position].tolist()),
-            surface=tuple(int(v) for v in (*pool.pattern_words[pool.pattern_ids[surface]], *pool.counts[surface])),
-        )
+    for position, _, winner in decoded_winners(pool, rows, ordered, required, limits):
+        winners[order[position]] = winner
     return winners
-
-
-def configure_fg_cpu_search_workers(max_workers: int) -> None:
-    """Set the per-process thread count used by ``_score_on_cpu_cores``."""
-    global _FG_CPU_SEARCH_WORKERS, _fg_cpu_search_pool
-    target = max(1, int(max_workers))
-    with _fg_cpu_search_pool_lock:
-        if target == _FG_CPU_SEARCH_WORKERS:
-            return
-        old_pool = _fg_cpu_search_pool
-        _FG_CPU_SEARCH_WORKERS = target
-        _fg_cpu_search_pool = None
-    if old_pool is not None:
-        old_pool.shutdown(wait=False)
-
-
-def _fg_cpu_search_executor() -> ThreadPoolExecutor:
-    global _fg_cpu_search_pool
-    with _fg_cpu_search_pool_lock:
-        if _fg_cpu_search_pool is None:
-            _fg_cpu_search_pool = ThreadPoolExecutor(
-                max_workers=_FG_CPU_SEARCH_WORKERS, thread_name_prefix="fg-cpu-search"
-            )
-        return _fg_cpu_search_pool
 
 
 def _score_on_cpu_cores(
     loadouts: np.ndarray, budgets: np.ndarray, floors: np.ndarray, shared_args: tuple[Any, ...]
-) -> tuple[np.ndarray, np.ndarray]:
+) -> np.ndarray:
     """``_score_grid_loadouts`` over contiguous chunks of loadouts on several cores."""
     count = int(loadouts.shape[0])
     chunk_count = min(_FG_CPU_SEARCH_WORKERS * _FG_CPU_SEARCH_CHUNKS_PER_WORKER, count)
     if _FG_CPU_SEARCH_WORKERS <= 1 or count < 32 or chunk_count <= 1:
         return _score_grid_loadouts(loadouts, budgets, floors, *shared_args)
-    cuts = np.unique(np.linspace(0, count, chunk_count + 1, dtype=np.int64))
+    cuts = np.linspace(0, count, chunk_count + 1, dtype=np.int64)
     futures = [
-        _fg_cpu_search_executor().submit(
+        _fg_cpu_search_pool.submit(
             _score_grid_loadouts, loadouts[start:stop], budgets[start:stop], floors[start:stop], *shared_args
         )
         for start, stop in zip(cuts[:-1], cuts[1:])
     ]
-    rows, win_ftff = zip(*(future.result() for future in futures))
-    return np.concatenate(rows), np.concatenate(win_ftff)
+    return np.concatenate([future.result() for future in futures])

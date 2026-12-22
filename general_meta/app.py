@@ -20,7 +20,7 @@ from gear_optimizer.data.loadout_equivalence import representative_mini_names
 from gear_optimizer.gamedata import Mini
 from gear_optimizer.settings import paths
 from gear_optimizer.stats import GEM_KINDS
-from gear_optimizer.store.boards import Boards, served_rows
+from gear_optimizer.store.boards import Boards
 from gear_optimizer.store.db import iter_board, load_boards
 from gear_optimizer.store.records import Loadout
 from gear_optimizer.store.schema import connect
@@ -50,7 +50,7 @@ def _songs_by_colors() -> dict[tuple[str, str], list[Song]]:
 
 
 def _rows_from_boards(boards: Boards) -> list[Row]:
-    meta, fg = served_rows(boards)
+    meta, fg = boards.meta, boards.fg
     listed = {x.loadout_hash for x in meta}
     served = [(x, x.meta) for x in meta] + [(x, x.fg) for x in fg if x.loadout_hash not in listed]
     return [Row(x.loadout_hash, x.score, x.fg_score or 0, x.gear, x.minis, result.gems) for x, result in served]

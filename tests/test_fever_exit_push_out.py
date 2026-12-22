@@ -5,7 +5,7 @@ These tests drive `timeline_frontier_note_graph` directly (no GPU). CPU-only, de
 import numpy as np
 import pytest
 
-from gear_optimizer.solver.timing_envelope import FRAME_MARGIN_MS
+from gear_optimizer.domain.timing_envelope import FRAME_MARGIN_MS
 from gear_optimizer.trace.reconstruct import UnplayableTrace
 from tests.trace_support import timeline_frontier_note_graph
 

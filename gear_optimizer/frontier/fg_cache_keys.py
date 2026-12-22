@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 
-from gear_optimizer.solver.timing_envelope import TimedSong, fever_axes
+from gear_optimizer.domain.timing_envelope import TimedSong, fever_axes
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.core.array_signature import array_sig16
 from gear_optimizer.frontier.cache_scope import scoped_frontier_cache_dir
@@ -17,7 +17,7 @@ _BUNDLE_KEY_MARKER = "all-stat-keys"
 
 
 def fg_response_cache_version() -> str:
-    return fg_cache_types.FG_RESPONSE_CACHE_VERSION
+    return fg_cache_types.response_version()
 
 
 def fg_response_frontier_song_cache_key(song: TimedSong) -> tuple:

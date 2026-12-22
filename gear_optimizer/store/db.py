@@ -9,7 +9,7 @@ import time
 from collections.abc import Collection, Iterable, Iterator, Sequence
 
 from . import schema
-from .boards import FG_ORDER, META_ORDER, Boards, Row, merge
+from .boards import FG_ORDER, META_ORDER, Boards, Row, merge, ranked_rows
 from .records import (
     Loadout,
     Traces,
@@ -19,7 +19,7 @@ from .records import (
     decode_names,
     decode_trace,
 )
-from .tables import MODELESS_COLUMNS, MODELESS_ROW_COLUMNS, insert_rows, truncate_wal
+from .tables import MODELESS_COLUMNS, MODELESS_ROW_COLUMNS, reference_row, truncate_wal, write_changes
 
 _BOARDS = {"meta": ("meta_board", META_ORDER), "fg": ("fg_board", FG_ORDER)}
 
@@ -62,7 +62,7 @@ def load_traces(
     out: dict[str, Traces] = {}
     for chunk in _chunks(wanted):
         rows = conn.execute(
-            "SELECT loadout_hash, meta_trace, fg_trace FROM loadouts WHERE timing_mode = ? AND song_name = ?"
+            "SELECT loadout_hash, meta_trace, fg_trace FROM loadouts_v20 WHERE timing_mode = ? AND song_name = ?"
             f" AND team_buff = ? AND loadout_hash IN ({_marks(chunk)})",
             (mode, song, tier, *chunk),
         )
@@ -135,7 +135,7 @@ def song_digest(conn: sqlite3.Connection, mode: str, song: str) -> str:
 
 def load_rows(conn: sqlite3.Connection, mode: str, song: str, tier: str) -> list[Row]:
     rows = conn.execute(
-        f"SELECT {MODELESS_ROW_COLUMNS} FROM loadouts WHERE timing_mode = ? AND song_name = ? AND team_buff = ?",
+        f"SELECT {MODELESS_COLUMNS}, meta_trace, fg_trace FROM loadouts_v20 WHERE timing_mode = ? AND song_name = ? AND team_buff = ?",
         (mode, song, tier),
     )
     return [Row(_loadout(r, mode), r["meta_trace"], r["fg_trace"]) for r in rows]
@@ -164,16 +164,33 @@ def store_results(
             last_meta = conn.execute("SELECT MAX(meta_seq) FROM loadouts").fetchone()[0]
             last_fg = conn.execute("SELECT MAX(fg_seq) FROM loadouts").fetchone()[0]
             next_seq = ((last_meta or 0) + 1, (last_fg or 0) + 1)
-            existing = load_rows(conn, mode, song, tier)
-            merged = merge(existing, results, now=int(now), next_seq=next_seq)
-            if sorted(existing, key=lambda r: r.loadout.loadout_hash) != sorted(
-                merged, key=lambda r: r.loadout.loadout_hash
-            ):
-                conn.execute(
-                    "DELETE FROM loadouts WHERE timing_mode = ? AND song_name = ? AND team_buff = ?",
-                    (mode, song, tier),
+            scope = (mode, song, tier)
+            existing = {
+                row["loadout_hash"]: Row(_loadout(row, mode), row["meta_trace_hash"], row["fg_trace_hash"])
+                for row in conn.execute(
+                    f"SELECT {MODELESS_ROW_COLUMNS} FROM loadouts WHERE timing_mode=? AND song_name=? AND team_buff=?",
+                    scope,
                 )
-                insert_rows(conn, merged)
+            }
+            blobs: dict[bytes, bytes] = {}
+            incoming = [reference_row(row, blobs) for row in results]
+            merged = merge(existing.values(), incoming, now=int(now), next_seq=next_seq)
+            changed = [r for r in merged if existing.get(r.loadout.loadout_hash) != r]
+            removed = existing.keys() - {r.loadout.loadout_hash for r in merged}
+            if changed or removed:
+                conn.executemany(
+                    "DELETE FROM loadouts WHERE timing_mode=? AND song_name=? AND team_buff=? AND loadout_hash=?",
+                    ((*scope, key) for key in removed),
+                )
+                write_changes(conn, changed, blobs)
+                old = {h for r in existing.values() for h in (r.meta_trace, r.fg_trace) if h is not None}
+                kept = {h for r in merged for h in (r.meta_trace, r.fg_trace)}
+                conn.executemany(
+                    "DELETE FROM traces WHERE trace_hash=? "
+                    "AND NOT EXISTS(SELECT 1 FROM loadouts WHERE meta_trace_hash=?) "
+                    "AND NOT EXISTS(SELECT 1 FROM loadouts WHERE fg_trace_hash=?)",
+                    ((h, h, h) for h in old - kept),
+                )
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -191,15 +208,7 @@ def promote_rows(
 ) -> None:
     """Merge already-merged source board rows into `target`: meta board first in board order, then FG board, then rest."""
     rows = {row.loadout.loadout_hash: row for row in rows_list}
-    meta_board = sorted(
-        (row.loadout for row in rows_list if row.loadout.on_meta),
-        key=lambda x: (-x.score, -(x.fg_score or 0), -x.meta.updated, x.meta.seq),
-    )
-    fg_board = sorted(
-        (row.loadout for row in rows_list if row.loadout.on_fg),
-        key=lambda x: (-x.fg_score, -x.score, -x.fg.updated, x.fg.seq),
-    )
-    order = dict.fromkeys([x.loadout_hash for x in meta_board + fg_board] + sorted(rows))
+    order = dict.fromkeys([x.loadout.loadout_hash for x in ranked_rows(rows_list)] + sorted(rows))
     conn = schema.connect(target, write=True)
     try:
         store_results(conn, mode, song, tier, [rows[h] for h in order])
@@ -279,3 +288,16 @@ def _chunks(values: list, size: int = 500) -> Iterator[list]:
 
 def _marks(values: Iterable) -> str:
     return ",".join("?" for _ in values)
+
+
+def promote_with_retry(rows: list[Row], target: str, mode: str, song: str, tier: str,
+                       delays: tuple[float, ...]) -> None:
+    """Retry only transient lock contention at the writer boundary."""
+    for attempt in range(len(delays) + 1):
+        try:
+            promote_rows(rows, target, mode, song, tier)
+            return
+        except sqlite3.OperationalError as exc:
+            if attempt == len(delays) or not any(word in str(exc).lower() for word in ("busy", "locked")):
+                raise
+            time.sleep(delays[attempt])

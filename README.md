@@ -100,8 +100,9 @@ twice to force an exit, or create `bin/STOP`.
 | | `LoopForever` | `false` | Rescan and solve the queue again when it finishes |
 | `[IterationEngine]` | `SongRepeats` | `1` | Runs per solve (a chart in one timing mode) |
 | | `SongQueueLimit` | `0` (no limit) | Solve runs per pass: the queue takes the solves the database lacks first, then the least recently solved |
-| | `Workers` | `0` (by machine) | Solve processes; `0` picks one per logical performance core on a Windows hybrid CPU (the first three quarters on the P-cores, the rest on the E-cores), else a quarter of the logical cores |
-| | `MemorySoftLimitGB` | `0` (off) | The run's memory limit: a worker past its share (the limit / `Workers`) is replaced after its song |
+| | `Workers` | `0` (by machine) | Total solve process budget. Automatic sizing uses the logical performance core count on Windows hybrid CPUs and a quarter of logical cores elsewhere. |
+| | `GpuLeases` | `0` (automatic) | GPU processes within that budget. Automatic sizing uses up to six based on workers and memory. A positive value requests a specific count, capped at one GPU per CPU client. [Measurements](docs/research/OPTIMIZER_REFACTOR.md#memory-and-throughput) |
+| | `MemorySoftLimitGB` | `0` (off) | Soft memory budget used for automatic lease sizing. A CPU client exceeding its share of the budget is replaced after its song. |
 | | `MemorySoftLimitPercent` | platform default | The same limit as a share of physical memory (`0` disables) |
 
 </details>
@@ -190,7 +191,7 @@ RoBeats-Calculator-Engine/
 │   ├── store/                # The results database: schema, boards, reads and writes
 │   ├── core/, data/, domain/, ui/   # Shared utilities, the game export, job and board rules, progress output
 │   ├── app.py, cli.py        # Run lifecycle and command line
-│   ├── robeatsmeta_service.py, service_worker.py, service_update.py   # HTTP service, its solve process and self-update
+│   ├── robeatsmeta_service.py, service/worker.py, service/updater.py   # HTTP service, its solve process and self-update
 ├── general_meta/             # Cross-song General Meta analysis
 ├── tools/                    # Verification gates, game oracles and maintenance utilities
 ├── tests/                    # CPU, GPU, parity and regression coverage

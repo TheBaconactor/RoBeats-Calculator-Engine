@@ -1,0 +1,550 @@
+"""Exact Force Greats gem search kernels."""
+
+from gear_optimizer.gamedata import COMBO_RAMP_NOTES
+from gear_optimizer.rules import ELEMENT_GEM_GAIN, STAT_GEM_ELEMENT_GAIN, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
+
+from . import fields
+from .base_eval_kernels import _result_row
+from .fg_upload import _I32_1D, _I32_2D, _U32_2D
+from .fields import FG_CELL_LANES
+from .runtime import ti
+from .scoring import (
+    _BOUND_REL,
+    _COARSE_CM,
+    _COARSE_FM,
+    _HEAD_MARGIN,
+    _TILE_CM,
+    _TILE_FM,
+    GpuColorFlags,
+    SearchContext,
+    _best_pp_gems,
+    _bound_upper,
+    _improves,
+    _pair_base,
+    _score_note,
+    _split_base_value,
+    _stat_index,
+    surface_context,
+    gems_to_cap,
+    lookup_ref_cm,
+    lookup_ref_fm,
+    lookup_ref_pp,
+    reference_bound,
+    shape_value,
+    surface_search,
+)
+
+FgSongSpec = ti.types.struct(
+    n_batch=ti.i32,
+    budget=ti.i32,
+    single_color=ti.i32,
+    ft_p=ti.i32,
+    ft_s=ti.i32,
+    ff_p=ti.i32,
+    ff_s=ti.i32,
+    cm_p=ti.i32,
+    cm_s=ti.i32,
+    fm_p=ti.i32,
+    fm_s=ti.i32,
+    pp_p=ti.i32,
+    pp_s=ti.i32,
+    ov_p=ti.i32,
+    ov_s=ti.i32,
+)
+
+
+def _fg_song_spec(n_batch: int, budget: int, flags: dict[str, int], single_color: int) -> FgSongSpec:
+    sg, eg = STAT_GEM_ELEMENT_GAIN, ELEMENT_GEM_GAIN
+    return FgSongSpec(
+        n_batch=n_batch,
+        budget=budget,
+        single_color=single_color,
+        ft_p=sg * flags["is_p_ft"],
+        ft_s=sg * flags["is_s_ft"],
+        ff_p=sg * flags["is_p_ff"],
+        ff_s=sg * flags["is_s_ff"],
+        cm_p=sg * flags["is_p_cm"],
+        cm_s=sg * flags["is_s_cm"],
+        fm_p=sg * flags["is_p_fm"],
+        fm_s=sg * flags["is_s_fm"],
+        pp_p=sg * flags["is_p_pp"],
+        pp_s=sg * flags["is_s_pp"],
+        ov_p=eg * flags["is_p_ov"],
+        ov_s=eg * flags["is_s_ov"],
+    )
+
+
+@ti.func
+def _fg_gem_reference(ctx: SearchContext, base: ti.i32, best_bound: ti.i32) -> fields.GemReference:
+    """Sound GemReference handling arbitrary gem weight orderings (including `w_ov == 0`)."""
+    cm_cost, fm_cost = ti.max(0, ctx.w_ov - ctx.w_cm), ti.max(0, ctx.w_ov - ctx.w_fm)
+    cm_gain, fm_gain = ti.max(0, ctx.w_cm - ctx.w_ov), ti.max(0, ctx.w_fm - ctx.w_ov)
+    pp_base = lookup_ref_pp(ctx.cur_pp)
+    base_hi = _split_base_value(ctx, 0, 0, _best_pp_gems(ctx, ctx.budget)) + ti.cast(
+        ctx.max_cm_gems * cm_gain + ctx.max_fm_gems * fm_gain, ti.f32
+    )
+    lowest = ti.max(base - (ctx.max_cm_gems * cm_cost) - (ctx.max_fm_gems * fm_cost), ctx.base_init)
+    base_lo = ti.cast(lowest, ti.f32) + pp_base
+    top = (ti.cast(best_bound, ti.f32) + 2.0) * 1.00001 if base_lo > 0.0 else 1.0e20
+    combo_lo = lookup_ref_cm(ctx.cur_cm)
+    combo_hi = lookup_ref_cm(ctx.cur_cm + (ctx.max_cm_gems * STAT_GEM_GAIN_NORMAL))
+    fever_lo = lookup_ref_fm(ctx.cur_fm)
+    fever_hi = lookup_ref_fm(ctx.cur_fm + (ctx.max_fm_gems * STAT_GEM_GAIN_FEVER))
+    return fields.GemReference(
+        base=ti.cast(base, ti.f32),
+        scale=top / ti.Vector([
+            ti.max(shape_value(ctx.shape, combo_lo, fever_lo), 1.0e-6),
+            ti.max(shape_value(ctx.shape, combo_lo, fever_hi), 1.0e-6),
+            ti.max(shape_value(ctx.shape, combo_hi, fever_lo), 1.0e-6),
+            ti.max(shape_value(ctx.shape, combo_hi, fever_hi), 1.0e-6),
+        ]),
+        combo_lo=combo_lo,
+        combo_hi=combo_hi,
+        fever_lo=fever_lo,
+        fever_hi=fever_hi,
+        inverse_base_lo=1.0 / ti.max(base_lo, 1.0),
+        inverse_base_hi=1.0 / ti.max(base_hi, 1.0),
+    )
+
+
+@ti.func
+def _fg_surface_score(
+    sdata: ti.types.vector(4, ti.i32),  # pid, body_fever, body_great, body_fever_great
+    head_shape: ti.types.vector(4, ti.f32),
+    stats_pair: ti.types.vector(6, ti.i32),  # pri, sec, pp_stat, cm_stat, fm_stat, single_color
+    floor: ti.i32,
+    pat_words: _U32_2D,
+) -> ti.i32:
+    """Bit-exact FG surface score matching `gem_search._surface_score` via software IEEE-754 float64 floors."""
+    pid, bf, bg, bfg = sdata[0], sdata[1], sdata[2], sdata[3]
+    pri, sec, pp_stat, cm_stat, fm_stat, single_color = (
+        stats_pair[0], stats_pair[1], stats_pair[2], stats_pair[3], stats_pair[4], stats_pair[5]
+    )
+    pp_val = ti.cast(fields.ref_pp_field[pp_stat], ti.i32)
+    base = (pri << 1) + sec + pp_val
+    base_f = ti.cast(base, ti.f32)
+    fm_f = fields.ref_fm_field[fm_stat]
+    body_total = fields.fg_meta[1]
+
+    combo_val = _score_note(base, base_f, cm_stat, COMBO_RAMP_NOTES, fm_stat, fm_f, ti.u32(0))
+    fever_val = _score_note(base, base_f, cm_stat, COMBO_RAMP_NOTES, fm_stat, fm_f, ti.u32(1))
+    score = bf * fever_val + (body_total - bf) * combo_val
+
+    great_or = pat_words[pid, 4] | pat_words[pid, 5] | pat_words[pid, 6] | pat_words[pid, 7]
+    great_base = ti.i32(0)
+    gb_f = ti.f32(0.0)
+    if bg > 0 or great_or != ti.u32(0):
+        great_base = ((pri << 1) + 150) if single_color != 0 else ((pri * 4) // 3 + (sec * 2) // 3 + 150)
+        gb_f = ti.cast(great_base, ti.f32)
+        if bg > 0:
+            g_combo = _score_note(great_base, gb_f, cm_stat, COMBO_RAMP_NOTES, fm_stat, fm_f, ti.u32(0))
+            g_fever = _score_note(great_base, gb_f, cm_stat, COMBO_RAMP_NOTES, fm_stat, fm_f, ti.u32(1))
+            score -= (bg - bfg) * ti.max(0, combo_val - g_combo)
+            score -= bfg * ti.max(0, fever_val - g_fever)
+
+    head_sum = base_f * shape_value(head_shape, fields.ref_cm_field[cm_stat], fm_f)
+    if score + ti.cast(head_sum + _HEAD_MARGIN, ti.i32) < floor:
+        score = -1
+    else:
+        head_len = fields.fg_meta[0]
+        if great_or == ti.u32(0):
+            for wi in range(4):
+                start = wi << 5
+                if start < head_len:
+                    end = ti.min(head_len, start + 32)
+                    bits = pat_words[pid, wi]
+                    for note in range(start, end):
+                        score += _score_note(base, base_f, cm_stat, note, fm_stat, fm_f, bits & ti.u32(1))
+                        bits >>= ti.u32(1)
+        else:
+            for wi in range(4):
+                start = wi << 5
+                if start < head_len:
+                    end = ti.min(head_len, start + 32)
+                    f_bits = pat_words[pid, wi]
+                    g_bits = pat_words[pid, 4 + wi]
+                    for note in range(start, end):
+                        is_f = f_bits & ti.u32(1)
+                        pv = _score_note(base, base_f, cm_stat, note, fm_stat, fm_f, is_f)
+                        if (g_bits & ti.u32(1)) != ti.u32(0):
+                            gv = _score_note(great_base, gb_f, cm_stat, note, fm_stat, fm_f, is_f)
+                            pv = ti.min(pv, gv)
+                        score += pv
+                        f_bits >>= ti.u32(1)
+                        g_bits >>= ti.u32(1)
+    return score
+
+
+@ti.func
+def _fg_eval_pair(
+    ctx: SearchContext,
+    sdata: ti.types.vector(4, ti.i32),
+    head_shape: ti.types.vector(4, ti.f32),
+    pair_info: ti.types.vector(6, ti.i32),  # g_cm, g_fm, pri_cell, sec_cell, no_greats, floor
+    pair_bounds: ti.types.vector(2, ti.f32),  # pair_val, pair_great_loss
+    spec: FgSongSpec,
+    best: ti.types.vector(5, ti.i32),
+    pat_words: _U32_2D,
+) -> ti.types.vector(5, ti.i32):
+    """Exact PP split evaluation for one surviving `(g_cm, g_fm)` pair on one FG surface."""
+    g_cm, g_fm, pri_c, sec_c, no_greats, floor = (
+        pair_info[0], pair_info[1], pair_info[2], pair_info[3], pair_info[4], pair_info[5]
+    )
+    pair_val, pair_gl = pair_bounds[0], pair_bounds[1]
+    leftover = ctx.budget - g_cm - g_fm
+    cm_stat = _stat_index(ctx.cur_cm + g_cm * STAT_GEM_GAIN_NORMAL)
+    fm_stat = _stat_index(ctx.cur_fm + g_fm * STAT_GEM_GAIN_FEVER)
+    pri_base = pri_c + g_cm * spec.cm_p + g_fm * spec.fm_p + leftover * spec.ov_p
+    sec_base = sec_c + g_cm * spec.cm_s + g_fm * spec.fm_s + leftover * spec.ov_s
+    pp_dp, pp_ds = spec.pp_p - spec.ov_p, spec.pp_s - spec.ov_s
+
+    if no_greats != 0 or ctx.max_pp_gems == 0:
+        g_pp = _best_pp_gems(ctx, leftover) if no_greats != 0 else ti.i32(0)
+        cur_f = ti.max(best[0], floor)
+        sc = _fg_surface_score(
+            sdata, head_shape,
+            ti.Vector([
+                pri_base + g_pp * pp_dp, sec_base + g_pp * pp_ds,
+                _stat_index(ctx.cur_pp + g_pp * STAT_GEM_GAIN_NORMAL), cm_stat, fm_stat, spec.single_color,
+            ]),
+            cur_f, pat_words,
+        )
+        if sc >= floor and _improves(sc, g_cm, g_fm, g_pp, best) != 0:
+            best = ti.Vector([sc, g_pp, g_cm, g_fm, leftover - g_pp])
+    else:
+        g_pp_max = ti.min(ctx.max_pp_gems, leftover)
+        base_lin = ctx.base_zero + g_cm * ctx.cm_delta + g_fm * ctx.fm_delta
+        for g_pp in range(g_pp_max + 1):
+            cur_f = ti.max(best[0], floor)
+            pp_stat = _stat_index(ctx.cur_pp + g_pp * STAT_GEM_GAIN_NORMAL)
+            bv = ti.cast(base_lin + g_pp * ctx.delta_pp_vs_ov, ti.f32) + fields.ref_pp_field[pp_stat]
+            if _bound_upper(bv * pair_val) - pair_gl >= ti.cast(cur_f, ti.f32):
+                sc = _fg_surface_score(
+                    sdata, head_shape,
+                    ti.Vector([pri_base + g_pp * pp_dp, sec_base + g_pp * pp_ds, pp_stat, cm_stat, fm_stat, spec.single_color]),
+                    cur_f, pat_words,
+                )
+                if sc >= floor and _improves(sc, g_cm, g_fm, g_pp, best) != 0:
+                    best = ti.Vector([sc, g_pp, g_cm, g_fm, leftover - g_pp])
+    return best
+
+
+@ti.func
+def _fg_surface_search(
+    ctx: SearchContext,
+    sdata: ti.types.vector(4, ti.i32),
+    head_shape: ti.types.vector(4, ti.f32),
+    great_shape: ti.types.vector(4, ti.f32),
+    cell_info: ti.types.vector(4, ti.i32),  # pri_cell, sec_cell, no_greats, floor
+    spec: FgSongSpec,
+    pat_words: _U32_2D,
+) -> ti.types.vector(5, ti.i32):
+    """2-level 8x8 -> 4x2 tiled exact `(CM, FM, PP)` gem search on one FG surface with Great-loss pruning."""
+    pri_c, sec_c, no_greats, floor = cell_info[0], cell_info[1], cell_info[2], cell_info[3]
+    best = ti.Vector([-1, 0, 0, 0, 0], dt=ti.i32)
+    floor_f = ti.cast(floor, ti.f32)
+    monotone = (ctx.w_cm <= ctx.w_ov) and (ctx.w_fm <= ctx.w_ov)
+    c_cm_s = _COARSE_CM if monotone else 1
+    c_fm_s = _COARSE_FM if monotone else 1
+    f_cm_s = _TILE_CM if monotone else 1
+    f_fm_s = _TILE_FM if monotone else 1
+    gl_scale = ti.f32(1.0 - _BOUND_REL)
+
+    c_cm0 = ti.i32(0)
+    while c_cm0 <= ctx.max_cm_gems:
+        c_cm1 = ti.min(c_cm0 + c_cm_s - 1, ctx.max_cm_gems)
+        c_fm_max = ti.min(ctx.max_fm_gems, ctx.budget - c_cm0)
+        c_cm_hi = lookup_ref_cm(ctx.cur_cm + c_cm1 * STAT_GEM_GAIN_NORMAL)
+        c_cm_lo = lookup_ref_cm(ctx.cur_cm + c_cm0 * STAT_GEM_GAIN_NORMAL)
+        c_al, c_be = c_cm_hi * ctx.shape[0] + ctx.shape[2], c_cm_hi * ctx.shape[1] + ctx.shape[3]
+        cg_al, cg_be = c_cm_lo * great_shape[0] + great_shape[2], c_cm_lo * great_shape[1] + great_shape[3]
+        c_fm0 = ti.i32(0)
+        while c_fm0 <= c_fm_max:
+            c_fm1 = ti.min(c_fm0 + c_fm_s - 1, c_fm_max)
+            c_fm_hi = lookup_ref_fm(ctx.cur_fm + c_fm1 * STAT_GEM_GAIN_FEVER)
+            c_fm_lo = lookup_ref_fm(ctx.cur_fm + c_fm0 * STAT_GEM_GAIN_FEVER)
+            c_gl = ti.max(0.0, (cg_al * c_fm_lo + cg_be) * gl_scale)
+            c_ub = _bound_upper(_pair_base(ctx, c_cm0, c_fm0) * (c_al * c_fm_hi + c_be)) - c_gl
+            if c_ub >= ti.cast(ti.max(best[0], floor), ti.f32) and c_ub >= floor_f:
+                g_cm0 = c_cm0
+                while g_cm0 <= c_cm1:
+                    cm1 = ti.min(g_cm0 + f_cm_s - 1, c_cm1)
+                    fm_hi_b = ti.min(c_fm1, ctx.budget - g_cm0)
+                    if c_fm0 <= fm_hi_b:
+                        b_cm_hi = lookup_ref_cm(ctx.cur_cm + cm1 * STAT_GEM_GAIN_NORMAL)
+                        b_cm_lo = lookup_ref_cm(ctx.cur_cm + g_cm0 * STAT_GEM_GAIN_NORMAL)
+                        b_al, b_be = b_cm_hi * ctx.shape[0] + ctx.shape[2], b_cm_hi * ctx.shape[1] + ctx.shape[3]
+                        bg_al, bg_be = b_cm_lo * great_shape[0] + great_shape[2], b_cm_lo * great_shape[1] + great_shape[3]
+                        g_fm0 = c_fm0
+                        while g_fm0 <= fm_hi_b:
+                            fm1 = ti.min(g_fm0 + f_fm_s - 1, fm_hi_b)
+                            t_fm_hi = lookup_ref_fm(ctx.cur_fm + fm1 * STAT_GEM_GAIN_FEVER)
+                            t_fm_lo = lookup_ref_fm(ctx.cur_fm + g_fm0 * STAT_GEM_GAIN_FEVER)
+                            t_gl = ti.max(0.0, (bg_al * t_fm_lo + bg_be) * gl_scale)
+                            t_ub = _bound_upper(_pair_base(ctx, g_cm0, g_fm0) * (b_al * t_fm_hi + b_be)) - t_gl
+                            if t_ub >= ti.cast(ti.max(best[0], floor), ti.f32) and t_ub >= floor_f:
+                                for g_cm in range(g_cm0, cm1 + 1):
+                                    row_fm1 = ti.min(fm1, ctx.budget - g_cm)
+                                    cm_v = lookup_ref_cm(ctx.cur_cm + g_cm * STAT_GEM_GAIN_NORMAL)
+                                    r_al, r_be = cm_v * ctx.shape[0] + ctx.shape[2], cm_v * ctx.shape[1] + ctx.shape[3]
+                                    rg_al, rg_be = cm_v * great_shape[0] + great_shape[2], cm_v * great_shape[1] + great_shape[3]
+                                    for g_fm in range(g_fm0, row_fm1 + 1):
+                                        fm_v = lookup_ref_fm(ctx.cur_fm + g_fm * STAT_GEM_GAIN_FEVER)
+                                        p_val = r_al * fm_v + r_be
+                                        p_gl = ti.max(0.0, (rg_al * fm_v + rg_be) * gl_scale)
+                                        p_ub = _bound_upper(_pair_base(ctx, g_cm, g_fm) * p_val) - p_gl
+                                        if p_ub >= ti.cast(ti.max(best[0], floor), ti.f32) and p_ub >= floor_f:
+                                            best = _fg_eval_pair(
+                                                ctx, sdata, head_shape,
+                                                ti.Vector([g_cm, g_fm, pri_c, sec_c, no_greats, floor]),
+                                                ti.Vector([p_val, p_gl]), spec, best, pat_words,
+                                            )
+                            g_fm0 = fm1 + 1
+                    g_cm0 = cm1 + 1
+            c_fm0 = c_fm1 + 1
+        c_cm0 = c_cm1 + 1
+    return best
+
+
+@ti.func
+def _fg_score_one_cell(
+    cell: ti.types.vector(5, ti.i32),  # c, a, b, fid, floor
+    spec: FgSongSpec,
+    flags: GpuColorFlags,
+    surf_data: _I32_2D,
+    pat_words: _U32_2D,
+    pat_meta: _I32_2D,
+) -> ti.types.vector(3, ti.i32):  # score, local surface index, packed gems
+    """Score every surviving FG surface in frontier `fid` at `(a, b)` for loadout `c`."""
+    c, a, b, fid, floor = cell[0], cell[1], cell[2], cell[3], cell[4]
+    stats = fields.fg_in_stats[c]
+    r_bud = spec.budget - a - b
+    pri_c = stats[3] + a * spec.ft_p + b * spec.ff_p
+    sec_c = stats[4] + a * spec.ft_s + b * spec.ff_s
+    base_init_c = (pri_c << 1) + sec_c
+    w_ov = (spec.ov_p << 1) + spec.ov_s
+    base_cell_f = ti.cast(base_init_c + r_bud * w_ov, ti.f32)
+
+    best_sc, best_ls, best_pk = ti.i32(-1), ti.i32(0), ti.i32(0)
+    ref = fields.fg_ref[c]
+    if reference_bound(ref, base_cell_f, fields.fg_f_shape[fid]) >= ti.cast(floor, ti.f32):
+        gap = ti.cast(base_init_c, ti.f32) / 3.0 + lookup_ref_pp(stats[0]) - 150.0
+        gl_scale = ti.f32(1.0 - _BOUND_REL)
+        body_total = fields.fg_meta[1]
+        start, length = fields.fg_f_off[fid], fields.fg_f_len[fid]
+        for ls in range(length):
+            sr = start + ls
+            sdata = ti.Vector([surf_data[sr, 0], surf_data[sr, 1], surf_data[sr, 2], surf_data[sr, 3]])
+            pid, bf, bg, bfg = sdata[0], sdata[1], sdata[2], sdata[3]
+            n_hn, n_hf = ti.cast(pat_meta[pid, 0], ti.f32), ti.cast(pat_meta[pid, 1], ti.f32)
+            rn, rf = ti.cast(pat_meta[pid, 2], ti.f32) * 0.01, ti.cast(pat_meta[pid, 3], ti.f32) * 0.01
+            n_gn, n_gf = pat_meta[pid, 4], pat_meta[pid, 5]
+            bf_f, bn_f = ti.cast(bf, ti.f32), ti.cast(body_total - bf, ti.f32)
+            shape = ti.Vector([bf_f + rf, bn_f + rn, n_hf - rf, n_hn - rn])
+            great_shape = ti.Vector([0.0, 0.0, 0.0, 0.0])
+            min_gl = ti.f32(0.0)
+            if gap >= 1.0 and (bg > 0 or n_gn > 0 or n_gf > 0):
+                great_shape = ti.Vector([
+                    gap * ti.cast(bfg, ti.f32),
+                    gap * ti.cast(bg - bfg, ti.f32),
+                    gap * ti.cast(n_gf, ti.f32),
+                    gap * ti.cast(n_gn, ti.f32) - ti.cast(bg + n_gn + n_gf, ti.f32),
+                ])
+                min_gl = ti.max(0.0, shape_value(great_shape, ref.combo_lo, ref.fever_lo) * gl_scale)
+            surf_floor = ti.max(floor, best_sc + 1)
+            if reference_bound(ref, base_cell_f, shape) - min_gl >= ti.cast(surf_floor, ti.f32):
+                head_shape = ti.Vector([rf, rn, n_hf - rf, n_hn - rn])
+                no_greats = ti.i32(1) if (bg == 0 and n_gn == 0 and n_gf == 0) else ti.i32(0)
+                ctx = surface_context(r_bud, stats, base_init_c, flags, 0, shape)
+                cand = _fg_surface_search(
+                    ctx, sdata, head_shape, great_shape, ti.Vector([pri_c, sec_c, no_greats, surf_floor]), spec, pat_words
+                )
+                if cand[0] > best_sc and cand[0] >= surf_floor:
+                    best_sc, best_ls = cand[0], ls
+                    best_pk = cand[1] | (cand[2] << 8) | (cand[3] << 16)
+    return ti.Vector([best_sc, best_ls, best_pk])
+
+
+@ti.func
+def _setup_loadouts(
+    spec: FgSongSpec,
+    flags: GpuColorFlags,
+    stats_in: _I32_2D,
+    floors_in: _I32_1D,
+    resident: ti.i32,
+    min_floor: ti.i32,
+):
+    """Upload batch stats/floors, compute exact `(ft_cap, ff_cap)`, and build per-loadout `GemReference`."""
+    w_ov = (spec.ov_p << 1) + spec.ov_s
+    ft_gain = (spec.ft_p << 1) + spec.ft_s
+    ff_gain = (spec.ff_p << 1) + spec.ff_s
+    ft_caps = (ft_gain < w_ov) or (ft_gain == 0)
+    ff_caps = (ff_gain < w_ov) or (ff_gain == 0)
+    s_ae, s_fg = fields.fg_song_totals[0], fields.fg_song_totals[1]
+    for c in range(spec.n_batch):
+        st = ti.Vector.zero(ti.i32, 7)
+        fl = 0
+        if resident != 0:
+            # Base stores score + 1, exactly the strict FG eligibility floor.
+            st = ti.cast(fields.genome_base_stats[c], ti.i32)
+            fl = ti.max(min_floor, fields.chunk_best_results[c, 0])
+        else:
+            for j in ti.static(range(7)):
+                st[j] = stats_in[c, j]
+            fl = floors_in[c]
+        fields.fg_in_stats[c] = st
+        fields.fg_in_floor[c] = fl
+        fields.fg_seed[c] = ti.Vector([-1, 0, 0, 0, 0, 0])
+        ft_c = ti.min(spec.budget, gems_to_cap(st[5], STAT_GEM_GAIN_FEVER)) if ft_caps else spec.budget
+        ff_c = ti.min(spec.budget, gems_to_cap(st[6], STAT_GEM_GAIN_FEVER)) if ff_caps else spec.budget
+        fields.fg_in_caps[c] = ti.Vector([ft_c, ff_c])
+
+        x_hi = _stat_index(st[5] + STAT_GEM_GAIN_FEVER * ft_c)
+        y_hi = _stat_index(st[6] + STAT_GEM_GAIN_FEVER * ff_c)
+        pa, pf = fields.fg_pref_a[x_hi, y_hi], fields.fg_pref_f[x_hi, y_hi]
+        ref_shape = ti.Vector([pa, s_ae - pa, pf, s_fg - pf])
+        base_init = (st[3] << 1) + st[4]
+        ctx_ref = surface_context(spec.budget, st, base_init, flags, 0, ref_shape)
+        ref_bound_val = surface_search(ctx_ref, 0, False)[0]
+        fields.fg_ref[c] = _fg_gem_reference(ctx_ref, base_init + spec.budget * w_ov, ref_bound_val)
+
+
+@ti.func
+def _seed_loadouts(
+    spec: FgSongSpec,
+    flags: GpuColorFlags,
+    surf_data: _I32_2D,
+    pat_words: _U32_2D,
+    pat_meta: _I32_2D,
+):
+    """Score the highest-bound non-dominated coarse cell to set an initial pruning floor."""
+    w_ov = (spec.ov_p << 1) + spec.ov_s
+    ft_gain = (spec.ft_p << 1) + spec.ft_s
+    ff_gain = (spec.ff_p << 1) + spec.ff_s
+    ft_d, ff_d = ft_gain - w_ov, ff_gain - w_ov
+    ft_dom, ff_dom = ti.i32(1 if ft_gain < w_ov else 0), ti.i32(1 if ff_gain < w_ov else 0)
+    s_ae, s_fg = fields.fg_song_totals[0], fields.fg_song_totals[1]
+    for c in range(spec.n_batch):
+        if fields.fg_in_floor[c] >= 0:
+            continue
+        st = fields.fg_in_stats[c]
+        ft0, ff0 = st[5], st[6]
+        ft_c, ff_c = fields.fg_in_caps[c][0], fields.fg_in_caps[c][1]
+        base0 = (st[3] << 1) + st[4] + spec.budget * w_ov
+        ref = fields.fg_ref[c]
+        best_ub = ti.f32(-1.0)
+        sa, sb, sfid = ti.i32(0), ti.i32(0), ti.i32(-1)
+        a = ti.i32(0)
+        while a <= ft_c:
+            xx = _stat_index(ft0 + STAT_GEM_GAIN_FEVER * a)
+            xx_prev = _stat_index(ft0 + STAT_GEM_GAIN_FEVER * (a - 1)) if a > 0 else -1
+            b_lim = ti.min(ff_c, spec.budget - a)
+            b = ti.i32(0)
+            while b <= b_lim:
+                yy = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b)
+                fid = fields.fg_frontier_idx[xx, yy]
+                dom_ft = ft_dom != 0 and a > 0 and fields.fg_frontier_idx[xx_prev, yy] == fid
+                dom_ff = ff_dom != 0 and b > 0 and fields.fg_frontier_idx[xx, _stat_index(ff0 + STAT_GEM_GAIN_FEVER * (b - 1))] == fid
+                if fid >= 0 and not dom_ft and not dom_ff:
+                    ca, cf = fields.fg_cell_a[xx, yy], fields.fg_cell_f[xx, yy]
+                    ub = reference_bound(ref, ti.cast(base0 + a * ft_d + b * ff_d, ti.f32), ti.Vector([ca, s_ae - ca, cf, s_fg - cf]))
+                    if ub > best_ub:
+                        best_ub, sa, sb, sfid = ub, a, b, fid
+                b += 4
+            a += 4
+        if sfid >= 0:
+            res = _fg_score_one_cell(ti.Vector([c, sa, sb, sfid, 0]), spec, flags, surf_data, pat_words, pat_meta)
+            if res[0] >= 0:
+                fields.fg_seed[c] = ti.Vector([res[0], res[1], res[2], sa, sb, sfid])
+
+
+@ti.func
+def _score_lanes(
+    spec: FgSongSpec, flags: GpuColorFlags, surf_data: _I32_2D, pat_words: _U32_2D, pat_meta: _I32_2D,
+):
+    """Each lane visits increasing (FT, FF) pairs, so its first maximum wins all local ties."""
+    w_ov = (spec.ov_p << 1) + spec.ov_s
+    ft_gain = (spec.ft_p << 1) + spec.ft_s
+    ff_gain = (spec.ff_p << 1) + spec.ff_s
+    ft_d, ff_d = ft_gain - w_ov, ff_gain - w_ov
+    ft_dom, ff_dom = ti.i32(1 if ft_gain < w_ov else 0), ti.i32(1 if ff_gain < w_ov else 0)
+    s_ae, s_fg = fields.fg_song_totals[0], fields.fg_song_totals[1]
+    for tid in range(spec.n_batch * FG_CELL_LANES):
+        c = tid // FG_CELL_LANES
+        lane = tid - c * FG_CELL_LANES
+        st = fields.fg_in_stats[c]
+        ft0, ff0 = st[5], st[6]
+        ft_c, ff_c = fields.fg_in_caps[c][0], fields.fg_in_caps[c][1]
+        base0 = (st[3] << 1) + st[4] + spec.budget * w_ov
+        ref = fields.fg_ref[c]
+        best = ti.Vector([-1, 0, 0, 0, 0, 0])
+        floor = ti.max(0, fields.fg_in_floor[c], fields.fg_seed[c][0])
+        a = lane
+        while a <= ft_c:
+            xx = _stat_index(ft0 + STAT_GEM_GAIN_FEVER * a)
+            xx_prev = _stat_index(ft0 + STAT_GEM_GAIN_FEVER * (a - 1)) if a > 0 else -1
+            b_lim = ti.min(ff_c, spec.budget - a)
+            b0 = ti.i32(0)
+            while b0 <= b_lim:
+                b1 = ti.min(b_lim, b0 + 7)
+                b_hi_base = b1 if ff_d > 0 else b0
+                y1 = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b1)
+                pa, pf = fields.fg_pref_a[xx, y1], fields.fg_pref_f[xx, y1]
+                s_ub = reference_bound(
+                    ref, ti.cast(base0 + a * ft_d + b_hi_base * ff_d, ti.f32), ti.Vector([pa, s_ae - pa, pf, s_fg - pf])
+                )
+                if s_ub >= ti.cast(floor, ti.f32):
+                    for b in range(b0, b1 + 1):
+                        yy = _stat_index(ff0 + STAT_GEM_GAIN_FEVER * b)
+                        fid = fields.fg_frontier_idx[xx, yy]
+                        if fid < 0:
+                            continue
+                        if ft_dom != 0 and a > 0 and fields.fg_frontier_idx[xx_prev, yy] == fid:
+                            continue
+                        if ff_dom != 0 and b > 0 and fields.fg_frontier_idx[xx, _stat_index(ff0 + STAT_GEM_GAIN_FEVER * (b - 1))] == fid:
+                            continue
+                        ca, cf = fields.fg_cell_a[xx, yy], fields.fg_cell_f[xx, yy]
+                        c_ub = reference_bound(
+                            ref, ti.cast(base0 + a * ft_d + b * ff_d, ti.f32), ti.Vector([ca, s_ae - ca, cf, s_fg - cf])
+                        )
+                        if c_ub >= ti.cast(floor, ti.f32):
+                            res = _fg_score_one_cell(ti.Vector([c, a, b, fid, floor]), spec, flags, surf_data, pat_words, pat_meta)
+                            if res[0] > best[0]:
+                                best = ti.Vector([res[0], res[1], res[2], a, b, fid])
+                                floor = res[0]
+                b0 = b1 + 1
+            a += FG_CELL_LANES
+        fields.fg_lane_winners[tid] = best
+
+
+@ti.func
+def _finish_winners(n_batch: ti.i32, out_win: _I32_2D, resident: ti.i32):
+    """Reduce across lanes in score, FT, FF order, independent of dispatch order."""
+    for c in range(n_batch):
+        best = fields.fg_seed[c]
+        for lane in range(FG_CELL_LANES):
+            row = fields.fg_lane_winners[c * FG_CELL_LANES + lane]
+            earlier = row[3] < best[3] or (row[3] == best[3] and row[4] < best[4])
+            if row[0] > best[0] or (row[0] == best[0] and earlier):
+                best = row
+        pk = best[2]
+        out_win[c, 0], out_win[c, 1] = best[0], best[1]
+        out_win[c, 2], out_win[c, 3], out_win[c, 4] = pk & 255, (pk >> 8) & 255, (pk >> 16) & 255
+        out_win[c, 5], out_win[c, 6], out_win[c, 7] = best[3], best[4], best[5]
+    for c in range(n_batch if resident != 0 else 0):
+        result = _result_row(c)
+        for j in ti.static(range(7)):
+            out_win[c, 8 + j] = result[j]
+            out_win[c, 15 + j] = fields.fg_in_stats[c][j]
+
+
+@ti.kernel
+def fg_score_kernel(
+    spec: FgSongSpec, flags: GpuColorFlags, stats: _I32_2D, floors: _I32_1D,
+    surf_data: _I32_2D, pat_words: _U32_2D, pat_meta: _I32_2D,
+    resident: ti.i32, min_floor: ti.i32, out: _I32_2D,
+):
+    _setup_loadouts(spec, flags, stats, floors, resident, min_floor)
+    _seed_loadouts(spec, flags, surf_data, pat_words, pat_meta)
+    _score_lanes(spec, flags, surf_data, pat_words, pat_meta)
+    _finish_winners(spec.n_batch, out, resident)

@@ -27,7 +27,7 @@ from gear_optimizer.frontier.fg_cache_patterns import surface_head_coeffs
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import MAX_STAT
 from gear_optimizer.score import HEAD_NOTES
-from gear_optimizer.solver.timing_envelope import HELD_TAIL_TYPE, HELD_TAIL_WINDOW_SCALE, fever_axes, judgment_bounds
+from gear_optimizer.domain.timing_envelope import HELD_TAIL_TYPE, HELD_TAIL_WINDOW_SCALE, fever_axes, judgment_bounds
 
 CELLS = (MAX_STAT + 1) ** 2
 # Head fever positions: a state's first mask word holds positions 0..61, its second 62..99.

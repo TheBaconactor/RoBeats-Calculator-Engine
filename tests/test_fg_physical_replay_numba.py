@@ -31,9 +31,9 @@ from gear_optimizer.trace.physical_replay import (
     validate_force_greats_physical_replay,
 )
 from gear_optimizer.score import HEAD_NOTES
-from gear_optimizer.frontier.types import FgResponseSurface
+from gear_optimizer.domain.frontier_types import FgResponseSurface
 from tests.trace_support import columns_of
-from gear_optimizer.solver.timing_envelope import HELD_TAIL_TYPE as _HELD_TAIL_TYPE, HELD_TAIL_WINDOW_SCALE, judgment_edges
+from gear_optimizer.domain.timing_envelope import HELD_TAIL_TYPE as _HELD_TAIL_TYPE, HELD_TAIL_WINDOW_SCALE, judgment_edges
 
 _TAP_EDGES = (430.0, 190.0, 40.0, -20.0, -95.0, -235.0)
 

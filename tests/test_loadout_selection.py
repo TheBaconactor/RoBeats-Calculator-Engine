@@ -57,6 +57,16 @@ def test_the_limit_cuts_after_the_dedup():
     assert len(select_top_effective(*_pack(*rows), _NO_FOLD, _NO_FOLD, 4).scores) == 4
 
 
+def test_duplicate_prefix_expands_through_the_entire_cutoff_tie():
+    first = [1, 2, 3, 4, 5, 6, 7, 8, 0]
+    same = [2, 1, 3, 4, 5, 6, 8, 0, 7]
+    tied = [[i, *first[1:]] for i in range(10, 20)]
+    entries = [(99, first), (99, same), *((80, row) for row in tied), (79, [199] * 9)]
+    selection = select_top_effective(*_pack(*entries), _NO_FOLD, _NO_FOLD, 2)
+    assert selection.genomes.tolist() == [first, tied[-1]]
+    assert selection.scores.tolist() == [99, 80]
+
+
 def test_gear_rank_is_a_name_equivalence_and_mini_sig_a_stat_equivalence():
     items = registry()
     rank, sig = effective_tables(items, PRIMARY, SECONDARY)

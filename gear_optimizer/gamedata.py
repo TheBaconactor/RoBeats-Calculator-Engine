@@ -12,11 +12,13 @@ import threading
 from collections.abc import Iterable, Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar, Callable
 
 import numpy as np
 
 from .rules import MAX_STAT
 
+GEAR_SLOTS = ("Hat", "Neck", "Face", "Shirt", "Back", "Pants")
 ELEMENTS = ("Chill", "Flow", "Rush", "Beat", "Vibe")
 # The five stats that map through one of the game's stat curves (StatCurves).
 CURVE_STATS = ("Perfect Points", "Combo Multiplier", "Fever Multiplier", "Fever Fill Rate", "Fever Time")
@@ -224,7 +226,10 @@ def stat_curves() -> StatCurves:
 _LOAD_LOCK = threading.Lock()
 
 
-def load_cached(path: Path, read, cache: MutableMapping[Path, tuple[tuple[int, int], object]]):
+_Cached = TypeVar("_Cached")
+
+
+def load_cached(path: Path, read: Callable[[Path], _Cached], cache: MutableMapping[Path, tuple[tuple[int, int], _Cached]]) -> _Cached:
     """read(path), kept in `cache` (the reader's own) until the file changes (a new Data revision reloads it).
     Callers share the cached value and must not mutate it."""
     resolved = Path(path).resolve()

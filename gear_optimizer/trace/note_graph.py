@@ -31,8 +31,7 @@ from gear_optimizer.trace.hit_schedule import (
     schedule_hits,
 )
 from gear_optimizer.trace.reconstruct import UnplayableTrace
-from gear_optimizer.solver.timing_envelope import (
-    FRAME_MARGIN_MS,
+from gear_optimizer.domain.timing_envelope import (
     HELD_TAIL_TYPE,
     HELD_TAIL_WINDOW_SCALE,
     TIMING_MODES,
@@ -342,7 +341,7 @@ def base_note_graph(
     is_fever_mask: Sequence[bool] | np.ndarray,
 ) -> list[dict[str, Any]]:
     """BASE graph of a row without a trace: every note Perfect on its chart time, with the fever of `is_fever_mask`
-    (solver.fever_timeline.calculate_fever_timeline_indices from the row's stats)."""
+    (domain.fever_timeline.calculate_fever_timeline_indices from the row's stats)."""
     hit_ms = _chart_times_ms(total_notes, timestamps)
     if len(hit_ms) < total_notes or len(is_fever_mask) < total_notes:
         raise ValueError("base_note_graph: timestamps/is_fever_mask shorter than total_notes")
@@ -425,6 +424,7 @@ def _section_links(plan: NotePlan, sec: _Section) -> list[tuple[int, int]]:
     planned_first = frozenset(sequence)
     held_lanes: set[int] = set()
     stop = np.searchsorted(plan.hit_ms, plan.hit_ms[a] + 2.0 * _LATEST_PRESS_MS, side="right")
+    assert plan.lanes is not None
     for j, lane in enumerate(plan.lanes[sec.forced_start : stop].tolist(), sec.forced_start):
         if j not in planned_first and lane not in held_lanes:
             held_lanes.add(lane)

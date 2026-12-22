@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from gear_optimizer.frontier.fg_cache_patterns import surface_head_coeffs, surface_head_greats
-from gear_optimizer.frontier.types import SurfacePool
+from gear_optimizer.domain.frontier_types import SurfacePool
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.rules import ELEMENT_GEM_GAIN, MAX_STAT, STAT_GEM_ELEMENT_GAIN, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
 from gear_optimizer.solver import gem_search as search
@@ -30,6 +30,25 @@ def _pool_for_frontiers(frontier_count: int, seed: int, body_total: int = 8, hea
         head_coeffs=surface_head_coeffs(words, head_len=head_len),
         head_greats=surface_head_greats(words),
     )
+
+
+def test_grid_memo_reuses_only_the_same_grid_pool_and_body_length():
+    memo = search.GemMemo()
+    grid = np.zeros((MAX_STAT + 1, MAX_STAT + 1), dtype=np.int32)
+    pool = _pool_for_frontiers(2, seed=23)
+    shapes, bounds = search._prepare_grid_memo(memo, grid, pool, 8)
+    again, cached = search._prepare_grid_memo(memo, grid, pool, 8)
+    assert again is shapes and cached is bounds
+    changed_grid = np.ones_like(grid)
+    changed_pool = _pool_for_frontiers(2, seed=31)
+    for inputs in ((changed_grid, pool, 8), (changed_grid, changed_pool, 8), (changed_grid, changed_pool, 12)):
+        fresh, updated = search._prepare_grid_memo(memo, *inputs)
+        assert fresh is not shapes and updated is not bounds
+        expected, reference = search._prepare_grid_memo(None, *inputs)
+        np.testing.assert_array_equal(fresh, expected)
+        for actual, want in zip(updated, reference, strict=True):
+            np.testing.assert_array_equal(actual, want)
+        shapes, bounds = fresh, updated
 
 
 def _brute_force_winner(loadout, budget, grid, pool, colors, curves, notes):
@@ -200,7 +219,7 @@ def test_gem_winners_optimal_score_matches_unpruned_exhaustive_search(colors):
     """Independent exhaustive oracle: enumerates ALL legal 6-tuples (ft, ff, pp, cm, fm, ov) summing to budget
     with NO dominance pruning, NO stat-cap pruning, and independent scoring via gear_optimizer.score.fg_surface_score
     (primary selected, as every RoBeats solve uses)."""
-    from gear_optimizer.frontier.types import FgResponseSurface
+    from gear_optimizer.domain.frontier_types import FgResponseSurface
     from gear_optimizer.gamedata import empty_stats
     from gear_optimizer.score import factors as score_factors, fg_surface_score
     from gear_optimizer.stats import apply_gems, gems as make_gems

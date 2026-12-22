@@ -9,7 +9,7 @@ the normal optimizer run.
 
 ## Scoring contract
 
-`gear_optimizer.solver.team_buff_tiers` owns the recomputation:
+`gear_optimizer.pipeline.team_buff_tiers` owns the recomputation:
 
 - the loadout set comes from persisted baseline candidates;
 - gem allocation is solved again for each tier and selected Team Color;
@@ -29,21 +29,26 @@ an exhaustive ranking over the full catalog.
 from pathlib import Path
 
 from gear_optimizer.chart import load_chart
-from gear_optimizer.store.legacy import read_best_loadouts
+from gear_optimizer.store import schema, db
+from contextlib import closing
 from gear_optimizer.gamedata import stat_curves
-from gear_optimizer.solver.team_buff_tiers import (
-    compute_team_buff_tier_leaderboards,
+from gear_optimizer.pipeline.team_buff_tiers import (
+    build_team_buff_tier_db_batches,
 )
 from gear_optimizer.settings import paths
-from gear_optimizer.solver.timing_envelope import time_song
+from gear_optimizer.domain.timing_envelope import time_song
 
 song_key = "Rainshower (Easy) by Silentroom"
 song = time_song(load_chart(Path("Data/Easy/Rainshower.txt")), "precise")
 
-entries = read_best_loadouts(paths().database, song_key, "T5", limit=51)
+with closing(schema.connect(paths().database)) as conn:
+    boards = db.load_boards(conn, song.mode, song_key, "T5")
+    entries = boards.meta + [x for x in boards.fg if not x.on_meta]
+    traces = db.load_traces(conn, song.mode, song_key, "T5", [x.loadout_hash for x in entries])
 
-result = compute_team_buff_tier_leaderboards(
+result = build_team_buff_tier_db_batches(
     entries=entries,
+    traces=traces,
     song=song,
     curves=stat_curves(),
     tiers=("NONE", "T1", "T5", "T10", "T20", "T50", "T51"),
@@ -51,11 +56,8 @@ result = compute_team_buff_tier_leaderboards(
 )
 ```
 
-The returned payload contains:
-
-- `result["tiers"][tier]["base_top51"]`;
-- `result["tiers"][tier]["fg_top51"]`; and
-- `result["meta"]`, which describes the resolved tier and Team Color context.
+Each requested tier maps to the ranked union of its Base and FG results.
+For a custom pool, pass the job's catalog to resolve its gear and mini names.
 
 `stat_curves` gives the game's stat curves (computed once from GearStats' formulas);
 `load_chart` parses the chart (cached the same way) and `time_song` prepares it

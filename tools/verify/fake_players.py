@@ -23,10 +23,11 @@ import numpy as np
 from gear_optimizer.chart import Chart
 from gear_optimizer.core.team_buff import team_buff_effect
 from gear_optimizer.gamedata import ELEMENTS, Mini, empty_stats, worn_mini_stats
-from gear_optimizer.reverse.lookup import PlayInfo, ReverseSong
+from gear_optimizer.reverse.timelines import PlayInfo
+from gear_optimizer.reverse.song_prep import ReverseSong
 from gear_optimizer.score import best_timeline_score, factors
-from gear_optimizer.solver.fever_timeline import fixed_timeline_cell
-from gear_optimizer.solver.timing_envelope import HELD_TAIL_TYPE, fever_axes
+from gear_optimizer.domain.fever_timeline import fixed_timeline_cell
+from gear_optimizer.domain.timing_envelope import HELD_TAIL_TYPE, fever_axes
 from tools.verify.frame_play import Played, Plan, frame_clock, play, shown_accuracy
 
 _FIVE = ("Perfect Points", "Combo Multiplier", "Fever Multiplier", "Fever Time", "Fever Fill Rate")

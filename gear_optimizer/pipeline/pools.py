@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 import hashlib
@@ -38,6 +39,7 @@ def gears_digest_bytes(gears: Mapping[str, Gear]) -> bytes:
     return hashlib.blake2b("".join(parts).encode(), digest_size=16).digest()
 
 
+_CACHE_LOCK = threading.Lock()
 _GEAR_POOL_MAX = 32
 _GEAR_POOL_CACHE: OrderedDict[tuple[tuple[str, ...], bytes], dict[str, list[Gear]]] = OrderedDict()
 
@@ -45,19 +47,21 @@ _GEAR_POOL_CACHE: OrderedDict[tuple[tuple[str, ...], bytes], dict[str, list[Gear
 def _get_gear_pool(gears: Mapping[str, Gear], slots, *, gears_digest: bytes | None = None) -> dict[str, list[Gear]]:
     slots_key = tuple(str(s) for s in slots)
     cache_key = (slots_key, gears_digest_bytes(gears) if gears_digest is None else gears_digest)
-    cached = _GEAR_POOL_CACHE.get(cache_key)
-    if cached is not None:
-        _GEAR_POOL_CACHE.move_to_end(cache_key)
-        return cached
+    with _CACHE_LOCK:
+        cached = _GEAR_POOL_CACHE.get(cache_key)
+        if cached is not None:
+            _GEAR_POOL_CACHE.move_to_end(cache_key)
+            return cached
 
     gear_pool: dict[str, list[Gear]] = {s: [] for s in slots_key}
     for gear in gears.values():
         if gear.slot in gear_pool:
             gear_pool[gear.slot].append(gear)
 
-    _GEAR_POOL_CACHE[cache_key] = gear_pool
-    if len(_GEAR_POOL_CACHE) > _GEAR_POOL_MAX:
-        _GEAR_POOL_CACHE.popitem(last=False)
+    with _CACHE_LOCK:
+        _GEAR_POOL_CACHE[cache_key] = gear_pool
+        if len(_GEAR_POOL_CACHE) > _GEAR_POOL_MAX:
+            _GEAR_POOL_CACHE.popitem(last=False)
     return gear_pool
 
 
@@ -103,7 +107,7 @@ def initialize_pools(
     one effective signature: a three-mini loadout can materialize every effective outcome they form."""
     secondary = song_secondary(p_color, s_color)
     mini_pool = [m for m in minis if _mini_matches_song(m, p_color, secondary)]
-    mini_pool = prune_mini_pool_lossless_for_song(mini_pool, p_color, s_color)
+    mini_pool = prune_mini_pool_lossless_for_song(mini_pool, p_color, secondary)
     if len(mini_pool) < 3:
         raise ValueError("At least three eligible minis are required")
     return _get_gear_pool(gears, slots, gears_digest=gears_digest), mini_pool

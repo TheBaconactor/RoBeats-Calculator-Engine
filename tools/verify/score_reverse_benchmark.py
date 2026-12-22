@@ -30,7 +30,9 @@ sys.path.insert(0, str(ROOT))
 from gear_optimizer.chart import Chart, load_chart, read_header
 from gear_optimizer.data.game_export import load_catalog
 from gear_optimizer.gamedata import STATS, perfect_time_of, stat_curves
-from gear_optimizer.reverse.lookup import PlayInfo, Reverse, ReverseSong, prepare_song, reverse_score
+from gear_optimizer.reverse.timelines import PlayInfo
+from gear_optimizer.reverse.lookup import Reverse, reverse_score
+from gear_optimizer.reverse.song_prep import ReverseSong, prepare_song
 from gear_optimizer.score import factors
 from gear_optimizer.settings import paths
 from gear_optimizer.store.records import decode_trace

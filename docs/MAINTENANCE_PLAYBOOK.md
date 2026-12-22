@@ -107,4 +107,15 @@ python tools/verify/gate.py ab <base tree>
 prove a change lossless without a game oracle run. An intended output change fails
 the gate and goes through the game oracles instead.
 
+For changes to worker scheduling or GPU state, check that parallel execution
+keeps the same loadouts, scores, trace bytes and tie ordering within each song.
+
+```bash
+python tools/verify/gate.py record worker-parity --check-workers 16
+```
+
+The additional run compares against a single worker on the frozen inputs.
+It ranks sequence numbers within each song because songs can finish in a
+different order. The regular comparison still checks global sequence numbers.
+
 Report exactly which checks ran and which hardware-dependent checks remain.

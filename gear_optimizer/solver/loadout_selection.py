@@ -7,7 +7,7 @@ ids: a gear's name rank and a mini's signature id.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 
@@ -50,6 +50,21 @@ def effective_tables(registry: ItemRegistry, primary: str, secondary: str) -> tu
     return rank, sig_id
 
 
+def genome_keys(rows: np.ndarray) -> list[bytes]:
+    """One opaque key per nine IDs, preserving trailing zeros."""
+    if rows.ndim != 2 or rows.shape[1] != 9:
+        raise ValueError("Expected six gear IDs and three mini IDs per loadout")
+    data = np.ascontiguousarray(rows, dtype=np.int32)
+    return cast(list[bytes], data.view(np.dtype((np.void, data.itemsize * 9))).ravel().tolist())
+
+
+def effective_keys(genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray) -> list[bytes]:
+    """Canonicalize gear names and mini signatures independently for both leaderboards."""
+    gear = np.sort(gear_rank[genomes[:, :6]], axis=1)
+    minis = np.sort(mini_sig[genomes[:, 6:]], axis=1)
+    return genome_keys(np.column_stack((gear, minis)))
+
+
 def select_top_effective(
     genomes: np.ndarray,
     results: np.ndarray,
@@ -60,31 +75,23 @@ def select_top_effective(
 ) -> LoadoutSelection:
     """Top `limit` distinct effective loadouts by Base score (rows with score <= 0 dropped). Equal effective loadouts
     keep their highest score (earliest on a tie); equal scores rank by item ids descending, then first seen."""
-    valid = results[:, 0] > 0
-    g, r, b = genomes[valid], results[valid], base_stats[valid]
-    scores_arr = r[:, 0]
-    order = np.argsort(-scores_arr, kind="stable")
-    scores_list = scores_arr.tolist()
-    g_list = g.tolist()
-    rank_list = gear_rank.tolist()
-    sig_list = mini_sig.tolist()
+    scores = results[:, 0]
+    valid = np.flatnonzero(scores > 0)
+    order = valid[np.argsort(-scores[valid], kind="stable")]
+    # Include the whole tie at each boundary. Only expand the prefix when duplicates cost a place.
+    ranked = -scores[order]
+    kept: dict[bytes, int] = {}
+    start, size = 0, limit
+    while start < len(order) and len(kept) < limit:
+        boundary = ranked[min(start + size, len(order)) - 1]
+        stop = int(ranked.searchsorted(boundary, side="right"))
+        batch = order[start:stop]
+        for key, idx in zip(effective_keys(genomes[batch], gear_rank, mini_sig), batch.tolist(), strict=True):
+            kept.setdefault(key, idx)
+        start, size = stop, 2 * size
 
-    kept: dict[tuple[int, ...], int] = {}
-    cutoff = -1
-    for idx in order.tolist():
-        sc = scores_list[idx]
-        if cutoff >= 0 and sc < cutoff:
-            break
-        row = g_list[idx]
-        key = (
-            *sorted((rank_list[row[0]], rank_list[row[1]], rank_list[row[2]], rank_list[row[3]], rank_list[row[4]], rank_list[row[5]])),
-            *sorted((sig_list[row[6]], sig_list[row[7]], sig_list[row[8]])),
-        )
-        if key not in kept:
-            kept[key] = idx
-            if len(kept) == limit:
-                cutoff = sc
-
-    pick = sorted(kept.values(), key=lambda idx: (-scores_list[idx], [-x for x in g_list[idx]], idx))[:limit]
-    sg, sr, sb = g[pick], r[pick], b[pick]
+    unique = np.fromiter(kept.values(), dtype=np.intp)
+    rank = np.lexsort((*genomes[unique, ::-1].T, scores[unique]))
+    pick = unique[rank[::-1][:limit]]
+    sg, sr, sb = genomes[pick], results[pick], base_stats[pick]
     return LoadoutSelection(int(sr[0, 0]), sg[0], sr[0], sr[:, 0], sg, sr, sb)
