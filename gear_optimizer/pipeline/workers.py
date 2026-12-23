@@ -316,12 +316,10 @@ def _worker_main(
     from gear_optimizer.core.output import suppress_stderr, suppress_stdout
     from gear_optimizer.data.game_export import load_catalog
     from gear_optimizer.domain.jobs import SharedRunContext
-    from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
     from gear_optimizer.gpu.executor import is_stop_abort_exception
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.pipeline.gpu_ipc import GpuPoolClient
-    from gear_optimizer.pipeline.prepare import prepare_native_song
-    from gear_optimizer.pipeline.solve import finish_song, run_exact_search
+    from gear_optimizer.pipeline.solve import solve_queued_song
     from gear_optimizer.pipeline.storing import store_solve
     from gear_optimizer.store import schema, tables
 
@@ -366,16 +364,7 @@ def _worker_main(
             file_path, song_name, mode, repeat_index, repeat_total = item
             try:
                 task = SongTask(file_path, song_name, mode, context, repeat_index, repeat_total)
-                song = prepare_native_song(task, prefetch_fg=True, cache_shortlist=False)
-
-                def run_search(limit: int):
-                    with gpu_client.lease_slot() as proxy:
-                        page, _ = run_exact_search(song, proxy, limit)
-                        # A replay refill re-acquires a slot cleanly; never invoke a released slot proxy.
-                        return page._replace(refill=None)
-
-                first = run_search(LOADOUTS_PER_SONG_LIMIT)
-                solved = finish_song(song, (first, run_search))
+                solved = solve_queued_song(task, gpu_client)
                 scores = store_solve(conn, solved, gears, minis, checkpoint=False, request_write=request_write)
                 events.send(("done", *scores))
             except GpuFatalError as exc:

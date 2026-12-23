@@ -20,6 +20,7 @@ from gear_optimizer.pipeline.pools import gears_digest_bytes
 from gear_optimizer.pipeline.song import (
     NativeSong,
     NativeSongConfig,
+    NativeSongFGState,
     NativeSongGPUInputs,
     NativeSongRuntimeState,
 )
@@ -126,7 +127,7 @@ def _pool_registry(
     return *prepared, pool_key
 
 
-def prepare_native_song(task: SongTask, *, prefetch_fg: bool = True, cache_shortlist: bool = True) -> NativeSong:
+def prepare_native_song(task: SongTask, *, cache_shortlist: bool = True) -> NativeSong:
     """Prepare the song's item pools, FT/FF shortlist, and timeline frontier off the GPU owner thread."""
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
 
@@ -136,7 +137,7 @@ def prepare_native_song(task: SongTask, *, prefetch_fg: bool = True, cache_short
     )
     timed_song = core.song
     fg_bundle_key = fg_response_frontier_bundle_cache_key(timed_song, context.curves)
-    fg_prefetch = prefetch_response_frontier_bundle(fg_bundle_key) if prefetch_fg else None
+    fg_prefetch = prefetch_response_frontier_bundle(fg_bundle_key)
     primary, secondary = timed_song.chart.primary, timed_song.chart.secondary
     base_fixed_stats = np.asarray(build_stats_array(core.fixed_stats), dtype=np.int32)
     base_fixed_stats.setflags(write=False)
@@ -155,10 +156,9 @@ def prepare_native_song(task: SongTask, *, prefetch_fg: bool = True, cache_short
         shortlist = ftff_shortlist(payload, reach=reach, color_flags=color_flags)
         if cache_shortlist:
             _SHORTLIST_CACHE.put(shortlist_key, shortlist)
-    song = NativeSong(
+    return NativeSong(
         config=NativeSongConfig(
             song_name=task.song_name,
-            task_key=task.label,
             db_key=task.song_name.strip(),
         ),
         gpu_inputs=NativeSongGPUInputs(
@@ -180,8 +180,5 @@ def prepare_native_song(task: SongTask, *, prefetch_fg: bool = True, cache_short
             fg_gear_name_rank=fg_gear_name_rank,
             fg_mini_sig_id=fg_mini_sig_id,
         ),
-        runtime=NativeSongRuntimeState(),
+        runtime=NativeSongRuntimeState(NativeSongFGState(fg_bundle_key=fg_bundle_key, fg_prefetch_future=fg_prefetch)),
     )
-    song.runtime.fg.fg_bundle_key = fg_bundle_key
-    song.runtime.fg.fg_prefetch_future = fg_prefetch
-    return song

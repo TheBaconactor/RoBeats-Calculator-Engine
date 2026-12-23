@@ -55,44 +55,33 @@ flowchart TD
 
 ## Execution and ownership
 
-The CLI divides the worker budget between CPU clients and exclusive GPU
-leases. With 16 workers and at least 15 GiB of soft memory budget, the
-automatic split is ten clients and six GPU processes. Each additional
-runtime costs memory. Automatic sizing allows 2.5 GiB per lease including
-its clients, based on measured Windows process memory. This estimate
-does not measure available VRAM. Set `GpuLeases` in `[IterationEngine]`
-to tune the count for another device. Each lease needs at least one
-client. A single-worker run keeps a separate GPU process for isolation.
-Each GPU process owns one executor thread and one Taichi runtime.
-On macOS the main thread creates
-the runtime before the executor starts. CPU clients prepare songs, replay the solutions
-and merge the boards. Each request carries the prepared arrays and frontier
-key once. FT/FF combo indices use signed 16-bit storage from construction
-through GPU upload. Offsets and counts remain 32-bit. The receiver can
-deserialize one more song during the current search. A refill acquires a
-new lease with all its inputs.
+With 16 workers and 15 GiB of soft memory, automatic sizing starts
+13 CPU clients and three GPU servers. Each server owns a Taichi runtime
+on its main thread and has three resident song slots. Automatic sizing
+allows 2.5 GiB per server including its clients, capped at three servers.
+`GpuLeases` in `[IterationEngine]` overrides automatic sizing. Even a
+single-worker run keeps a separate GPU server for isolation.
 
-Each GPU process loads the full Force Greats scoring bundle for its search.
-CPU clients replay returned surfaces with three timing tables. A rejected
-plan triggers a single lazy load of the full bundle for alternate surfaces.
-The client reuses it through refills and releases it after replay.
+The CPU client prepares the song, runs the Base and Force Greats searches,
+replays the winners and writes the boards to SQLite. It leases a slot for
+each search and submits kernels to its owner. The client uploads data
+missing from that slot and consumes each reply before reusing the pipe,
+including when Force Greats prefetch fails. Both local and remote callers
+use `gear_optimizer/gpu/batches.py` for score layouts and eligibility floors.
 
-Multiple leases run the cut searches on one CPU thread per search process.
-A single lease retains parallel cuts. The GPU owner warms both coarse and
-unit-stride Pincer scans. Both Base and Pincer kernels read surface arrays
-directly. Force Greats assigns 32 lanes to a loadout. Each lane visits
-increasing FT and FF pairs and keeps its first highest score. The final
-reduction takes the highest score, then the lowest FT and FF. Storage
-depends on the maximum batch size and lane count, independent of the
-number of surviving cells.
+Replay runs after release. If some plans are unplayable, the CPU client
+can use a wider page when the completed search proved its entire cutoff.
+Otherwise it acquires a new slot for a wider search. Multiple CPU clients
+use one Numba thread each for cuts.
 
 ```mermaid
 flowchart LR
-    A["CPU worker prepares song"] --> B["Exclusive GPU lease"]
+    A["CPU worker prepares song"] --> B["Lease a GPU slot"]
     B --> C["Base search"]
     C --> D["Force Greats search"]
-    D --> E["CPU worker replays witnesses"]
-    E -->|Wider page needed| B
+    D --> E["Release slot and replay winners"]
+    E -->|Use certified rows| E
+    E -->|Wider search needed| B
     E --> F["Canonicalize and merge into SQLite"]
 ```
 

@@ -15,6 +15,7 @@ from multiprocessing.connection import Client, Listener, wait
 from multiprocessing.shared_memory import SharedMemory
 import os
 import queue
+from socket import SOMAXCONN
 import threading
 import traceback
 from collections.abc import Callable, Sequence
@@ -24,10 +25,9 @@ from typing import Any
 import numpy as np
 
 from gear_optimizer.frontier.timeline_producer import GRID_SIZE
+from gear_optimizer.gpu import batches
 from gear_optimizer.gpu.executor import GpuFatalError, is_fatal_gpu_error
 from gear_optimizer.rules import GEM_BUDGET
-from gear_optimizer.solver.fg_scoring import unique_stats
-from gear_optimizer.solver.gem_search import decoded_winners
 from gear_optimizer.solver.search_contracts import FgExtractRequest, PincerScanRequest, PincerScanResult
 
 logger = logging.getLogger(__name__)
@@ -252,6 +252,11 @@ def serve_gpu_loop(
             listener.close()
 
 
+def gpu_listener(authkey: bytes) -> Listener:
+    # All CPU clients can connect before the accept thread processes its first handshake.
+    return Listener(authkey=authkey, backlog=SOMAXCONN)
+
+
 def serve_gpu_process(
     server_idx: int, ready_conn: Any, slot_pool: Any, stop: Any, authkey: bytes
 ) -> None:
@@ -262,7 +267,7 @@ def serve_gpu_process(
     abort_fn = stop.is_set
 
     try:
-        listener = Listener(authkey=authkey)
+        listener = gpu_listener(authkey)
         ready_conn.send(("ready", listener.address, fields.GPU_SLOTS))
     except Exception as exc:
         with suppress(Exception):
@@ -375,44 +380,48 @@ class GpuPoolClient:
                     raise RuntimeError("GpuExecutor aborted: stop requested")
                 try:
                     conn = Client(addr, authkey=authkey)
+                    self._conns.append(conn)
                     conn.send(("hello", worker_id, self._shm.name))
                 except (EOFError, BrokenPipeError, OSError):
                     if self._stop.is_set():
                         raise RuntimeError("GpuExecutor aborted: stop requested") from None
                     raise
-                self._conns.append(conn)
         except Exception:
             self.close()
             raise
 
-    def _raw_rpc(
-        self,
-        server_idx: int,
-        message: tuple,
-        *,
-        on_submitted: Callable[[], None] | None = None,
-    ) -> tuple:
+    def _rpc(self, server_idx: int, message: tuple, *, on_submitted: Callable[[], None] | None = None) -> Any:
         if self._stop.is_set():
             raise RuntimeError("GpuExecutor aborted: stop requested")
         conn = self._conns[server_idx]
         try:
             conn.send(message)
-        except (EOFError, BrokenPipeError, OSError) as exc:
+        except (EOFError, OSError) as exc:
             if self._stop.is_set():
                 raise RuntimeError("GpuExecutor aborted: stop requested") from None
             raise GpuFatalError(f"GPU server {server_idx} disconnected during send: {exc}") from exc
-        if on_submitted is not None:
-            on_submitted()
-        while True:
+
+        try:
+            if on_submitted is not None:
+                on_submitted()
+        finally:
+            # The pipe is ordered. Even a failed prefetch must consume this reply before release.
             try:
-                if conn.poll(_POLL_S):
-                    return conn.recv()
-            except (EOFError, BrokenPipeError, OSError) as exc:
+                while not conn.poll(_POLL_S):
+                    if self._stop.is_set():
+                        raise RuntimeError("GpuExecutor aborted: stop requested")
+                status, result = conn.recv()
+            except (EOFError, OSError) as exc:
                 if self._stop.is_set():
                     raise RuntimeError("GpuExecutor aborted: stop requested") from None
                 raise GpuFatalError(f"GPU server {server_idx} disconnected waiting for reply: {exc}") from exc
-            if self._stop.is_set():
-                raise RuntimeError("GpuExecutor aborted: stop requested")
+            if status == "err":
+                fatal, msg, tb = result
+                error = GpuFatalError if fatal or message[0] == "release" else RuntimeError
+                raise error(f"{msg}\nGPU process {tb}")
+        if status == "rehydrate":
+            raise _RehydrateNeeded(result)
+        return result
 
     def _acquire_token(self) -> tuple[int, int]:
         while True:
@@ -427,17 +436,12 @@ class GpuPoolClient:
     def lease_slot(self):
         server_idx, slot = self._acquire_token()
         try:
-            reply = self._raw_rpc(server_idx, ("acquire", slot))
-            if reply[0] != "ok":
-                fatal, msg, tb = reply[1]
-                raise (GpuFatalError if fatal else RuntimeError)(f"{msg}\nGPU process {tb}")
-            yield _SlotGpuProxy(self, server_idx, slot, *reply[1])
+            state = self._rpc(server_idx, ("acquire", slot))
+            yield _SlotGpuProxy(self, server_idx, slot, *state)
         finally:
             if not self._stop.is_set():
-                with suppress(Exception):
-                    self._raw_rpc(server_idx, ("release", slot))
-                with suppress(Exception):
-                    self._slot_pool.put((server_idx, slot))
+                self._rpc(server_idx, ("release", slot))
+                self._slot_pool.put((server_idx, slot))
 
     def close(self) -> None:
         for conn in self._conns:
@@ -465,15 +469,10 @@ class _SlotGpuProxy:
 
     def _call_op(self, op, args, uploads=(), *, on_submitted=None):
         message = _encode((uploads, args), self._pool._shm)
-        status, result = self._pool._raw_rpc(
+        result = self._pool._rpc(
             self._server_idx, (op, self._slot, self._epoch, message), on_submitted=on_submitted,
         )
-        if status == "ok":
-            return _decode(result, self._pool._shm, copy=True)
-        if status == "rehydrate":
-            raise _RehydrateNeeded(result)
-        fatal, msg, tb = result
-        raise (GpuFatalError if fatal else RuntimeError)(f"{msg}\nGPU process {tb}")
+        return _decode(result, self._pool._shm, copy=True)
 
     def make_search_backend(self, song: Any, payload: Any) -> tuple:
         inputs = song.gpu_inputs
@@ -487,63 +486,67 @@ class _SlotGpuProxy:
         base_keys = key, inputs.pool_token, inputs.shortlist_token
         base_ready = False
 
+        def submit(op, args, need_fg, callback):
+            nonlocal base_ready
+            uploads = []
+            if not base_ready:
+                if self._res_tl != key:
+                    used = int(payload.frontier_pool_used)
+                    span = max(1, used)
+                    uploads.append(("timeline", (
+                        key, int(payload.grid_head_len[0, 0, 0]), payload.grid_frontier_count[0],
+                        payload.grid_frontier_offset[0], used, payload.grid_frontier_body_fever_pool[0, :span],
+                        payload.grid_frontier_body_normal_pool[0, :span], payload.grid_frontier_masks_bits_pool[0, :span],
+                        payload.grid_frontier_head_coeffs_pool[0, :span],
+                    )))
+                if inputs.pool_token is None or self._res_items != inputs.pool_token:
+                    uploads.append(("items", (inputs.pool_token, np.ascontiguousarray(inputs.item_stats[:, :10]), inputs.slot_start,
+                                              inputs.slot_count, inputs.base_fixed_stats_arr)))
+                if inputs.shortlist_token is None or self._res_sl != inputs.shortlist_token:
+                    uploads.append(("shortlist", (inputs.shortlist_token, inputs.ftff_shortlist)))
+            if need_fg:
+                bundle = fg.fg_response_scoring_bundle
+                assert bundle is not None
+                fg_key = (bundle.cache_key, head, body)
+                if self._res_fg != fg_key:
+                    p = bundle.pool
+                    uploads.append(("fg", (*fg_key, bundle.frontier_idx_by_stat, p.frontier_offsets,
+                                           p.frontier_lengths, p.pattern_ids, p.counts, p.pattern_words,
+                                           p.head_coeffs, p.head_greats)))
+            send = args
+            if op == "pincer_scan":
+                request, posts = args
+                resident = request.surface_id and self._pincer_surf_id == request.surface_id and request.n_surfaces
+                if resident:
+                    send = (replace(request, surfaces=None), posts)
+            result = self._call_op(op, send, uploads, on_submitted=callback)
+            self._res_tl, self._res_items, self._res_sl = base_keys
+            base_ready = True
+            if need_fg:
+                self._res_fg = fg_key
+            return result
+
         def call(op, *args, need_fg=False, on_submitted=None):
             nonlocal base_ready
-            for attempt in range(2):
-                uploads = []
-                if not base_ready:
-                    if self._res_tl != key:
-                        used = int(payload.frontier_pool_used)
-                        span = max(1, used)
-                        uploads.append(("timeline", (
-                            key, int(payload.grid_head_len[0, 0, 0]), payload.grid_frontier_count[0],
-                            payload.grid_frontier_offset[0], used, payload.grid_frontier_body_fever_pool[0, :span],
-                            payload.grid_frontier_body_normal_pool[0, :span], payload.grid_frontier_masks_bits_pool[0, :span],
-                            payload.grid_frontier_head_coeffs_pool[0, :span],
-                        )))
-                    if inputs.pool_token is None or self._res_items != inputs.pool_token:
-                        uploads.append(("items", (inputs.pool_token, np.ascontiguousarray(inputs.item_stats[:, :10]), inputs.slot_start,
-                                                  inputs.slot_count, inputs.base_fixed_stats_arr)))
-                    if inputs.shortlist_token is None or self._res_sl != inputs.shortlist_token:
-                        uploads.append(("shortlist", (inputs.shortlist_token, inputs.ftff_shortlist)))
-                if need_fg:
-                    bundle = fg.fg_response_scoring_bundle
-                    assert bundle is not None
-                    fg_key = (bundle.cache_key, head, body)
-                    if self._res_fg != fg_key:
-                        p = bundle.pool
-                        uploads.append(("fg", (*fg_key, bundle.frontier_idx_by_stat, p.frontier_offsets,
-                                               p.frontier_lengths, p.pattern_ids, p.counts, p.pattern_words,
-                                               p.head_coeffs, p.head_greats)))
-                send = args
-                if op == "pincer_scan":
-                    request, posts = args
-                    resident = request.surface_id and self._pincer_surf_id == request.surface_id and request.n_surfaces
-                    if resident:
-                        send = (replace(request, surfaces=None), posts)
-                try:
-                    result = self._call_op(op, send, uploads, on_submitted=on_submitted if not attempt else None)
-                except _RehydrateNeeded as exc:
-                    if attempt:
-                        raise GpuFatalError(f"GPU server slot rehydration failed: {exc}") from exc
-                    self._epoch = exc.new_epoch
-                    self._res_tl = self._res_items = self._res_sl = self._res_fg = None
-                    self._pincer_surf_id = 0
-                    base_ready = False
-                    continue
-                self._res_tl, self._res_items, self._res_sl = base_keys
-                base_ready = True
-                if need_fg:
-                    self._res_fg = fg_key
-                return result
+            try:
+                return submit(op, args, need_fg, on_submitted)
+            except _RehydrateNeeded as exc:
+                self._epoch = exc.new_epoch
+                self._res_tl = self._res_items = self._res_sl = self._res_fg = None
+                self._pincer_surf_id = 0
+                base_ready = False
+            try:
+                return submit(op, args, need_fg, None)
+            except _RehydrateNeeded as exc:
+                raise GpuFatalError(f"GPU server slot rehydration failed: {exc}") from exc
 
         def seed_and_polish(centers, on_submitted):
-            genomes, packed = call("seed_and_polish", flags, inputs.slot_count, centers, (3, 5, 2), on_submitted=on_submitted)
-            return genomes, packed[:, :7], packed[:, 7:]
+            genomes, packed = call("seed_and_polish", flags, inputs.slot_count, centers, batches.SEED_WAVES, on_submitted=on_submitted)
+            return genomes, *batches.unpack_base(packed)
 
         def evaluate_batch(genomes, min_floor, on_submitted):
             packed = call("eval_genomes", flags, genomes, int(min_floor), on_submitted=on_submitted)
-            return packed[:, :7], packed[:, 7:]
+            return batches.unpack_base(packed)
 
         def scan_voronoi(surfaces, relief, vertices, box, params):
             return call("voronoi_scan", surfaces, relief, vertices, box, params)
@@ -567,20 +570,13 @@ class _SlotGpuProxy:
 
         def evaluate_bulk(genomes, min_floor):
             packed = call("eval_base_then_fg_raw", flags, single, genomes, int(min_floor), need_fg=True)
-            base, stats = packed[:, 8:15], packed[:, 15:]
-            floors = np.maximum(min_floor, base[:, 0] + 1)
-            hits = decoded_winners(fg.fg_response_scoring_bundle.pool, packed[:, :8], stats, floors, GEM_BUDGET)
-            return base, stats, {key: winner for _, key, winner in hits}
+            return batches.unpack_fused(fg.fg_response_scoring_bundle, packed, min_floor)
 
         def evaluate_fg(base_components, floors):
             if not len(base_components):
                 return {}
-            stats, required = unique_stats(np.ascontiguousarray(base_components, dtype=np.int32), floors)
-            if required is None:
-                required = np.full(len(stats), -1, dtype=np.int32)
-            rows = call("eval_fg_raw", stats, np.ascontiguousarray(required, dtype=np.int32),
-                        flags, single, head, body, need_fg=True)
-            hits = decoded_winners(fg.fg_response_scoring_bundle.pool, rows, stats, required, GEM_BUDGET)
-            return {key: winner for _, key, winner in hits}
+            stats, required = batches.fg_inputs(base_components, floors)
+            rows = call("eval_fg_raw", stats, required, flags, single, head, body, need_fg=True)
+            return batches.fg_winners(fg.fg_response_scoring_bundle, rows, stats, required)
 
         return seed_and_polish, evaluate_batch, scan_voronoi, scan_pincer, extract_fg_pincer, evaluate_fg, evaluate_bulk

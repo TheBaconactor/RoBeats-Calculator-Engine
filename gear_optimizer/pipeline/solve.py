@@ -116,6 +116,20 @@ def finish_song(song: Any, search_result: Any) -> SongSolve:
             fg.fg_response_scoring_bundle = None
 
 
+def solve_queued_song(task: SongTask, gpu_client) -> SongSolve:
+    """Release the slot before replay. A certified refill uses only the worker's ranked rows."""
+    from gear_optimizer.pipeline.prepare import prepare_native_song
+
+    song = prepare_native_song(task, cache_shortlist=False)
+
+    def search(limit: int):
+        with gpu_client.lease_slot() as proxy:
+            page, _ = run_exact_search(song, proxy, limit)
+            return page
+
+    return finish_song(song, (search(LOADOUTS_PER_SONG_LIMIT), search))
+
+
 def solve_song(task: SongTask, executor: Any, *, search_lock=None) -> SongSolve:
     """The SongSolve of one queue task."""
     from gear_optimizer.pipeline.prepare import prepare_native_song

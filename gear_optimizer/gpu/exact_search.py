@@ -23,6 +23,7 @@ from gear_optimizer.solver.search_inputs import SearchInputs
 
 from . import (
     base_eval_kernels,
+    batches,
     device,
     fg_extract,
     fg_scoring,
@@ -203,9 +204,7 @@ def eval_base_then_fg(
         packed = eval_base_then_fg_raw(
             slot, inputs.color_flags, int(chart.primary == chart.secondary), genomes, min_floor, abort_requested,
         )
-        base, stats = packed[:, 8:15], packed[:, 15:]
-        floors = np.maximum(min_floor, base[:, 0] + 1)
-        return base, stats, fg_scoring.decode_winners(bundle, packed[:, :8], stats, floors)
+        return batches.unpack_fused(bundle, packed, min_floor)
 
     return _run_with_timeline(inputs, slot, payload, run)
 
@@ -225,7 +224,7 @@ def eval_genomes(
         inputs, slot, payload,
         lambda: eval_genomes_resident(slot, inputs.color_flags, genomes, min_floor, abort_requested, on_submitted),
     )
-    return packed[:, :7], packed[:, 7:]
+    return batches.unpack_base(packed)
 
 
 def eval_seed_and_polish(
@@ -233,9 +232,7 @@ def eval_seed_and_polish(
     centers: np.ndarray,
     abort_requested: Callable[[], bool],
     *,
-    n_expand: int = 3,
-    n_polish: int = 5,
-    n_polish3: int = 2,
+    waves: tuple[int, int, int] = batches.SEED_WAVES,
     on_submitted: Callable[[], None] | None = None,
     slot: int = 0,
     payload: Any = None,
@@ -245,11 +242,11 @@ def eval_seed_and_polish(
     genomes, packed = _run_with_timeline(
         inputs, slot, payload,
         lambda: eval_seed_and_polish_resident(
-            slot, inputs.color_flags, inputs.slot_count, centers, (n_expand, n_polish, n_polish3),
+            slot, inputs.color_flags, inputs.slot_count, centers, waves,
             abort_requested, on_submitted,
         ),
     )
-    return genomes, packed[:, :7], packed[:, 7:]
+    return genomes, *batches.unpack_base(packed)
 
 
 def _decode_voronoi_slacks(arr: np.ndarray) -> np.ndarray:
@@ -585,7 +582,7 @@ def warmup() -> None:
         ),
     )
     centers = np.asarray([[1, 1, 1, 1, 1, 1, 1, 2, 3]], dtype=np.int32)
-    eval_seed_and_polish(inputs, centers, lambda: False, n_expand=1, n_polish=1, n_polish3=1, payload=payload)
+    eval_seed_and_polish(inputs, centers, lambda: False, waves=(1, 1, 1), payload=payload)
     eval_genomes(inputs, centers, lambda: False, min_floor=1)
     voronoi_scan(
         (np.ones((2, 4), dtype=np.float32), np.zeros((2, 4), dtype=np.int32)),

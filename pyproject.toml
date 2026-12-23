@@ -92,6 +92,7 @@ include = [
     "gear_optimizer/solver/fg_scoring.py",
     "gear_optimizer/solver/lagrangian_dual.py",
     "gear_optimizer/solver/exact_dual.py",
+    "gear_optimizer/gpu/batches.py",
     "gear_optimizer/gpu/executor.py",
     "gear_optimizer/gpu/exact_search.py",
     "gear_optimizer/gpu/fg_scoring.py",

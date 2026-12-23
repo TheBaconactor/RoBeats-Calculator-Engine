@@ -9,10 +9,9 @@ from gear_optimizer.core.color_flags import build_color_flags
 from gear_optimizer.domain.timing_envelope import TimedSong
 from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierScoringBundle
 from gear_optimizer.rules import GEM_BUDGET
-from gear_optimizer.solver.fg_scoring import unique_stats
-from gear_optimizer.solver.gem_search import GemWinner, decoded_winners
+from gear_optimizer.solver.gem_search import GemWinner
 
-from . import device
+from . import batches, device
 from .fg_eval import _fg_song_spec, fg_score_kernel
 from .fg_upload import upload_fg_bundle
 from .fields import FG_MAX_BATCH
@@ -92,14 +91,9 @@ def eval_fg_batch(
     abort_requested: Callable[[], bool],
 ) -> dict[tuple[int, ...], GemWinner]:
     """GPU exact FG gem scorer matching `solver.fg_scoring.score_fg_base_components` bit-for-bit."""
-    arr = np.ascontiguousarray(base_components, dtype=np.int32)
-    n = len(arr)
-    if not n:
+    if not len(base_components):
         return {}
-    uniq_stats, required = unique_stats(arr, floors)
-    if required is None:
-        required = np.full(len(uniq_stats), -1, dtype=np.int32)
-    uniq_floors = np.ascontiguousarray(required, dtype=np.int32)
+    uniq_stats, uniq_floors = batches.fg_inputs(base_components, floors)
     inputs = song.fg_inputs
     total_notes = int(inputs.total_notes)
     head_len, body_total = min(total_notes, 100), max(0, total_notes - 100)
@@ -109,9 +103,4 @@ def eval_fg_batch(
         uniq_stats, uniq_floors, flags_dict, single_color, head_len, body_total, scoring_bundle,
         budget=budget, slot=slot, abort_requested=abort_requested,
     )
-    return decode_winners(scoring_bundle, rows, uniq_stats, uniq_floors, budget)
-
-
-def decode_winners(scoring_bundle, rows, uniq_stats, uniq_floors, budget=GEM_BUDGET):
-    hits = decoded_winners(scoring_bundle.pool, rows, uniq_stats, uniq_floors, budget)
-    return {key: winner for _, key, winner in hits}
+    return batches.fg_winners(scoring_bundle, rows, uniq_stats, uniq_floors, budget)

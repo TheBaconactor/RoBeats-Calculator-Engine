@@ -20,7 +20,7 @@ from gear_optimizer.data.loadout_equivalence import effective_mini_signature_for
 from gear_optimizer.data.loadout_hashing import loadout_hash_from_sig_strings
 from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
 from gear_optimizer.pipeline.results import SolvedLoadout, SongSolve, solved_fg
-from gear_optimizer.pipeline.song import NativeSong, SearchSong
+from gear_optimizer.pipeline.song import NativeSong
 from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
 from gear_optimizer.solver.exact_bnb import (
     BatchEvaluator,
@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 FG_PLAN_TRIES = 8
 
 
-def prepare_fg_static(song: NativeSong | SearchSong) -> FgResponseFrontierScoringBundle:
+def prepare_fg_static(song: NativeSong) -> FgResponseFrontierScoringBundle:
     """Load once per song, during search or at the first replay that needs another surface."""
     fg = song.runtime.fg
     if fg.fg_response_scoring_bundle is None:
@@ -71,7 +71,7 @@ class FgCandidates(NamedTuple):
 
 
 def fg_turn(
-    song: NativeSong | SearchSong,
+    song: NativeSong,
     base: ExactBaseSolve,
     *,
     payload: Any,
@@ -246,6 +246,6 @@ def finish_fg(song: NativeSong, candidates: FgCandidates, trace_cache: FgTraceMa
     kept = sorted(set(range(min(len(loadouts), LOADOUTS_PER_SONG_LIMIT))) | {index for index, _ in results})
     rank = {index: row for row, index in enumerate(kept)}
     return SongSolve(
-        song=str(song.config.db_key), tier=OPTIMIZER_BASELINE_TEAM_BUFF, timed=timed, curves=curves,
+        song=song.config.db_key, tier=OPTIMIZER_BASELINE_TEAM_BUFF, timed=timed, curves=curves,
         loadouts=tuple(loadouts[i] for i in kept), fg=tuple((rank[i], result) for i, result in results),
     )

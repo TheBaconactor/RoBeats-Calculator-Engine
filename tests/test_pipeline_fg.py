@@ -129,10 +129,12 @@ def test_finish_fg_skips_non_winning_meta_loadouts(monkeypatch):
 
 
 @pytest.mark.parametrize("certified", [False, True])
-def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch, certified):
+@pytest.mark.parametrize("queued", [False, True])
+def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch, certified, queued):
+    from contextlib import contextmanager
+    from gear_optimizer.pipeline import prepare, solve
     from gear_optimizer.pipeline import fg as fg_stage
     from gear_optimizer.frontier import fg_cache
-    from gear_optimizer.pipeline.solve import finish_song
     from tests.items_support import make_gear, make_song_mini
 
     slots = ["Hat", "Neck", "Face", "Shirt", "Back", "Pants"]
@@ -234,7 +236,24 @@ def test_finish_fg_refills_the_board_after_an_unplayable_candidate(monkeypatch, 
         return refill()
 
     candidates = fg_stage.FgCandidates(initial, fg_rows, 150_001, refill if certified else None)
-    solved = finish_song(song, (candidates, expand))
+    if queued:
+        leases = []
+
+        @contextmanager
+        def lease_slot():
+            leases.append(len(materialized))
+            yield
+
+        def search(prepared, proxy, limit):
+            assert prepared is song
+            return (candidates if limit == LOADOUTS_PER_SONG_LIMIT else expand(limit)), None
+
+        monkeypatch.setattr(prepare, "prepare_native_song", lambda task, **kw: song)
+        monkeypatch.setattr(solve, "run_exact_search", search)
+        solved = solve.solve_queued_song("Song", SimpleNamespace(lease_slot=lease_slot))
+        assert len(leases) == (1 if certified else 2)
+    else:
+        solved = solve.finish_song(song, (candidates, expand))
 
     assert expansions == ([] if certified else [2 * LOADOUTS_PER_SONG_LIMIT])
     assert caches[0] is caches[-1]

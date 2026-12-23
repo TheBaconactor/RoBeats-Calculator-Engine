@@ -5,9 +5,10 @@ a task's song name scripts what its worker does ("ok:<best after>", "gpu:<best a
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import multiprocessing
-from multiprocessing.connection import Listener
 import os
+import socket
 import threading
 
 import numpy as np
@@ -97,7 +98,7 @@ def _host_dispatch(conn, req, shm, slot_owner):
 
 def _host_gpu(server_idx, ready_conn, slot_pool, stop, authkey):
     """A GPU server main without Taichi."""
-    listener = Listener(authkey=authkey)
+    listener = gpu_ipc.gpu_listener(authkey)
     ready_conn.send(("ready", listener.address, 2))
     ready_conn.close()
     gpu_ipc.serve_gpu_loop(server_idx, 2, listener, slot_pool, stop, _host_dispatch)
@@ -124,6 +125,16 @@ def _run(monkeypatch, scripts, *, workers_count=2, stop_after=None, main=_script
         on_done=on_done, on_failed=failed.append,
     )
     return stored, sorted(done), sorted(failed)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only Unix sockets queue connects before accept")
+def test_gpu_listener_queues_worker_startup_burst():
+    # Connect before the server accepts the first worker. Authentication happens at accept.
+    with gpu_ipc.gpu_listener(os.urandom(16)) as listener, ExitStack() as connections:
+        for _ in range(4):
+            client = connections.enter_context(socket.socket(socket.AF_UNIX))
+            client.setblocking(False)
+            client.connect(listener.address)
 
 
 def test_write_grant_survives_worker_death(monkeypatch):
@@ -202,7 +213,7 @@ def ipc_server():
     for s in range(2):
         slot_pool.put((0, s))
     authkey = os.urandom(16)
-    listener = Listener(authkey=authkey)
+    listener = gpu_ipc.gpu_listener(authkey)
     server = threading.Thread(
         target=gpu_ipc.serve_gpu_loop,
         args=(0, 2, listener, slot_pool, stop, _host_dispatch),
@@ -240,6 +251,25 @@ def test_gpu_ipc_routes_results_errors_and_mixed_buffers(ipc_server):
         with pytest.raises(gpu_ipc._RehydrateNeeded) as reh:
             p0._call_op("rehydrate", 9)
         assert reh.value.new_epoch == 9
+
+
+def test_failed_prefetch_leaves_next_gpu_lease_usable(ipc_server):
+    client, _, _ = ipc_server
+
+    def fail_prefetch():
+        raise OSError("FG prefetch failed")
+
+    with pytest.raises(OSError, match="FG prefetch failed"):
+        with client.lease_slot() as proxy:
+            proxy._call_op("echo", "first", on_submitted=fail_prefetch)
+    with client.lease_slot() as proxy:
+        assert proxy._call_op("echo", "second") == "second"
+
+    # A concurrent device loss must still stop the worker.
+    with pytest.raises(GpuFatalError, match="Vulkan device lost") as lost:
+        with client.lease_slot() as proxy:
+            proxy._call_op("lost", None, on_submitted=fail_prefetch)
+    assert isinstance(lost.value.__context__, OSError)
 
 
 def test_a_stop_ends_gpu_ipc_with_stop_abort(ipc_server):

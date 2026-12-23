@@ -53,7 +53,7 @@ def test_eval_seed_and_polish_expands_two_waves_and_matches_eval_genomes():
     inputs = search_inputs()
     centers = sample_genomes(inputs, n=4, seed=99)
     seed_res, _ = exact_search.eval_genomes(inputs, centers, lambda: False)
-    genomes, res, stats = exact_search.eval_seed_and_polish(inputs, centers, lambda: False, n_expand=2, n_polish=3)
+    genomes, res, stats = exact_search.eval_seed_and_polish(inputs, centers, lambda: False, waves=(2, 3, 2))
     assert genomes.shape[0] > centers.shape[0]
     assert np.all(np.diff(genomes[:, 6:9], axis=1) >= 0), "minis sorted"
     assert int(res[:, 0].max()) >= int(seed_res[:, 0].max()), "polish cannot worsen seed best"
@@ -1025,10 +1025,10 @@ def test_multislot_isolation_and_gpu_resident_pincer_compaction(tmp_path, monkey
 
         # Reference isolated runs on slot 0.
         ref0_base = exact_search.eval_genomes(in0, g0, lambda: False, slot=0, payload=p0)
-        ref0_pol = exact_search.eval_seed_and_polish(in0, g0[:3], lambda: False, n_expand=1, n_polish=2, n_polish3=1, slot=0, payload=p0)
+        ref0_pol = exact_search.eval_seed_and_polish(in0, g0[:3], lambda: False, waves=(1, 2, 1), slot=0, payload=p0)
         ref0_fused = exact_search.eval_base_then_fg(in0, g0, b0, 0, lambda: False, slot=0, payload=p0)
         ref1_base = exact_search.eval_genomes(in1, g1, lambda: False, slot=0, payload=p1)
-        ref1_pol = exact_search.eval_seed_and_polish(in1, g1[:3], lambda: False, n_expand=1, n_polish=2, n_polish3=1, slot=0, payload=p1)
+        ref1_pol = exact_search.eval_seed_and_polish(in1, g1[:3], lambda: False, waves=(1, 2, 1), slot=0, payload=p1)
         ref1_fused = exact_search.eval_base_then_fg(in1, g1, b1, 0, lambda: False, slot=0, payload=p1)
 
         # Interleaved multi-slot execution: slot 0 holds s0, slot 1 holds s1 concurrently.
@@ -1036,8 +1036,8 @@ def test_multislot_isolation_and_gpu_resident_pincer_compaction(tmp_path, monkey
         exact_search.eval_genomes(in1, g1[:4], lambda: False, slot=1, payload=p1)
         got0_base = exact_search.eval_genomes(in0, g0, lambda: False, slot=0, payload=None)
         got1_base = exact_search.eval_genomes(in1, g1, lambda: False, slot=1, payload=None)
-        got0_pol = exact_search.eval_seed_and_polish(in0, g0[:3], lambda: False, n_expand=1, n_polish=2, n_polish3=1, slot=0, payload=None)
-        got1_pol = exact_search.eval_seed_and_polish(in1, g1[:3], lambda: False, n_expand=1, n_polish=2, n_polish3=1, slot=1, payload=None)
+        got0_pol = exact_search.eval_seed_and_polish(in0, g0[:3], lambda: False, waves=(1, 2, 1), slot=0, payload=None)
+        got1_pol = exact_search.eval_seed_and_polish(in1, g1[:3], lambda: False, waves=(1, 2, 1), slot=1, payload=None)
         got0_fused = exact_search.eval_base_then_fg(in0, g0, b0, 0, lambda: False, slot=0, payload=None)
         got1_fused = exact_search.eval_base_then_fg(in1, g1, b1, 0, lambda: False, slot=1, payload=None)
 
