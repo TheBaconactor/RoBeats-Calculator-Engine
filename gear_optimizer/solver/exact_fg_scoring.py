@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from heapq import nlargest
 from operator import itemgetter
-from typing import Any
 
 import numpy as np
 
@@ -21,34 +20,23 @@ from .search_inputs import SearchInputs
 @jit(nopython=True, cache=True)
 def _one_swap_batch(centers, starts, item_ids):
     """Generate all valid 1-swap neighbors of `centers` with sorted mini triples."""
-    n_c = centers.shape[0]
-    m0_start, m_end = starts[6], starts[7]
-    per = m0_start + 3 * (m_end - m0_start)
-    out = np.empty((n_c * per, 9), dtype=np.int32)
+    n = starts[6]
+    out = np.empty((len(centers) * (n + 3 * (starts[7] - n)), 9), np.int32)
     w = 0
-    for ci in range(n_c):
-        c0, c1, c2, c3, c4, c5 = centers[ci, 0], centers[ci, 1], centers[ci, 2], centers[ci, 3], centers[ci, 4], centers[ci, 5]
-        m0, m1, m2 = _sorted_minis(centers[ci, 6], centers[ci, 7], centers[ci, 8])
-        for s in range(6):
-            cur = centers[ci, s]
-            for k in range(starts[s], starts[s + 1]):
-                item_id = item_ids[k]
-                if item_id != cur:
-                    out[w, 0], out[w, 1], out[w, 2] = c0, c1, c2
-                    out[w, 3], out[w, 4], out[w, 5] = c3, c4, c5
-                    out[w, s] = item_id
-                    out[w, 6], out[w, 7], out[w, 8] = m0, m1, m2
+    for center in centers:
+        a, b, c = _sorted_minis(center[6], center[7], center[8])
+        for slot in range(6):
+            for item in item_ids[starts[slot] : starts[slot + 1]]:
+                if item != center[slot]:
+                    out[w, :6] = center[:6]
+                    out[w, slot] = item
+                    out[w, 6], out[w, 7], out[w, 8] = a, b, c
                     w += 1
-        for k in range(m0_start, m_end):
-            item_id = item_ids[k]
-            if item_id != m0 and item_id != m1 and item_id != m2:
-                for rep in range(3):
-                    a = item_id if rep == 0 else m0
-                    b = item_id if rep == 1 else m1
-                    d = item_id if rep == 2 else m2
-                    out[w, 0], out[w, 1], out[w, 2] = c0, c1, c2
-                    out[w, 3], out[w, 4], out[w, 5] = c3, c4, c5
-                    out[w, 6], out[w, 7], out[w, 8] = _sorted_minis(a, b, d)
+        for item in item_ids[n:starts[7]]:
+            if item != a and item != b and item != c:
+                for x, y, z in ((item, b, c), (a, item, c), (a, b, item)):
+                    out[w, :6] = center[:6]
+                    out[w, 6], out[w, 7], out[w, 8] = _sorted_minis(x, y, z)
                     w += 1
     return out[:w]
 
@@ -209,28 +197,6 @@ def _seed_fg_eligible(
             break
 
 
-def _seed_elig_from_base(
-    selection: LoadoutSelection, all_fg: dict[tuple[int, ...], Any], gear_rank: np.ndarray, mini_sig: np.ndarray
-) -> tuple[set[bytes], set[bytes], dict, dict[tuple[int, ...], int]]:
-    """Seed eligible FG incumbents and checked-floor memo from Base's already-scored selection."""
-    base_eff: set[bytes] = set()
-    elig: dict[bytes, tuple[int, tuple[int, ...], tuple[int, ...], np.ndarray | None, np.ndarray | None]] = {}
-    checked_floor: dict[tuple[int, ...], int] = {}
-    keys = effective_keys(selection.genomes, gear_rank, mini_sig)
-    for ek, g_row, b_sc, key in zip(
-        keys, selection.genomes.tolist(), selection.scores.tolist(), unpack_totals(selection.base_stats), strict=True
-    ):
-        base_eff.add(ek)
-        w = all_fg.get(key)
-        if w is None:
-            checked_floor[key] = min(checked_floor.get(key, 1 << 60), int(b_sc) + 1)
-        else:
-            fsc = int(w.inner_row[0])
-            if fsc > int(b_sc) and (ek not in elig or fsc > elig[ek][0]):
-                elig[ek] = (fsc, key, tuple(g_row), None, None)
-    return base_eff, base_eff.copy(), elig, checked_floor
-
-
 def _rank_fg(all_fg: dict, elig: dict, base_eff: set[bytes], limit: int, proof_floor: int) -> ExactFgSolve:
     """A page includes ties. A second page is reusable only if the proof covers its entire cutoff."""
     outside = [v for ek, v in elig.items() if ek not in base_eff]
@@ -271,17 +237,21 @@ def _prepare_fg_seed_state(
         stats = np.vstack((stats, sp_s))
         scores = np.concatenate((scores, sp_r[:, 0]))
     all_fg = evaluate_fg(stats, scores.astype(np.int64) + 1)
-    base_eff, scored_eff, elig, checked_floor = _seed_elig_from_base(selection, all_fg, gear_rank, mini_sig)
-    tk_box = [0.0]
-    _refresh_tk(elig, tk_box, limit)
-    fg_state = (elig, all_fg, scored_eff, checked_floor, tk_box)
+    base_keys = effective_keys(selection.genomes, gear_rank, mini_sig)
+    base_eff = set(base_keys)
+    scored_eff, checked_floor, tk_box = base_eff.copy(), {}, [0.0]
+    fg_state = ({}, all_fg, scored_eff, checked_floor, tk_box)
+
+    def record(batch, keys):
+        stat_keys = list(unpack_totals(batch[2]))
+        for score, key in zip(batch[1][:, 0].tolist(), stat_keys, strict=True):
+            if key not in all_fg and score + 1 < checked_floor.get(key, 1 << 60):
+                checked_floor[key] = score + 1
+        _record_fg_winners(batch, zip(keys, stat_keys, strict=True), fg_state, int(tk_box[0] + 0.5), limit)
+
+    record((selection.genomes, selection.results, selection.base_stats), base_keys)
     if pool is not None:
         idx, keys = _fresh_eff_with_keys(sp_g, gear_rank, mini_sig, scored_eff)
         if idx:
-            batch = sp_g[idx], sp_r[idx], sp_s[idx]
-            stat_keys = list(unpack_totals(batch[2]))
-            for score, key in zip(batch[1][:, 0].tolist(), stat_keys, strict=True):
-                if key not in all_fg and score + 1 < checked_floor.get(key, 1 << 60):
-                    checked_floor[key] = score + 1
-            _record_fg_winners(batch, zip(keys, stat_keys, strict=True), fg_state, int(tk_box[0] + 0.5), limit)
+            record((sp_g[idx], sp_r[idx], sp_s[idx]), keys)
     return base_eff, fg_state

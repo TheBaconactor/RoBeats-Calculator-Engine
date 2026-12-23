@@ -7,8 +7,7 @@ from collections.abc import Callable
 import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
-from gear_optimizer.gamedata import StatCurves
-from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
+from gear_optimizer.rules import MAX_STAT
 
 from .exact_base import _max_phi
 from .exact_bnb import (
@@ -23,11 +22,9 @@ from .exact_bnb import (
     DualState,
 )
 from .exact_cuts import _add_pincer_cuts, active_cuts
+from .projection import EMPTY
 from .exact_dfs import _timing_grid, _walk_pieces
-from .exact_dual import (
-    _eval_10p_caps_batch,
-    _reduce_dual_space,
-)
+from .exact_dual import _eval_10p_caps_batch, _reduce_dual_space, stat_bounds
 from .search_contracts import PincerScanResult, next_surface_id
 
 
@@ -57,24 +54,9 @@ def _filter_fg_dual(dual: DualState, u_mm: np.ndarray, box: tuple[int, int, int,
     k_items = items6[keep_mask]
     k_orig = dual.orig_ids[keep_mask]
     k_starts = np.r_[0, counts.cumsum()]
-    min_s, max_s = fixed6[:5].copy(), fixed6[:5].copy()
-    for s in range(6):
-        sp = k_items[k_starts[s] : k_starts[s + 1], :5]
-        min_s += sp.min(axis=0)
-        max_s += sp.max(axis=0)
-    ms = np.partition(k_items[k_starts[6] :, :5], (2, -3), axis=0)
-    min_s += ms[0] + ms[1] + ms[2]
-    max_s += ms[-1] + ms[-2] + ms[-3]
-    gains = np.array([STAT_GEM_GAIN_NORMAL, STAT_GEM_GAIN_NORMAL, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_FEVER], dtype=np.int64)
-    space = (k_items, k_starts, gems6, fixed6)
-    return DualState(
-        space, k_orig, _reduce_dual_space(space, k_orig, signed=True), dual.gear_rank, dual.mini_sig,
-        np.clip(min_s, 0, MAX_STAT), np.clip(max_s + GEM_BUDGET * gains, 0, MAX_STAT),
-        int(max_s[0]), dual.init_values, dual.init_prices,
-    )
-
-
-
+    space = k_items, k_starts, gems6, fixed6
+    return DualState(space, k_orig, _reduce_dual_space(space, k_orig, signed=True), dual.gear_rank, dual.mini_sig,
+                     *stat_bounds(space), dual.init_values, dual.init_prices)
 
 
 @jit(nopython=True, cache=True)
@@ -143,7 +125,7 @@ def _pincer_pieces(vor_out: PincerScanResult) -> tuple:
 
 def _stream_fg_pieces(
     pieces: tuple[tuple, tuple[np.ndarray, np.ndarray], np.ndarray, tuple, bool],
-    chunk_size: int, threshold: Callable[[], float], evaluate: Callable[[np.ndarray], None], max_phi: float
+    chunk_size: int, threshold: Callable[[], float], evaluate: Callable[[np.ndarray], None], max_phi: float, gate: tuple = EMPTY,
 ) -> None:
     """Reduce remaining slack only by the rise above the active slab and board floor."""
     def score_chunk(rows: np.ndarray) -> float:
@@ -151,7 +133,7 @@ def _stream_fg_pieces(
         evaluate(rows)
         return (threshold() - before) / max_phi if max_phi > 0.0 else 0.0
 
-    _walk_pieces(*pieces, chunk_size, score_chunk)
+    _walk_pieces(pieces, chunk_size, score_chunk, gate=gate)
 
 
 def _fg_dual_seed_chunk(dual: DualState, prices: np.ndarray, bounds: tuple) -> np.ndarray:
@@ -170,7 +152,7 @@ def _fg_dual_seed_chunk(dual: DualState, prices: np.ndarray, bounds: tuple) -> n
     pieces = v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing
     # A wide band needs every live row before we can use it. Narrow seeds take a bounded prefix.
     rows, done = _walk_pieces(
-        dual.space, (dual.orig_ids, dual.mini_sig), prices, pieces, True, _FG_SEED_CHUNK,
+        (dual.space, (dual.orig_ids, dual.mini_sig), prices, pieces, True), _FG_SEED_CHUNK,
         raw_limit=None if wide else _FG_SEED_CHUNK,
     )
     # An overflowing band is biased toward the first pieces. Split it instead of scoring a partial sample.
@@ -233,80 +215,37 @@ def _best_mini_cells(space: tuple, u_mm: np.ndarray, prices: np.ndarray) -> np.n
     return (u_mm[:, 0] >= ft) & (u_mm[:, 2] >= ff)
 
 
-def _pick_violated_split(
-    dual: DualState,
-    tot_p: np.ndarray,
-    cur_box: tuple[int, int, int, int],
-    u_mm: np.ndarray,
-    wpt: tuple[int, int, int],
-) -> tuple[int, int] | None:
-    """General integer-programming violated-item branching: find `(axis, mid)` (`axis` in 1=CM, 2=FM, 3=FT, 4=FF)
-    where a dual-winning item `i` forces `min_stat_d(i) > target_d`, so splitting `coord <= mid` vs `coord > mid`
-    provably eliminates `i` in the left child via `_filter_fg_dual` and removes the fake worst point from the right."""
-    items6, starts, _, _ = dual.space
-    others = _other_slot_minima(dual.space)
-    worths = items6[:, 5].astype(np.float64) + items6[:, :5] @ tot_p
-    win: list[tuple[int, int]] = []
-    for s in range(6):
-        s0, s1 = int(starts[s]), int(starts[s + 1])
-        win.append((s, s0 + int(np.argmax(worths[s0:s1]))))
-    m0, m1 = int(starts[6]), int(starts[7])
-    top3 = np.argpartition(-worths[m0:m1], min(2, m1 - m0 - 1))[:3]
-    for k in top3.tolist():
-        win.append((6, m0 + k))
-
-    bu, bcm, bfm = wpt
-    t_vals = (bcm, bfm, int(u_mm[bu, 0]), int(u_mm[bu, 2]))
-    lo_hi = (
-        (cur_box[0], cur_box[1]),
-        (cur_box[2], cur_box[3]),
-        (int(u_mm[:, 0].min()), int(u_mm[:, 0].max())),
-        (int(u_mm[:, 2].min()), int(u_mm[:, 2].max())),
-    )
-    best_score, best_split = 0.0, None
-    for s, idx in win:
-        req = others[s] + items6[idx, :5]
-        item_gain = max(1.0, float(items6[idx, 5]))
-        for d in range(1, 5):
-            lo_d, hi_d = lo_hi[d - 1]
-            t_d = t_vals[d - 1]
-            sv = min(MAX_STAT, int(req[d]))
-            if lo_d < sv <= hi_d and sv > t_d:
-                sc = item_gain * float(sv - t_d)
-                if sc > best_score:
-                    best_score = sc
-                    best_split = (d, sv - 1)
-    return best_split
-
-
-def _split_fg_children(
-    sh_e: np.ndarray,
-    sh_g: np.ndarray,
-    u_mm: np.ndarray,
-    cur_box: tuple[int, int, int, int],
-    dual: DualState,
-    tot_p: np.ndarray,
-    wpt: tuple[int, int, int],
-) -> tuple[tuple, tuple] | None:
-    """Partition an FG region into two disjoint, exhaustive children (violated-item split first, else widest axis)."""
-    vsplit = _pick_violated_split(dual, tot_p, cur_box, u_mm, wpt)
-    if vsplit is None:
-        ft, ff = u_mm[:, 0], u_mm[:, 2]
-        spans = (int(np.ptp(ft)), int(np.ptp(ff)), cur_box[1] - cur_box[0], cur_box[3] - cur_box[2])
-        if max(spans) < 4:
+def _split_fg_children(region, dual, prices, witness):
+    """Separate a dual winner from the endpoint it overshoots, or bisect the widest axis."""
+    eff, great, mm, box = region
+    items, starts, _, _ = dual.space
+    other = _other_slot_minima(dual.space)
+    worth = items[:, 5] + items[:, :5] @ prices
+    picks = [a + np.argmax(worth[a:b]) for a, b in zip(starts[:6], starts[1:7], strict=True)]
+    picks.extend(starts[6] + np.argpartition(-worth[starts[6]:], 2)[:3])
+    u, cm, fm = witness
+    target = cm, fm, mm[u, 0], mm[u, 2]
+    ft, ff = mm[:, 0], mm[:, 2]
+    lo, hi = (*box[::2], ft.min(), ff.min()), (*box[1::2], ft.max(), ff.max())
+    best = 0
+    for slot, i in enumerate(picks):
+        need = items[i, 1:5] + other[min(slot, 6), 1:5]
+        for d, value in enumerate(need):
+            stat = min(MAX_STAT, int(value))
+            gain = max(1, int(items[i, 5])) * (stat - int(target[d]))
+            if lo[d] < stat <= hi[d] and gain > best:
+                best, axis, mid = gain, d, stat - 1
+    if not best:
+        axis = max((2, 3, 0, 1), key=lambda d: hi[d] - lo[d])
+        if hi[axis] - lo[axis] < 4:
             return None
-        widest = spans.index(max(spans))
-        axis = (3, 4, 1, 2)[widest]
-        mid = (int(ft.min()), int(ff.min()), cur_box[0], cur_box[2])[widest] + spans[widest] // 2
-    else:
-        axis, mid = vsplit
-    if axis >= 3:
-        left = u_mm[:, 2 * (axis - 3)] <= mid
-        return (sh_e[left], sh_g[left], u_mm[left], cur_box), (sh_e[~left], sh_g[~left], u_mm[~left], cur_box)
-    lo_cm, hi_cm, lo_fm, hi_fm = cur_box
-    if axis == 1:
-        return (sh_e, sh_g, u_mm, (lo_cm, mid, lo_fm, hi_fm)), (sh_e, sh_g, u_mm, (mid + 1, hi_cm, lo_fm, hi_fm))
-    return (sh_e, sh_g, u_mm, (lo_cm, hi_cm, lo_fm, mid)), (sh_e, sh_g, u_mm, (lo_cm, hi_cm, mid + 1, hi_fm))
+        mid = (int(lo[axis]) + int(hi[axis])) // 2
+    if axis >= 2:
+        left = (ft, ff)[axis - 2] <= mid
+        return tuple((eff[mask], great[mask], mm[mask], box) for mask in (left, ~left))
+    lower, upper = list(box), list(box)
+    lower[2 * axis + 1], upper[2 * axis] = mid, mid + 1
+    return (eff, great, mm, tuple(lower)), (eff, great, mm, tuple(upper))
 
 
 def _cut_stride(box: tuple[int, int, int, int], n_u: int) -> int:
@@ -319,45 +258,31 @@ def _cut_stride(box: tuple[int, int, int, int], n_u: int) -> int:
 
 
 def _inherit_pincer_cuts(
-    base_n: int,
-    pincer: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-    v_sl: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Keep the base vertices plus up to 12 active learned parent cuts so split children do not restart from scratch."""
-    lams, mus, ve, vf = pincer
-    n_j = lams.shape[0]
-    if n_j <= base_n:
+    base_n: int, pincer: tuple, slacks: np.ndarray,
+) -> tuple:
+    """Pass the strongest active cuts to each child."""
+    n = len(slacks)
+    if n <= base_n:
         return pincer
-    act = active_cuts(v_sl, base_n)
-    pick = act[:12] if act.size else np.arange(max(base_n, n_j - 8), n_j)
-    keep = np.concatenate((np.arange(base_n), pick))
-    return lams[keep], mus[keep], ve[keep], vf[keep]
+    active = active_cuts(slacks, base_n)
+    extra = active[:12] if len(active) else np.arange(max(base_n, n - 8), n)
+    keep = np.concatenate((np.arange(base_n), extra))
+    return tuple(column[keep] for column in pincer)
 
 
 def _probe_stride(box: tuple[int, int, int, int]) -> int:
     return 2 if (box[1] - box[0] >= 4 and box[3] - box[2] >= 4) else 1
 
 
-def _solve_fg_region(
-    region: tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]],
-    dual: DualState,
-    base_pincer: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-    curves: StatCurves,
-    pp_box: tuple[int, int],
-    ops: tuple[Callable, Callable[[], float], Callable[[np.ndarray], None]],
-    stream_chunk: int,
-    depth: int,
-    *,
-    surface_id: int = 0,
-) -> None:
-    """Partition the root or reprice the feasible items of a child before scanning."""
+def _solve_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, depth, surface_id=0):
+    """Partition the root, then reprice only the remaining gear of each child."""
     sh_e, sh_g, u_mm, box = region
     if depth == 0:
         fits = _best_mini_cells(dual.space, u_mm, base_pincer[0][0])
         if 0 < fits.sum() < len(fits) / 2:
             for side in (fits, ~fits):
                 child = sh_e[side], sh_g[side], u_mm[side], box
-                _solve_fg_region(child, dual, base_pincer, curves, pp_box, ops, stream_chunk, 1, surface_id=0)
+                _solve_fg_region(child, dual, base_pincer, curves, ops, stream_chunk, 1)
             return
     else:
         filtered = _filter_fg_dual(dual, u_mm, box)
@@ -368,61 +293,52 @@ def _solve_fg_region(
             pp_box = (int(dual.min_s[0]), int(dual.max_s[0]))
             b_ve, b_vf = _eval_10p_caps_batch(dual.signed.space, curves.f64["Perfect Points"], pp_box, dual.max_pre_pp, *base_pincer[:2])
             base_pincer = (base_pincer[0], base_pincer[1], b_ve, b_vf)
-    _search_fg_region(region, dual, base_pincer, curves, pp_box, ops, stream_chunk, depth, surface_id=surface_id)
+    split = _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, depth, surface_id)
+    if split is None:
+        return
+    children, child_pincer, surfaces, sid = split
+    # Give the higher combo multiplier the first chance to raise the initial board floor.
+    if depth == 0 and children[0][3][0] < children[1][3][0]:
+        children = children[::-1]
+    for idx, child in enumerate(children):
+        child_sid = sid if idx == 0 and child[0] is surfaces else 0
+        _solve_fg_region(child, dual, child_pincer, curves, ops, stream_chunk, depth + 1, child_sid)
 
 
-def _search_fg_region(
-    region: tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]],
-    dual: DualState,
-    base_pincer: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-    curves: StatCurves,
-    pp_box: tuple[int, int],
-    ops: tuple[Callable, Callable[[], float], Callable[[np.ndarray], None]],
-    stream_chunk: int, depth: int,
-    *,
-    surface_id: int = 0,
-) -> None:
+def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, depth, surface_id):
     """Tighten one region, then split or exhaust its surviving pieces."""
     sh_e, sh_g, u_mm, cur_box = region
-    run_pincer, current_tk, eval_fg_fresh = ops
+    pp_box = int(dual.min_s[0]), int(dual.max_s[0])
+    run_pincer, current_tk, eval_fg_fresh, project = ops
     points = curves.f64["Perfect Points"]
     root_base_n = min(11, len(base_pincer[0]))
     d_bounds = ((2.0 / 3.0) * float(points[pp_box[0]]) - 150.0, int(dual.min_s[3]), int(dual.min_s[4]))
     lams, mus, ve, vf = base_pincer
     pending_wins: list[tuple[int, ...]] = []
-    p_out: PincerScanResult | None = None
     bounds, last_stride = None, 0
-    cur_sid = surface_id if surface_id else next_surface_id()
-    gpu_spans_ready = False
+    cur_sid = surface_id or next_surface_id()
 
     def scan(do_sub: bool, stride: int) -> PincerScanResult | None:
-        nonlocal sh_e, sh_g, u_mm, cur_box, bounds, last_stride, cur_sid, gpu_spans_ready
+        nonlocal sh_e, sh_g, u_mm, cur_box, bounds, last_stride, cur_sid, span_stride
         # Only consecutive cut scans extend the same dual on the same aligned grid.
-        if do_sub or stride < 4:
-            spans_mode = 0
-            gpu_spans_ready = False
-        elif not gpu_spans_ready or stride != last_stride:
-            spans_mode = 1
-        else:
-            spans_mode = 2
+        spans_mode = 0 if do_sub or stride < 4 else 1 + int(stride == span_stride)
+        span_stride = stride if spans_mode else 0
         last_stride = stride
         next_sid = 0 if do_sub else next_surface_id()
         result = run_pincer(
             (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box,
-            (do_sub, True, stride, do_sub and stride == 1), d_bounds,
+            (do_sub, stride), d_bounds,
             (cur_sid, next_sid, spans_mode),
         )
-        narrower, alive = result.box, result.alive
+        cur_box, alive = result.box, result.alive
         assert alive is not None
-        if narrower[0] > narrower[1] or not np.any(alive):
+        if cur_box[0] > cur_box[1] or not np.any(alive):
             return None
-        gpu_spans_ready = spans_mode != 0
-        cur_box = narrower
         bounds = _pincer_pieces(result) if do_sub else None
         if not np.all(alive):
             _remap_wpt(result.witnesses, alive)
             sh_e, sh_g, u_mm = sh_e[alive], sh_g[alive], u_mm[alive]
-            cur_sid = next_sid if next_sid else next_surface_id()
+            cur_sid = next_sid or next_surface_id()
         elif next_sid:
             cur_sid = next_sid
         return result
@@ -441,10 +357,11 @@ def _search_fg_region(
         assert bounds is not None
         pieces = dual.space, (dual.orig_ids, dual.mini_sig), lams + mus, bounds, True
         if stream:
-            _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_phi(sh_e, cur_box, curves))
+            gate = project((sh_e, sh_g, u_mm, p_out.subboxes[-1]), dual)
+            _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_phi(sh_e, cur_box, curves), gate)
             return True
         capacity = min(stream_chunk, _PROBE_CHUNK if last_stride > 1 else _FG_STREAM_CHUNK)
-        rows, done = _walk_pieces(*pieces, capacity, raw_limit=capacity)
+        rows, done = _walk_pieces(pieces, capacity, raw_limit=capacity)
         if done and len(rows):
             eval_fg_fresh(rows)
         return done
@@ -458,7 +375,7 @@ def _search_fg_region(
             if len(keep) < len(sh_e):
                 sh_e, sh_g, u_mm = sh_e[keep], sh_g[keep], u_mm[keep]
                 cur_sid = next_surface_id()
-        gpu_spans_ready = False
+        span_stride = 0
         p_out = scan(init_sub, st0)
         if p_out is None:
             return
@@ -488,7 +405,7 @@ def _search_fg_region(
                     break
                 if traverse(empty or len(lams) >= _MAX_VERTICES):
                     return
-                probed_nj = lams.shape[0]
+                probed_nj = len(lams)
                 if lams.shape[0] >= _MAX_VERTICES:
                     break
             if max_sl <= _WIDE_SLACK and max_sl >= last_slack and last_stride > 1:
@@ -497,8 +414,7 @@ def _search_fg_region(
                     return
                 break
             lams, mus, ve, vf, dual_wins, added = _add_pincer_cuts(
-                dual.signed.space, dual.signed.orig_ids, curves, pp_box, u_mm,
-                (lams, mus, ve, vf), p_out.cut_inputs, (8, dual.max_pre_pp, cut_keys),
+                dual, curves, pp_box, u_mm, (lams, mus, ve, vf), p_out, cut_keys,
             )
             pending_wins.extend(dual_wins)
             if dual_wins and (len(pending_wins) >= 16 or current_tk() <= 0.0):
@@ -528,24 +444,14 @@ def _search_fg_region(
         break
 
     if depth < _MAX_SPLIT_DEPTH:
-        assert p_out is not None
         if last_stride > 1 and np.diag(p_out.slacks).max() <= -1.0e17:
             p_out = scan(False, 1)
             if p_out is None:
                 return
         wm = int(np.argmax(np.diag(p_out.slacks)))
-        surface, cm, fm = p_out.witnesses[wm].tolist()
-        children = _split_fg_children(sh_e, sh_g, u_mm, cur_box, dual, lams[wm] + mus[wm], (surface, cm, fm))
+        children = _split_fg_children((sh_e, sh_g, u_mm, cur_box), dual, lams[wm] + mus[wm], p_out.witnesses[wm])
         if children is not None:
-            # Give the higher combo multiplier the first chance to raise the initial board floor.
-            if depth == 0 and children[0][3][0] < children[1][3][0]:
-                children = children[::-1]
             child_pincer = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out.slacks)
-            for idx, child in enumerate(children):
-                child_sid = cur_sid if (idx == 0 and child[0] is sh_e) else 0
-                _solve_fg_region(
-                    child, dual, child_pincer, curves, pp_box, ops, stream_chunk, depth + 1, surface_id=child_sid,
-                )
-            return
+            return children, child_pincer, sh_e, cur_sid
 
     traverse(True, stream=True)

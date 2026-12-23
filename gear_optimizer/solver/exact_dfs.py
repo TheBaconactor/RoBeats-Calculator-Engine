@@ -12,8 +12,7 @@ from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER, STAT
 
 from .exact_bnb import _FG_SEED_CHUNK, _SUB_BINS
 from .lagrangian_dual import EMPTY_MINIS, rank_mini, row_worth
-
-# --- 1. Resumable Chunked Multi-Vertex DFS (Base & FG Pincer) ------------------------------------------------
+from .projection import EMPTY, possible
 
 
 @jit(nopython=True, cache=True)
@@ -25,61 +24,24 @@ def _piece_bounds(items, starts, tot_prices):
             worth[i, j] = row_worth(items[i], tot_prices[j])
 
     m0, m1 = starts[6], starts[7]
-    gear_max = np.empty((6, n_j), dtype=np.float64)
-    for s in range(6):
-        s0, s1 = starts[s], starts[s + 1]
-        for j in range(n_j):
-            gear_max[s, j] = worth[s0:s1, j].max()
-
-    mini_best = np.empty((n_j, 3), dtype=np.float64)
-    mini_idx = np.empty((n_j, 3), dtype=np.int64)
+    # Charge each selectable item once, across every price vector and piece.
+    loss = np.empty_like(worth)
+    mini_best, mini_idx = np.empty((n_j, 3)), np.empty((n_j, 3), np.int64)
     for j in range(n_j):
+        for s in range(6):
+            a, b = starts[s], starts[s + 1]
+            best = worth[a:b, j].max()
+            for i in range(a, b):
+                loss[i, j] = best - worth[i, j]
         top = EMPTY_MINIS
         for i in range(m0, m1):
             top = rank_mini(top, worth[i, j], i)
         mini_best[j], mini_idx[j] = top
-    return worth, gear_max, mini_best, mini_idx
-
-
-@jit(nopython=True, cache=True)
-def _active_piece_items(starts, bounds, slacks):
-    worth, gear_max, mini_best, mini_idx = bounds
-    lim = slacks + 1.0e-7
-    n_j = lim.size
-    order = np.empty(worth.shape[0], dtype=np.int64)
-    compact = np.zeros_like(starts)
-    w = 0
-    for s in range(6):
-        for i in range(starts[s], starts[s + 1]):
-            for j in range(n_j):
-                if gear_max[s, j] - worth[i, j] > lim[j]:
-                    break
-            else:
-                order[w] = i
-                w += 1
-        if w == compact[s]:
-            return None
-        compact[s + 1] = w
-
-    mini_top3 = np.empty(n_j, dtype=np.float64)
-    for j in range(n_j):
-        mini_top3[j] = mini_best[j, 0] + mini_best[j, 1] + mini_best[j, 2]
-    for i in range(starts[6], starts[7]):
-        for j in range(n_j):
-            f1, f2, f3 = mini_best[j]
-            i1, i2 = mini_idx[j, 0], mini_idx[j, 1]
-            # Sum in descending worth order, as in the full piece ceiling.
-            v = worth[i, j]
-            best = (v + f2) + f3 if i == i1 else (f1 + v) + f3 if i == i2 else (f1 + f2) + v
-            if mini_top3[j] - best > lim[j]:
-                break
-        else:
-            order[w] = i
-            w += 1
-    if w - compact[6] < 3:
-        return None
-    compact[7] = w
-    return compact, order[:w], mini_top3
+        (a1, a2, a3), (i1, i2, i3) = top
+        for i in range(m0, m1):
+            # The best triple containing i has the first two minis plus i, unless i is already in the top three.
+            loss[i, j] = 0.0 if i == i1 or i == i2 or i == i3 else (a1 + a2 + a3) - (a1 + a2 + worth[i, j])
+    return worth, loss, mini_best, mini_idx
 
 
 @jit(nopython=True, cache=True)
@@ -110,20 +72,32 @@ def _suffix_ff(starts, gear, minis, min_ft, mini_first):
 def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, slacks, timing):
     """Compact a piece's eligible items and build suffix lookahead over them."""
     min_ft, mini_first = timing
-    active = _active_piece_items(starts, bounds, slacks)
-    if active is None:
-        return None
-    starts, order, mini_top3 = active
-    worth, gear_max, _, _ = bounds
-    n_j = worth.shape[1]
-    m0, m1 = starts[6], starts[7]
-    n_mini = m1 - m0
+    worth, loss, best, _ = bounds
+    n_j = len(slacks)
+    limit = slacks + 1.0e-7
+    order = np.empty(len(items), np.int64)
+    compact = np.zeros_like(starts)
+    w = 0
+    for s in range(7):
+        for i in range(starts[s], starts[s + 1]):
+            for j in range(n_j):
+                if loss[i, j] > limit[j]:
+                    break
+            else:
+                order[w] = i
+                w += 1
+        if w - compact[s] < (3 if s == 6 else 1):
+            return None
+        compact[s + 1] = w
+    starts, order = compact, order[:w]
+    m0 = starts[6]
+    n_mini = w - m0
     for s in range(6):
         s0, s1 = starts[s], starts[s + 1]
         slot = order[s0:s1]
         order[s0:s1] = slot[np.argsort(-worth[slot, primary_j])]
 
-    m_order = order[m0:m1]
+    m_order = order[m0:]
     for a in range(1, n_mini):
         cur = m_order[a]
         cw, cs, cid = worth[cur, primary_j], mini_sigs[orig_ids[cur]], orig_ids[cur]
@@ -138,26 +112,12 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
                 break
         m_order[b + 1] = cur
 
-    gear_short = np.empty((m0, n_j), dtype=np.float64)
-    gear_oid = np.empty(m0, dtype=np.int32)
-    gear_st = np.empty((m0, 5), dtype=np.int32)
-    for s in range(6):
-        for pos in range(starts[s], starts[s + 1]):
-            it = order[pos]
-            gear_oid[pos], gear_st[pos] = orig_ids[it], items[it, :5]
-            for j in range(n_j):
-                d_v = gear_max[s, j] - worth[it, j]
-                gear_short[pos, j] = d_v if d_v > 0.0 else 0.0
-
-    mini_w = np.empty((n_mini, n_j), dtype=np.float64)
-    mini_sig = np.empty(n_mini, dtype=np.int32)
-    mini_oid = np.empty(n_mini, dtype=np.int32)
-    mini_st = np.empty((n_mini, 5), dtype=np.int32)
-    for k in range(n_mini):
-        it = order[m0 + k]
-        mini_oid[k], mini_sig[k] = orig_ids[it], mini_sigs[orig_ids[it]]
-        mini_st[k], mini_w[k] = items[it, :5], worth[it]
-
+    gear, minis = order[:m0], order[m0:]
+    gear_oid, mini_oid = orig_ids[gear], orig_ids[minis]
+    gear_short, mini_w = loss[gear], worth[minis]
+    gear_st, mini_st = items[gear, :5].astype(np.int32), items[minis, :5].astype(np.int32)
+    mini_sig = mini_sigs[mini_oid]
+    mini_top3 = best[:, 0] + best[:, 1] + best[:, 2]
     suf1 = np.full((n_mini + 1, n_j), -1.0e18, dtype=np.float64)
     suf2 = np.full((n_mini + 1, n_j), -1.0e18, dtype=np.float64)
     for j in range(n_j):
@@ -202,9 +162,9 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
 
 
 @jit(inline="always")
-def _pen5(pos_prices, j, ov):
+def _pen5(pos_prices, j, ov, initial=0.0):
     return (
-        pos_prices[j, 0] * ov[0]
+        initial + pos_prices[j, 0] * ov[0]
         + pos_prices[j, 1] * ov[1]
         + pos_prices[j, 2] * ov[2]
         + pos_prices[j, 3] * ov[3]
@@ -251,57 +211,30 @@ def _timing_ok(stats, grid):
 
 
 @jit(inline="always")
-def _subbox_ok(f_st, leaf_sh, pos_prices, primary, sub_lim, sub_cp, sub_mn, sub_pmn, hard_ftff):
-    n_sub, n_j = sub_lim.shape[0], leaf_sh.shape[0]
-    if n_sub == 0:
-        return True
-    f0, f1, f2, f3, f4 = f_st[0], f_st[1], f_st[2], f_st[3], f_st[4]
-    pp0, pp1, pp2, pp3, pp4 = (
-        pos_prices[primary, 0], pos_prices[primary, 1], pos_prices[primary, 2],
-        pos_prices[primary, 3], pos_prices[primary, 4],
-    )
-    leaf_p = leaf_sh[primary]
-    for sb in range(n_sub):
-        if f3 < sub_pmn[sb, 0] or f4 < sub_pmn[sb, 1]:
+def _subbox_ok(stats, loss, prices, primary, limits, bounds, hard_ftff):
+    caps, minima, floors = bounds
+    for sb in range(len(limits)):
+        if stats[3] < floors[sb, 0] or stats[4] < floors[sb, 1]:
             continue
-        if (sub_cp[sb, 1] < MAX_STAT and f1 > sub_cp[sb, 1]) or (sub_cp[sb, 2] < MAX_STAT and f2 > sub_cp[sb, 2]):
+        cap = caps[sb]
+        if (cap[1] < MAX_STAT and stats[1] > cap[1]) or (cap[2] < MAX_STAT and stats[2] > cap[2]):
             continue
-        if hard_ftff and ((sub_cp[sb, 3] < MAX_STAT and f3 > sub_cp[sb, 3]) or (sub_cp[sb, 4] < MAX_STAT and f4 > sub_cp[sb, 4])):
+        if hard_ftff and ((cap[3] < MAX_STAT and stats[3] > cap[3]) or (cap[4] < MAX_STAT and stats[4] > cap[4])):
             continue
         need = 0
-        if f1 < sub_mn[sb, 0]:
-            need += (sub_mn[sb, 0] - f1 + STAT_GEM_GAIN_NORMAL - 1) // STAT_GEM_GAIN_NORMAL
-        if f2 < sub_mn[sb, 1]:
-            need += (sub_mn[sb, 1] - f2 + STAT_GEM_GAIN_FEVER - 1) // STAT_GEM_GAIN_FEVER
-        if f3 < sub_mn[sb, 2]:
-            need += (sub_mn[sb, 2] - f3 + STAT_GEM_GAIN_FEVER - 1) // STAT_GEM_GAIN_FEVER
-        if f4 < sub_mn[sb, 3]:
-            need += (sub_mn[sb, 3] - f4 + STAT_GEM_GAIN_FEVER - 1) // STAT_GEM_GAIN_FEVER
+        for d in range(1, 5):
+            gain = STAT_GEM_GAIN_NORMAL if d == 1 else STAT_GEM_GAIN_FEVER
+            need += (max(0, minima[sb, d - 1] - stats[d]) + gain - 1) // gain
         if need > GEM_BUDGET:
             continue
-        o0 = float(f0 - sub_cp[sb, 0]) if f0 > sub_cp[sb, 0] else 0.0
-        o1 = float(f1 - sub_cp[sb, 1]) if f1 > sub_cp[sb, 1] else 0.0
-        o2 = float(f2 - sub_cp[sb, 2]) if f2 > sub_cp[sb, 2] else 0.0
-        o3 = float(f3 - sub_cp[sb, 3]) if f3 > sub_cp[sb, 3] else 0.0
-        o4 = float(f4 - sub_cp[sb, 4]) if f4 > sub_cp[sb, 4] else 0.0
-        if leaf_p + pp0 * o0 + pp1 * o1 + pp2 * o2 + pp3 * o3 + pp4 * o4 > sub_lim[sb, primary]:
+        excess = (max(0., stats[0]-cap[0]), max(0., stats[1]-cap[1]), max(0., stats[2]-cap[2]),
+                  max(0., stats[3]-cap[3]), max(0., stats[4]-cap[4]))
+        if _pen5(prices, primary, excess, loss[primary]) > limits[sb, primary]:
             continue
-        ok = True
-        for j in range(n_j):
-            if j == primary:
-                continue
-            if (
-                leaf_sh[j]
-                + pos_prices[j, 0] * o0
-                + pos_prices[j, 1] * o1
-                + pos_prices[j, 2] * o2
-                + pos_prices[j, 3] * o3
-                + pos_prices[j, 4] * o4
-                > sub_lim[sb, j]
-            ):
-                ok = False
+        for j in range(len(loss)):
+            if j != primary and _pen5(prices, j, excess, loss[j]) > limits[sb, j]:
                 break
-        if ok:
+        else:
             return True
     return False
 
@@ -329,7 +262,7 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
     """Visit minis once per FG piece, before the six gear slots. Base retains gear-first order."""
     gear_short, gear_oid, mini_w, mini_top3, suf1, suf2, mini_sig, mini_oid = tables
     gear_st, mini_st, suf_min, suffix_ff, msuf1, msuf2 = stat_tables
-    prices, slacks, caps, pre, primary, is_fg, timing = piece_ctx
+    prices, slacks, caps, pre, primary, is_fg, timing, gate = piece_ctx
     sub_sl, sub_cp, sub_mn, sub_pmn = sub_ctx
     cursor, pos, chosen, used, stats = state
     depth = cursor[0]
@@ -385,6 +318,13 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
             continue
         if stats[nd, 4] + suffix_ff[nd, min(suffix_ff.shape[1] - 1, need)] < pre[1]:
             continue
+        if gate[0].size and nd >= 3:
+            loss = (
+                mini_top3[0] - mini_w[i0, 0] - mini_w[i1, 0] - mini_w[i2, 0]
+                if is_mini else used[depth, 0] + gear_short[at, 0]
+            )
+            if not possible(gate, nd - 3, stats[nd], loss, prices[0, 0]):
+                continue
         # Mini losses are relative to the best whole triple, never added to a partial triple loss.
         for j in range(len(lim)):
             if is_mini:
@@ -414,7 +354,7 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
         live = not timing.size or _timing_ok(stats[9], timing)
         if not live and not probe_left.size:
             continue
-        if not _subbox_ok(stats[9], used[9], prices, primary, sub_lim, sub_cp, sub_mn, sub_pmn, is_fg):
+        if not _subbox_ok(stats[9], used[9], prices, primary, sub_lim, (sub_cp, sub_mn, sub_pmn), is_fg):
             continue
         # Charge a probe for each raw candidate. A selective filter must not turn a probe into a full search.
         if probe_left.size:
@@ -435,20 +375,16 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
     return written, True
 
 
-# --- 2. Shared Helpers: Cutting Planes, Region Splitting, Capless Streaming ----------------------------------
-
-
 # Only one future per walk. The reader never mutates the DFS state or the other buffer.
 _prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dfs")
 
 
 def _walk_pieces(
-    space: tuple, identities: tuple[np.ndarray, np.ndarray], tot_prices: np.ndarray,
-    vor_pieces: tuple, is_fg: bool, chunk_size: int, on_chunk: Callable[[np.ndarray], float] | None = None,
-    *, raw_limit: int | None = None,
+    pieces: tuple, chunk_size: int, on_chunk: Callable[[np.ndarray], float] | None = None,
+    *, raw_limit: int | None = None, gate: tuple = EMPTY,
 ) -> tuple[np.ndarray, bool]:
     """Return unconsumed rows and whether the search finished. A consumer drains every completed chunk."""
-    orig_ids, mini_sig = identities
+    space, (orig_ids, mini_sig), tot_prices, vor_pieces, is_fg = pieces
     written = 0
     v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = vor_pieces
     items6, starts, _gems6, fixed6 = space
@@ -483,7 +419,7 @@ def _walk_pieces(
         def advance(out, slacks, sub_slacks):
             return _dfs_piece_chunk(
                 compact, tables, stat_tables,
-                (pos_prices, slacks, v_cp[m], v_pmn[m], m, is_fg, timing),
+                (pos_prices, slacks, v_cp[m], v_pmn[m], m, is_fg, timing, gate),
                 (sub_slacks, m_bcp, m_bmn, m_bpm), state, out, probe_left,
             )
 

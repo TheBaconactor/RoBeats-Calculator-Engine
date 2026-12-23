@@ -1255,12 +1255,12 @@ def test_piece_resume_one_row_matches_exhaustive_signed_stats(is_fg):
         return 0.0
 
     args = space, (ids, ids), prices, pieces, is_fg
-    prefix, complete = _walk_pieces(*args, 1)
+    prefix, complete = _walk_pieces(args, 1)
     assert not complete and len(prefix) == 1
-    full, complete = _walk_pieces(*args, len(expected))
+    full, complete = _walk_pieces(args, len(expected))
     assert complete
     np.testing.assert_array_equal(prefix, full[:1])
-    remaining, complete = _walk_pieces(*args, 1, collect)
+    remaining, complete = _walk_pieces(args, 1, collect)
     assert complete and remaining.shape == (0, 9)
     assert len(expected) > 1
     assert sorted(rows) == sorted(expected)
@@ -1297,7 +1297,7 @@ def test_wide_fg_seed_leaves_proof_bounds_intact_on_overflow(monkeypatch):
     monkeypatch.setattr("gear_optimizer.solver.exact_regions._FG_SEED_CHUNK", 1)
     assert len(_fg_dual_seed_chunk(dual, prices, bounds)) == 0
     args = dual.space, (dual.orig_ids, dual.mini_sig), prices, bounds, True
-    rows, done = _walk_pieces(*args, 4)
+    rows, done = _walk_pieces(args, 4)
     assert done
     np.testing.assert_array_equal(rows[:, 0], [0, 1, 2, 3])
 
@@ -1389,9 +1389,9 @@ def test_fg_probe_charges_timing_rejects_but_stream_still_finds_late_winner():
     scan.subboxes[4][0, :2] = [4, 4]
     args = dual.space, (dual.orig_ids, dual.mini_sig), prices, _pincer_pieces(scan), True
     # The first two raw rows cannot reach (4, 4) by adding multiples of three.
-    prefix, done = _walk_pieces(*args, 2, raw_limit=2)
+    prefix, done = _walk_pieces(args, 2, raw_limit=2)
     assert not done and len(prefix) == 0
-    band, complete = _walk_pieces(*args, 2)
+    band, complete = _walk_pieces(args, 2)
     assert complete and band[:, 0].tolist() == [3]
     winners = []
 
@@ -1399,7 +1399,7 @@ def test_fg_probe_charges_timing_rejects_but_stream_still_finds_late_winner():
         winners.extend(rows[:, 0].tolist())
         return 0.0
 
-    _walk_pieces(*args, 1, collect)
+    _walk_pieces(args, 1, collect)
     assert winners == [3]
 
 

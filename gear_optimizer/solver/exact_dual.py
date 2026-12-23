@@ -26,6 +26,7 @@ from gear_optimizer.rules import (
 )
 
 from .base_stats import color_weights
+from .gem_search import _surface_shape
 from .lagrangian_dual import (
     _BOUND_EPS,
     add_gems,
@@ -49,103 +50,59 @@ _STAT_GAINS = (STAT_GEM_GAIN_NORMAL,) * 2 + (STAT_GEM_GAIN_FEVER,) * 3
 
 
 @jit()
-def _build_cells_csr(n_u, counts, tri_u, tri_ft, tri_ff, n_tri):
-    cstart = np.empty(n_u + 1, dtype=np.int32)
-    cur = 0
-    for i in range(n_u):
-        cstart[i] = cur
-        cur += counts[i]
-    cstart[n_u] = cur
-    wpos = cstart[:-1].copy()
-    cft = np.empty(n_tri, dtype=np.int32)
-    cff = np.empty(n_tri, dtype=np.int32)
-    for k in range(n_tri):
-        u = tri_u[k]
-        p = wpos[u]
-        cft[p], cff[p] = tri_ft[k], tri_ff[k]
-        wpos[u] = p + 1
-    return cstart, cft, cff
-
-
-@jit(nopython=True, cache=True)
-def _grow_tri(tri_u, tri_ft, tri_ff, n_tri):
-    cap = tri_u.shape[0] * 2
-    nu = np.empty(cap, dtype=np.int32)
-    nft = np.empty(cap, dtype=np.int32)
-    nff = np.empty(cap, dtype=np.int32)
-    nu[:n_tri], nft[:n_tri], nff[:n_tri] = tri_u[:n_tri], tri_ft[:n_tri], tri_ff[:n_tri]
-    return nu, nft, nff
-
-
-@jit(nopython=True, cache=True)
-def _hash_base_shapes(body_fever, body_normal, head_coeffs):
-    used = body_fever.shape[0]
-    cap = 1
-    while cap < used * 4 + 16:
-        cap <<= 1
-    mask = cap - 1
-    ht_key = np.full((cap, 5), -1, dtype=np.int64)
-    ht_val = np.empty(cap, dtype=np.int32)
-    pool_to_u = np.full(used, -1, dtype=np.int32)
-    shapes = np.empty((used, 4), dtype=np.float64)
-    n_u = 0
-    for p in range(used):
-        bf = np.int64(body_fever[p])
-        c0, c1 = np.int64(head_coeffs[p, 0]), np.int64(head_coeffs[p, 1])
-        c2, c3 = np.int64(head_coeffs[p, 2]), np.int64(head_coeffs[p, 3])
-        h = (bf * 1000003 ^ c0 * 9176 ^ c1 * 2654435761 ^ c2 * 40503 ^ c3 * 12289) & mask
-        while ht_key[h, 0] != -1:
-            if ht_key[h, 0] == bf and ht_key[h, 1] == c0 and ht_key[h, 2] == c1 and ht_key[h, 3] == c2 and ht_key[h, 4] == c3:
-                pool_to_u[p] = ht_val[h]
+def _base_pool(body_fever, body_normal, heads):
+    """Index each first occurrence once, keeping stable surface order for equal slopes."""
+    ids = np.empty(len(heads), np.int32)
+    shapes = np.empty((len(heads), 4))
+    capacity = 1
+    while capacity < 4 * len(heads):
+        capacity *= 2
+    first = np.full(capacity, -1, np.int32)
+    u = 0
+    for i in range(len(heads)):
+        a, b, c, d = heads[i]
+        bucket = hash((body_fever[i], a, b, c, d)) & (capacity - 1)
+        while first[bucket] != -1:
+            k = first[bucket]
+            if (body_fever[k] == body_fever[i] and heads[k, 0] == a and heads[k, 1] == b
+                    and heads[k, 2] == c and heads[k, 3] == d):
+                ids[i] = ids[k]
                 break
-            h = (h + 1) & mask
+            bucket = (bucket + 1) & (capacity - 1)
         else:
-            ht_key[h, 0], ht_key[h, 1], ht_key[h, 2], ht_key[h, 3], ht_key[h, 4] = bf, c0, c1, c2, c3
-            ht_val[h] = n_u
-            pool_to_u[p] = n_u
-            rf, rn = c3 * 0.01, c2 * 0.01
-            shapes[n_u, 0], shapes[n_u, 1] = float(bf) + rf, float(body_normal[p]) + rn
-            shapes[n_u, 2], shapes[n_u, 3] = float(c1) - rf, float(c0) - rn
-            n_u += 1
-    return pool_to_u, shapes[:n_u]
+            first[bucket], ids[i] = i, u
+            shapes[u] = _surface_shape(body_fever[i], body_normal[i], a, b, c, d)
+            u += 1
+    return ids, shapes[:u]
 
 
 @jit(nopython=True, cache=True)
 def _extract_base_surfaces(grid_offset, grid_count, pool_arrays, ftff_box):
     """Deduplicate reachable Base surfaces and keep only non-dominated lower-left Pareto (ft, ff) cells."""
-    body_fever, body_normal, head_coeffs = pool_arrays
     min_ft, max_ft, min_ff, max_ff = ftff_box
-    pool_to_u, shapes = _hash_base_shapes(body_fever, body_normal, head_coeffs)
+    pool_to_u, shapes = _base_pool(*pool_arrays)
     n_u = shapes.shape[0]
-    side = MAX_STAT + 1
-    pref_a = np.full((side, side), -1.0, dtype=np.float64)
-    pref_ba = np.full((side, side), -1.0, dtype=np.float64)
-    pref_bf = np.full((side, side), -1.0, dtype=np.float64)
-    min_ff_seen = np.full(n_u, 1 << 30, dtype=np.int32)
-    counts = np.zeros(n_u, dtype=np.int32)
-    tri_u = np.empty(4096, dtype=np.int32)
-    tri_ft = np.empty(4096, dtype=np.int32)
-    tri_ff = np.empty(4096, dtype=np.int32)
-    n_tri = 0
+    # Only the previous FT row and the preceding FF column can extend this prefix.
+    prefix = np.full((3, MAX_STAT + 1), -1.0)
+    min_ff_seen = np.full(n_u, MAX_STAT + 1, np.int32)
+    counts = np.zeros(n_u, np.int32)
+    cells = []
 
     for ft in range(min_ft, max_ft + 1):
+        c_max_a = c_bf = c_ba = -1.0
         for ff in range(min_ff, max_ff + 1):
-            pa = ba = bf_v = -1.0
-            if ft > min_ft:
-                pa, ba, bf_v = pref_a[ft - 1, ff], pref_ba[ft - 1, ff], pref_bf[ft - 1, ff]
-            if ff > min_ff:
-                pa = max(pa, pref_a[ft, ff - 1])
-                if pref_bf[ft, ff - 1] > bf_v or (pref_bf[ft, ff - 1] == bf_v and pref_ba[ft, ff - 1] > ba):
-                    ba, bf_v = pref_ba[ft, ff - 1], pref_bf[ft, ff - 1]
+            pa = max(prefix[0, ff], c_max_a)
+            bf_v, ba = prefix[1, ff], prefix[2, ff]
+            if (c_bf, c_ba) > (bf_v, ba):
+                bf_v, ba = c_bf, c_ba
             off, cnt = grid_offset[ft, ff], grid_count[ft, ff]
             c_max_a, c_ba, c_bf = pa, ba, bf_v
             for k in range(off, off + cnt):
                 u = pool_to_u[k]
                 au, fu = shapes[u, 0], shapes[u, 2]
-                if au > c_max_a:
-                    c_max_a = au
-                if fu > c_bf or (fu == c_bf and au > c_ba):
-                    c_ba, c_bf = au, fu
+                c_max_a = max(c_max_a, au)
+                if (fu, au) > (c_bf, c_ba):
+                    c_bf, c_ba = fu, au
             for k in range(off, off + cnt):
                 u = pool_to_u[k]
                 if ff >= min_ff_seen[u]:
@@ -155,27 +112,31 @@ def _extract_base_surfaces(grid_offset, grid_count, pool_arrays, ftff_box):
                     continue
                 min_ff_seen[u] = ff
                 counts[u] += 1
-                if n_tri == tri_u.shape[0]:
-                    tri_u, tri_ft, tri_ff = _grow_tri(tri_u, tri_ft, tri_ff, n_tri)
-                tri_u[n_tri], tri_ft[n_tri], tri_ff[n_tri] = u, ft, ff
-                n_tri += 1
-            pref_a[ft, ff], pref_ba[ft, ff], pref_bf[ft, ff] = c_max_a, c_ba, c_bf
+                cells.append((u, ft, ff))
+            prefix[0, ff], prefix[1, ff], prefix[2, ff] = c_max_a, c_bf, c_ba
 
-    active_u = np.flatnonzero(counts > 0).astype(np.int32)
-    order = np.argsort(-shapes[active_u, 0])
-    n_active = active_u.shape[0]
-    u_remap = np.full(n_u, -1, dtype=np.int32)
-    active_shapes = np.empty((n_active, 4), dtype=np.float64)
-    active_counts = np.empty(n_active, dtype=np.int32)
-    for idx in range(n_active):
-        u = active_u[order[idx]]
-        u_remap[u] = idx
-        active_shapes[idx] = shapes[u]
-        active_counts[idx] = counts[u]
-    for idx in range(n_tri):
-        tri_u[idx] = u_remap[tri_u[idx]]
-    cstart, cft, cff = _build_cells_csr(n_active, active_counts, tri_u, tri_ft, tri_ff, n_tri)
-    return active_shapes, cstart, cft, cff
+    active = np.flatnonzero(counts)
+    order = active[np.argsort(-shapes[active, 0])]
+    starts = np.zeros(len(order) + 1, np.int32)
+    cursor = np.empty(n_u, np.int32)
+    for i, u in enumerate(order):
+        cursor[u] = starts[i]
+        starts[i + 1] = starts[i] + counts[u]
+    ft_out, ff_out = np.empty(len(cells), np.int32), np.empty(len(cells), np.int32)
+    for u, ft, ff in cells:
+        ft_out[cursor[u]], ff_out[cursor[u]] = ft, ff
+        cursor[u] += 1
+    return shapes[order], starts, ft_out, ff_out
+
+
+def stat_bounds(space):
+    """Pre-PP and reachable axis bounds for a full or region-restricted pool."""
+    items, starts, _, fixed = space
+    gear = items[:starts[6], :5]
+    minis = np.sort(items[starts[6]:, :5], axis=0)
+    lo = fixed[:5] + np.minimum.reduceat(gear, starts[:6]).sum(axis=0) + minis[:3].sum(axis=0)
+    hi = fixed[:5] + np.maximum.reduceat(gear, starts[:6]).sum(axis=0) + minis[-3:].sum(axis=0)
+    return lo.clip(0, MAX_STAT), (hi + GEM_BUDGET * np.asarray(_STAT_GAINS)).clip(0, MAX_STAT), int(hi[0])
 
 
 def _build_priced_space_arrays(
@@ -216,19 +177,8 @@ def _build_priced_space_arrays(
         gain = ELEMENT_GEM_GAIN if kind == "ov" else STAT_GEM_ELEMENT_GAIN
         gems6[d, 5] = gain * (2 * cf[f"is_p_{kind}"] + cf[f"is_s_{kind}"])
 
-    gear = items6[:starts_arr[6], :5]
-    minis = np.sort(items6[starts_arr[6]:, :5], axis=0)
-    min_s = fixed6[:5] + np.minimum.reduceat(gear, starts_arr[:6]).sum(axis=0) + minis[:3].sum(axis=0)
-    max_s = fixed6[:5] + np.maximum.reduceat(gear, starts_arr[:6]).sum(axis=0) + minis[-3:].sum(axis=0)
-    max_pre_pp = int(max_s[0])
-    gains_arr = np.asarray(_STAT_GAINS, dtype=np.int64)
-    return (
-        (items6, starts_arr, gems6, fixed6),
-        orig_ids,
-        np.clip(min_s, 0, MAX_STAT),
-        np.clip(max_s + GEM_BUDGET * gains_arr, 0, MAX_STAT),
-        max_pre_pp,
-    )
+    space = items6, starts_arr, gems6, fixed6
+    return space, orig_ids, *stat_bounds(space)
 
 
 def _build_priced_space(inputs: SearchInputs):
@@ -529,45 +479,22 @@ def _tighten_box_2d(vr_max, prices, max_shape, multipliers, box4, num_floor):
 
 @jit(nopython=True, cache=True)
 def _fg_dual_ceiling_jit(sh_e, u_mm, box4, lams_nn, ve_nn, combo, fever):
-    """Fast scale-invariant upper bound on FG #1 in the filtered FG space (immune to eliminated custom-item outliers)."""
-    n_u = sh_e.shape[0]
-    n_j = lams_nn.shape[0]
+    """Sample dual bounds on a 5 by 5 grid to set the initial search floor."""
     min_cm, max_cm, min_fm, max_fm = box4
-    if n_u == 0 or n_j == 0 or min_cm > max_cm or min_fm > max_fm:
-        return 0.0
-    cm_pts = np.empty(5, dtype=np.int32)
-    fm_pts = np.empty(5, dtype=np.int32)
-    for k in range(5):
-        cm_pts[k] = min_cm + ((max_cm - min_cm) * k) // 4
-        fm_pts[k] = min_fm + ((max_fm - min_fm) * k) // 4
     best = 0.0
-    for u in range(n_u):
-        a, e, f, g = sh_e[u, 0], sh_e[u, 1], sh_e[u, 2], sh_e[u, 3]
-        ft_f, ff_f = float(u_mm[u, 0]), float(u_mm[u, 2])
-        for ci in range(5):
-            if ci > 0 and cm_pts[ci] == cm_pts[ci - 1]:
-                continue
-            cm = cm_pts[ci]
-            c = combo[cm]
-            al, be = a * c + f, e * c + g
-            for fi in range(5):
-                if fi > 0 and fm_pts[fi] == fm_pts[fi - 1]:
-                    continue
-                fm = fm_pts[fi]
-                b_u = 1.0e30
-                for j in range(n_j):
-                    bv = (
-                        ve_nn[j]
-                        - lams_nn[j, 1] * cm
-                        - lams_nn[j, 2] * fm
-                        - lams_nn[j, 3] * ft_f
-                        - lams_nn[j, 4] * ff_f
-                    )
-                    if bv < b_u:
-                        b_u = bv
-                sc = b_u * (al * fever[fm] + be)
-                if sc > best:
-                    best = sc
+    for u in range(len(sh_e)):
+        a, e, f, g = sh_e[u]
+        ft, ff = u_mm[u, 0], u_mm[u, 2]
+        for i in range(5):
+            cm = min_cm + (max_cm - min_cm) * i // 4
+            al, be = a * combo[cm] + f, e * combo[cm] + g
+            for k in range(5):
+                fm = min_fm + (max_fm - min_fm) * k // 4
+                bound = 1.0e30
+                for j in range(len(ve_nn)):
+                    p = lams_nn[j]
+                    bound = min(bound, ve_nn[j] - p[1]*cm - p[2]*fm - p[3]*ft - p[4]*ff)
+                best = max(best, bound * (al * fever[fm] + be))
     return best
 
 

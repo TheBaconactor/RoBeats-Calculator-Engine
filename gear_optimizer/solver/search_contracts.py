@@ -67,10 +67,6 @@ class PincerScanResult:
     alive: np.ndarray | None
     subboxes: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
 
-    @property
-    def cut_inputs(self):
-        return self.slacks, self.witnesses, self.pre, self.caps
-
 
 @dataclass(frozen=True, slots=True)
 class FgExtractRequest:
