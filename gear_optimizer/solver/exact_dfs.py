@@ -124,10 +124,7 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
         b1 = b2 = -1.0e18
         for k in range(n_mini - 1, -1, -1):
             v = mini_w[k, j]
-            if v > b1:
-                b2, b1 = b1, v
-            elif v > b2:
-                b2 = v
+            b1, b2 = max(b1, v), max(b2, min(b1, v))
             suf1[k, j], suf2[k, j] = b1, b1 + b2
 
     suf_min = np.zeros((7, 5), dtype=np.int32)
@@ -138,12 +135,8 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
         a = b = c = 1 << 30
         for k in range(n_mini - 1, -1, -1):
             v = mini_st[k, d]
-            if v < a:
-                c, b, a = b, a, v
-            elif v < b:
-                c, b = b, v
-            elif v < c:
-                c = v
+            a, v = min(a, v), max(a, v)
+            b, c = min(b, v), min(c, max(b, v))
             msuf1[k, d], msuf2[k, d] = a, a + b
         if not mini_first:
             suf_min[6, d] = a + b + c
@@ -239,21 +232,10 @@ def _subbox_ok(stats, loss, prices, primary, limits, bounds, hard_ftff):
     return False
 
 
-def _init_dfs_state(fixed5: np.ndarray, n_j: int) -> tuple:
-    stats = np.zeros((10, 5), dtype=np.int32)
-    stats[0] = fixed5
-    return (
-        np.zeros(1, dtype=np.int64), np.zeros(9, dtype=np.int64), np.zeros(9, dtype=np.int64),
-        np.zeros((10, n_j), dtype=np.float64), stats,
-    )
-
-
 @jit(inline="always")
 def _sorted_minis(a, b, c):
-    if b < a:
-        a, b = b, a
-    if c < b:
-        b, c = c, b
+    a, b = min(a, b), max(a, b)
+    b, c = min(b, c), max(b, c)
     return min(a, b), max(a, b), c
 
 
@@ -388,23 +370,34 @@ def _walk_pieces(
     written = 0
     v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = vor_pieces
     items6, starts, _gems6, fixed6 = space
-    fixed5 = fixed6[:5].astype(np.int32)
     buf = np.empty((chunk_size, 9), dtype=np.int32)
     probe_left = np.array([raw_limit] if raw_limit is not None else [], dtype=np.int64)
     spare = None
     slack_drop = 0.0
+    order = list(range(len(v_sl)))
+    if gate[0].size:
+        # The projection bounds the whole region. Walk its outer envelope once,
+        # then require every price and stat constraint of one original subbox.
+        live = np.flatnonzero(np.diag(v_sl) > -1e17)
+        if not live.size:
+            return buf[:0], True
+        bins = live[:, None] * _SUB_BINS + np.arange(_SUB_BINS)
+        active = bins[b_sl[bins, live[:, None]] > -1e17]
+        v_sl = v_sl[live].max(axis=0, keepdims=True)
+        v_cp = v_cp[live].max(axis=0, keepdims=True)
+        v_pmn = v_pmn[live].min(axis=0, keepdims=True)
+        order = [0]
+    elif is_fg and on_chunk is not None:
+        order.append(order.pop(int(np.argmax(np.diag(v_sl)))))
     bounds = None
     pos_prices = np.ascontiguousarray(np.maximum(tot_prices, 0.0), dtype=np.float64)
-    order = list(range(len(v_sl)))
-    if is_fg and on_chunk is not None:
-        # Give unexplored pieces a chance to tighten the floor before revisiting the largest gap.
-        order.append(order.pop(int(np.argmax(np.diag(v_sl)))))
     for m in order:
-        if v_sl[m, m] - slack_drop <= -1.0e17:
-            continue
-        b0, b1 = m * _SUB_BINS, (m + 1) * _SUB_BINS
-        act_b = np.flatnonzero(b_sl[b0:b1, m] > -1.0e17)
-        if act_b.size == 0:
+        if not gate[0].size:
+            if v_sl[m, m] - slack_drop <= -1e17:
+                continue
+            start = m * _SUB_BINS
+            active = start + np.flatnonzero(b_sl[start : start + _SUB_BINS, m] > -1e17)
+        if not active.size:
             continue
         if bounds is None:
             bounds = _piece_bounds(items6, starts, tot_prices)
@@ -413,23 +406,24 @@ def _walk_pieces(
         if prepared is None:
             continue
         compact, tables, stat_tables = prepared
-        state = _init_dfs_state(fixed5, tot_prices.shape[0])
-        m_bsl = b_sl[b0 + act_b] - slack_drop
-        m_bcp, m_bmn, m_bpm = b_cp[b0 + act_b], b_mn[b0 + act_b], b_pmn[b0 + act_b]
+        stats = np.zeros((10, 5), np.int32)
+        stats[0] = fixed6[:5]
+        state = (np.zeros(1, np.int64), np.zeros(9, np.int64), np.zeros(9, np.int64),
+                 np.zeros((10, len(tot_prices))), stats)
+        m_bsl = b_sl[active] - slack_drop
+        sub = b_cp[active], b_mn[active], b_pmn[active]
+
         def advance(out, slacks, sub_slacks):
             return _dfs_piece_chunk(
                 compact, tables, stat_tables,
                 (pos_prices, slacks, v_cp[m], v_pmn[m], m, is_fg, timing, gate),
-                (sub_slacks, m_bcp, m_bmn, m_bpm), state, out, probe_left,
+                (sub_slacks, *sub), state, out, probe_left,
             )
 
         pending = None
         while True:
-            if pending is None:
-                w, done = advance(buf[written:], m_sl, m_bsl)
-            else:
-                w, done = pending.result()
-                pending = None
+            w, done = advance(buf[written:], m_sl, m_bsl) if pending is None else pending.result()
+            pending = None
             written += w
             if on_chunk is None:
                 if done:

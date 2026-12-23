@@ -1,4 +1,4 @@
-"""Project FG eligibility onto three pairs of pre-gem stats and a power interval.
+"""Project FG eligibility onto four pairs of pre-gem stats and a power interval.
 
 A legal Base witness only gives a necessary condition. Surviving loadouts still
 go through exact scoring with their original gear identities and tie order.
@@ -16,7 +16,7 @@ L = MAX_STAT + 1
 @jit(nopython=True, cache=True)
 def _base_shapes(base):
     offsets, counts, bf, bn, heads = base
-    shapes = np.zeros((MAX_STAT + 1, MAX_STAT + 1, 4))
+    shapes = np.zeros((L, L, 4))
     for t in range(MAX_STAT):
         for f in range(MAX_STAT):
             if counts[t, f]:
@@ -75,7 +75,7 @@ def _witness(shapes, curves, prices, key, power, pts):
     return y0, t0, f0
 
 
-EMPTY = (np.empty((0, 0, 0, 3)), np.empty((0, 0, 0, 0, 0, 0)), np.empty((0, 0, 0, 0, 0, 0)), np.empty(0), 0.0)
+EMPTY = (np.empty((0,) * 4), np.empty((0,) * 6), np.empty((0,) * 6), np.empty(0), 0.0)
 
 
 @jit(nopython=True, cache=True)
@@ -120,7 +120,7 @@ def inverse(shapes, cells, base, curves, rule, price):
     eff, great = shapes
     cm, fm = curves
     floor, margin, cost, ceiling = rule
-    need = np.full((3, L, L), 1e18)
+    need = np.full((4, L, L), 1e18)
     power = ceiling
     for u in range(len(cells)):
         t, f, _, _, x0, y0, x1, y1 = cells[u]
@@ -134,6 +134,8 @@ def inverse(shapes, cells, base, curves, rule, price):
     for u in range(len(cells)):
         t, f, mint, minf, x0, y0, x1, y1 = cells[u]
         bs = base[t, f]
+        # Both timing coordinates must reach the same cell, even if no Base witness fits.
+        threshold_tf = 1e18
         for x in range(x0, x1 + 1):
             for y in range(y0, y1 + 1):
                 phi = _shape_value(eff[u], cm[x], fm[y]) * 1.00002
@@ -154,6 +156,7 @@ def inverse(shapes, cells, base, curves, rule, price):
                             break
                     if hi < lo:
                         break
+                    threshold_tf = min(threshold_tf, spend + lo)
                     witness = table[c, t % 3, f % 3, y % 3]
                     ct, cf, cy = t, f, y
                     for i in range(2):
@@ -207,6 +210,9 @@ def inverse(shapes, cells, base, curves, rule, price):
                         if pre <= witness[1, 1]:
                             threshold = max(threshold, esc1)
                         need[1, c, pre] = min(need[1, c, pre], spend + threshold)
+        for i in range(t, mint - 1, -3):
+            for j in range(f, minf - 1, -3):
+                need[3, i, j] = min(need[3, i, j], threshold_tf)
     return need, table, spans
 
 
@@ -215,6 +221,8 @@ def possible(gate, depth, stats, loss, pp_price):
     limits, options, spans, points, intercept = gate
     pp, c, y, t, f = stats
     if max(c, y, t, f) > MAX_STAT:
+        return False
+    if loss > limits[depth, t, f, 3] + 1e-6:
         return False
     if loss > max(limits[depth, c, y, 0], limits[depth, c, t, 1], limits[depth, c, f, 2]) + 1e-6:
         return False
@@ -235,8 +243,8 @@ def possible(gate, depth, stats, loss, pp_price):
 
 
 @jit(nopython=True, cache=True)
-def propagate(need, items, starts, w, axis, top):
-    """Maximum prefix loss admitting some completion, indexed by (slot, CM, axis)."""
+def propagate(need, items, starts, w, axes, top):
+    """Maximum prefix loss admitting some completion, indexed by slot and two pre-gem stats."""
     dp = np.full((7, L, L), -1e18)
     dp[6] = top - need
     live_c, live_q = np.nonzero(need < 1e18)
@@ -247,7 +255,7 @@ def propagate(need, items, starts, w, axis, top):
         # Equivalent moves share a successor. Keep the smallest loss in this relaxation only.
         moves = {}
         for i in range(starts[s], starts[s + 1]):
-            key = (items[i, 1], items[i, axis])
+            key = (items[i, axes[0]], items[i, axes[1]])
             if key not in moves or w[i] > moves[key]:
                 moves[key] = w[i]
         best = w[starts[s] : starts[s + 1]].max()
@@ -281,10 +289,8 @@ def build(region, dual, p, curves, tk):
     if cost < 0 or np.max(pp[2:] - pp[:-2], initial=0) > gems[5, 5] - gems[0, 5]:
         return EMPTY
     base = (
-        p.grid_frontier_offset[0],
-        p.grid_frontier_count[0],
-        p.grid_frontier_body_fever_pool[0],
-        p.grid_frontier_body_normal_pool[0],
+        p.grid_frontier_offset[0], p.grid_frontier_count[0],
+        p.grid_frontier_body_fever_pool[0], p.grid_frontier_body_normal_pool[0],
         p.grid_frontier_head_coeffs_pool[0],
     )
     if not np.all(base[1][mm[:, 0], mm[:, 2]]):
@@ -296,12 +302,10 @@ def build(region, dual, p, curves, tk):
     top = priced_items(dual.space, price) + GEM_BUDGET * gain + conjugate
     w = items[:, 5] + items[:, :5] @ price
     need, opts, spans = inverse(
-        (eff, great),
-        grid,
-        _base_shapes(base),
+        (eff, great), grid, _base_shapes(base),
         (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"]),
-        (tk, float(margin), float(cost), float(top)),
-        price,
+        (tk, float(margin), float(cost), float(top)), price,
     )
-    limits = np.stack([propagate(need[d], items, starts, w, a, top) for d, a in enumerate((2, 3, 4))], axis=-1)
+    pairs = ((1, 2), (1, 3), (1, 4), (3, 4))
+    limits = np.stack([propagate(row, items, starts, w, pair, top) for row, pair in zip(need, pairs, strict=True)], axis=-1)
     return limits, opts, spans, points, top - conjugate

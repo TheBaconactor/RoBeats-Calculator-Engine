@@ -18,14 +18,14 @@ def test_suffix_limits_match_every_gear_completion():
     w = rng.random(12) * 10
     w[6] = w[7]
     need = rng.uniform(100, 280, (161, 161))
-    for axis in (2, 3, 4):
-        limits = propagate(need, items, starts, w, axis, 240.0)
+    for axes in ((1, 2), (1, 3), (1, 4), (3, 4)):
+        limits = propagate(need, items, starts, w, axes, 240.0)
         for s in range(6):
             ids = np.array(list(product(*np.arange(2 * s, 12).reshape(-1, 2))))
             totals = items[ids].sum(axis=1)
             loss = w[2 * s :].reshape(-1, 2).max(axis=1).sum() - w[ids].sum(axis=1)
             for c, f in [(0, 0), (55, 71), (134, 122), (159, 159)]:
-                x, y = c + totals[:, 1], f + totals[:, axis]
+                x, y = c + totals[:, axes[0]], f + totals[:, axes[1]]
                 valid = (x <= 160) & (y <= 160)
                 expected = (240.0 - need[x[valid], y[valid]] - loss[valid]).max(initial=-1e18)
                 np.testing.assert_allclose(limits[s, c, f], expected)
@@ -184,3 +184,50 @@ def test_prefix_with_lower_fever_can_use_its_own_base_allocation():
     # has 84 FM and cannot reach 66. The five remaining slots add no stats.
     assert not possible(gate, 1, fixed[:5], 84 * 4, 0.8)
     assert possible(gate, 1, fixed[:5] + items[1, :5], 0.0, 0.8)
+
+
+def test_joint_timing_requires_one_completion_for_both_coordinates():
+    dual, p, region = _timing_problem()
+    items, starts, _, fixed = dual.space
+    # Only the last slot remains. Either choice can hit one residue, neither can hit both.
+    starts[6:] += 1
+    items = np.insert(items, 8, 0, axis=0)
+    dual.space = items, starts, dual.space[2], fixed
+    items[7, 3], items[8, 4] = 1, 1
+    gate = build(region, dual, p, stat_curves(), 1.0)
+    assert not possible(gate, 5, np.array([85, 72, 84, 57, 66]), 0.0, 0.8)
+    assert possible(gate, 5, np.array([85, 72, 84, 59, 66]), 0.0, 0.8)
+    assert possible(gate, 5, np.array([85, 72, 84, 57, 68]), 0.0, 0.8)
+
+
+def test_projected_union_visits_overlaps_once_and_preserves_joint_bounds():
+    from gear_optimizer.solver.exact_bnb import _NO_TIMING, _SUB_BINS
+    from gear_optimizer.solver.exact_dfs import _walk_pieces
+
+    dual, p, region = _timing_problem()
+    p.grid_frontier_count[0, 45, 54] = 0
+    gate = build(region, dual, p, stat_curves(), 1.0)
+    ids = np.arange(len(dual.space[0]), dtype=np.int32)
+    prices = np.repeat(dual.init_prices, 2, axis=0)
+    prices[1, 0] = 1.0
+    # One piece requires high FT, the other high FF. Each accepts the high/high
+    # overlap. The low/low corner fits the outer bounds but neither piece.
+    floors = np.array([[60, 0], [0, 69]], np.int32)
+    caps = np.full((2, 5), 160, np.int32)
+    slacks = np.full((2, 2), 1e6)
+    bins = np.full((2 * _SUB_BINS, 2), -1e18)
+    bins[::_SUB_BINS] = slacks
+    pieces = (
+        slacks, caps, floors, bins, caps.repeat(_SUB_BINS, axis=0),
+        np.zeros((len(bins), 4), np.int32), floors.repeat(_SUB_BINS, axis=0), _NO_TIMING,
+    )
+    visited = []
+
+    def consume(rows):
+        visited.extend(map(tuple, rows[:, :2].tolist()))
+        return 0.0
+
+    args = dual.space, (ids, ids), prices, pieces, True
+    remaining, done = _walk_pieces(args, 1, consume, gate=gate)
+    assert done and len(remaining) == 0
+    assert sorted(visited) == [(0, 3), (1, 2), (1, 3)]
