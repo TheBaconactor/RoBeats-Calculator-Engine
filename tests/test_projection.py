@@ -17,9 +17,10 @@ def test_suffix_limits_match_every_gear_completion():
     starts = np.arange(0, 13, 2)
     w = rng.random(12) * 10
     w[6] = w[7]
-    need = rng.uniform(100, 280, (161, 161))
-    for axes in ((1, 2), (1, 3), (1, 4), (3, 4)):
-        limits = propagate(need, items, starts, w, axes, 240.0)
+    pairs = ((1, 2), (1, 3), (1, 4), (3, 4))
+    targets = rng.uniform(100, 280, (len(pairs), 161, 161))
+    tables = propagate(targets, items, starts, w, 240.0)
+    for axes, need, limits in zip(pairs, targets, tables, strict=True):
         for s in range(6):
             ids = np.array(list(product(*np.arange(2 * s, 12).reshape(-1, 2))))
             totals = items[ids].sum(axis=1)
@@ -29,6 +30,12 @@ def test_suffix_limits_match_every_gear_completion():
                 valid = (x <= 160) & (y <= 160)
                 expected = (240.0 - need[x[valid], y[valid]] - loss[valid]).max(initial=-1e18)
                 np.testing.assert_allclose(limits[s, c, f], expected)
+
+    # An unreachable pair must not suppress any other pair or inherit its entries.
+    targets[1] = 1e18
+    sparse = propagate(targets, items, starts, w, 240.0)
+    assert np.all(sparse[1, :6] == -1e18)
+    np.testing.assert_array_equal(sparse[[0, 2, 3]], tables[[0, 2, 3]])
 
 
 def test_projected_walk_keeps_every_eligible_tie_and_distinct_gear():

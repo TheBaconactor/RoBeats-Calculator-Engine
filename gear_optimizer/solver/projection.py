@@ -5,28 +5,31 @@ go through exact scoring with their original gear identities and tie order.
 """
 
 import numpy as np
+
 from gear_optimizer.core.jit_setup import jit
-from gear_optimizer.solver.gem_search import _shape_value, _surface_shape
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT
-from gear_optimizer.solver.lagrangian_dual import points_conjugate, priced_items
+
+from .exact_bnb import great_cost
+from .gem_search import _shape_value, _surface_shape
+from .lagrangian_dual import gem_price_caps, points_conjugate, priced_items
 
 L = MAX_STAT + 1
+_PAIRS = ((1, 2), (1, 3), (1, 4), (3, 4))
 
 
-@jit(nopython=True, cache=True)
+@jit()
 def _base_shapes(base):
     offsets, counts, bf, bn, heads = base
     shapes = np.zeros((L, L, 4))
-    for t in range(MAX_STAT):
-        for f in range(MAX_STAT):
-            if counts[t, f]:
-                i = offsets[t, f]
-                h = heads[i]
-                shapes[t, f] = _surface_shape(bf[i], bn[i], h[0], h[1], h[2], h[3])
+    for t, f in np.ndindex(MAX_STAT, MAX_STAT):
+        if counts[t, f]:
+            i = offsets[t, f]
+            h = heads[i]
+            shapes[t, f] = _surface_shape(bf[i], bn[i], h[0], h[1], h[2], h[3])
     return shapes
 
 
-@jit(nopython=True, cache=True)
+@jit()
 def _frontier(shapes, curves, prices, rt, rf):
     """Thin the witness search. A cheaper shape ahead at all four corners wins throughout the rectangle."""
     cm, fm = curves
@@ -52,44 +55,51 @@ def _frontier(shapes, curves, prices, rt, rf):
     return pts[:n]
 
 
-@jit(nopython=True, cache=True)
+@jit()
 def _witness(shapes, curves, prices, key, power, pts):
     combo, fever = curves
     x, ry, rt, rf = key
     t0, f0, y0 = rt, rf, ry + (MAX_STAT // 6) * 3
-    for _ in range(2):
-        best = -1e18
+    power -= prices[0] * x
+    for step in range(2):
+        old_t, old_f, best = t0, f0, -1e18
         for t, f in pts:
             value = _shape_value(shapes[t, f], combo[x], fever[y0]) * (
-                power - prices[0] * x - prices[1] * y0 - prices[2] * t - prices[3] * f
+                power - prices[1] * y0 - prices[2] * t - prices[3] * f
             )
             if value > best:
                 best, t0, f0 = value, t, f
-        best = -1e18
+        # The maximizing multiplier depends only on the selected timing pair.
+        if step and t0 == old_t and f0 == old_f:
+            break
+        previous, best = y0, -1e18
         for y in range(ry, MAX_STAT, 3):
             value = _shape_value(shapes[t0, f0], combo[x], fever[y]) * (
-                power - prices[0] * x - prices[1] * y - prices[2] * t0 - prices[3] * f0
+                power - prices[1] * y - prices[2] * t0 - prices[3] * f0
             )
             if value > best:
                 best, y0 = value, y
+        if y0 == previous:
+            break
     return y0, t0, f0
 
 
 EMPTY = (np.empty((0,) * 4), np.empty((0,) * 6), np.empty((0,) * 6), np.empty(0), 0.0)
 
 
-@jit(nopython=True, cache=True)
+@jit()
 def _options(cells, shapes, curves, price, power):
     cm, fm = curves
     table = np.zeros((L, 3, 3, 3, 2, 5))
     ready = np.zeros((3, 3), np.bool_)
-    for t, f, _, _, _, _, _, _ in cells:
+    max_cm = cells[:, 6].max()
+    for t, f in cells[:, :2]:
         rt, rf = t % 3, f % 3
         if ready[rt, rf]:
             continue
         ready[rt, rf] = True
         pts = _frontier(shapes, curves, price, rt, rf)
-        for c in range(cells[:, 6].max() + 1):
+        for c in range(max_cm + 1):
             for r in range(3):
                 for i in range(2):
                     y0, t0, f0 = _witness(shapes, curves, price[1:], (c, r, rt, rf), power[i], pts)
@@ -114,25 +124,24 @@ def _clip(lo, hi, phi, beta, delta, penalty):
     return lo, hi
 
 
-@jit(nopython=True, cache=True)
+@jit()
 def inverse(shapes, cells, base, curves, rule, price):
     """Intersect score inequalities in Perfect power. Union the surviving ranges over destinations."""
     eff, great = shapes
     cm, fm = curves
     floor, margin, cost, ceiling = rule
-    need = np.full((4, L, L), 1e18)
+    need = np.full((len(_PAIRS), L, L), 1e18)
     power = ceiling
-    for u in range(len(cells)):
-        t, f, _, _, x0, y0, x1, y1 = cells[u]
+    for u, (t, f, _, _, x0, y0, x1, y1) in enumerate(cells):
         for x in range(x0, x1 + 1):
             for y in range(y0, y1 + 1):
                 spend = x * price[1] + y * price[2] + t * price[3] + f * price[4]
                 power = min(power, spend + floor / _shape_value(eff[u], cm[x], fm[y]))
     table = _options(cells, base, curves, price, (power, ceiling))
     spans = np.full((L, 3, 3, 6, 4, 2), 1e18)
-    spans[:, :, :, :, :, 1] = -1e18
-    for u in range(len(cells)):
-        t, f, mint, minf, x0, y0, x1, y1 = cells[u]
+    spans[..., 1] = -1e18
+    escape = np.empty(2)
+    for u, (t, f, mint, minf, x0, y0, x1, y1) in enumerate(cells):
         bs = base[t, f]
         # Both timing coordinates must reach the same cell, even if no Base witness fits.
         threshold_tf = 1e18
@@ -143,9 +152,9 @@ def inverse(shapes, cells, base, curves, rule, price):
                 spend = x * price[1] + y * price[2] + t * price[3] + f * price[4]
                 lo = max(0.0, (floor + penalty - margin) / phi - 0.1)
                 hi = ceiling - spend + 0.1
+                if hi < lo:
+                    continue
                 for c in range(x, -1, -2):
-                    if hi < lo:
-                        break
                     k = (x - c) // 2
                     # A loadout spending k combo gems can refund any prefix of them.
                     # Keep timing fixed, replacing the refund by fever multiplier and element gems.
@@ -166,7 +175,7 @@ def inverse(shapes, cells, base, curves, rule, price):
                     # Above the fill cap we only know the refund bound.
                     for pre in range(f, max(minf - 1, cf), -3):
                         need[2, c, pre] = min(need[2, c, pre], spend + lo)
-                    esc0, esc1 = 1e18, 1e18
+                    escape[0] = escape[1] = 1e18
                     # All matching starts up to cy share one proof. Above it, targeting
                     # y itself works for the entire remaining residue class.
                     for raised in range(1 + (y > cy)):
@@ -186,29 +195,22 @@ def inverse(shapes, cells, base, curves, rule, price):
                                     lower, upper, phi, alt, spend - bc + (yy - pre) * price[2], penalty - margin
                                 )
                             if lower <= upper:
-                                if i == 0:
-                                    esc0 = min(esc0, lower)
-                                else:
-                                    esc1 = min(esc1, lower)
+                                escape[i] = min(escape[i], lower)
                                 window[i + 1, 0] = min(window[i + 1, 0], spend + lower)
                                 window[i + 1, 1] = max(window[i + 1, 1], spend + upper)
                             low, high = max(low, lower), min(high, upper)
                         if low <= high:
                             window[3, 0] = min(window[3, 0], spend + low)
                             window[3, 1] = max(window[3, 1], spend + high)
-                            if raised:
-                                for start in range(y, cy, -3):
-                                    need[0, c, start] = min(need[0, c, start], spend + low)
-                            else:
-                                for start in range(cf, minf - 1, -3):
-                                    need[2, c, start] = min(need[2, c, start], spend + low)
+                            axis, start, stop = (0, y, cy) if raised else (2, cf, minf - 1)
+                            for stat in range(start, stop, -3):
+                                need[axis, c, stat] = min(need[axis, c, stat], spend + low)
                     # Escaping the time cap can leave one comparison feasible.
                     for pre in range(t, max(mint - 1, ct), -3):
                         threshold = lo
-                        if pre <= witness[0, 1]:
-                            threshold = max(threshold, esc0)
-                        if pre <= witness[1, 1]:
-                            threshold = max(threshold, esc1)
+                        for i in range(2):
+                            if pre <= witness[i, 1]:
+                                threshold = max(threshold, escape[i])
                         need[1, c, pre] = min(need[1, c, pre], spend + threshold)
         for i in range(t, mint - 1, -3):
             for j in range(f, minf - 1, -3):
@@ -222,9 +224,9 @@ def possible(gate, depth, stats, loss, pp_price):
     pp, c, y, t, f = stats
     if max(c, y, t, f) > MAX_STAT:
         return False
-    if loss > limits[depth, t, f, 3] + 1e-6:
+    if loss > limits[3, depth, t, f] + 1e-6:
         return False
-    if loss > max(limits[depth, c, y, 0], limits[depth, c, t, 1], limits[depth, c, f, 2]) + 1e-6:
+    if loss > max(limits[0, depth, c, y], limits[1, depth, c, t], limits[2, depth, c, f]) + 1e-6:
         return False
     if depth < 6:
         return True
@@ -242,29 +244,31 @@ def possible(gate, depth, stats, loss, pp_price):
     return lower - 1e-5 <= power <= upper + 1e-5
 
 
-@jit(nopython=True, cache=True)
-def propagate(need, items, starts, w, axes, top):
-    """Maximum prefix loss admitting some completion, indexed by slot and two pre-gem stats."""
-    dp = np.full((7, L, L), -1e18)
-    dp[6] = top - need
-    live_c, live_q = np.nonzero(need < 1e18)
-    if not len(live_c):
-        return dp
-    nc, nq = live_c.max() + 1, live_q.max() + 1
-    for s in range(5, -1, -1):
-        # Equivalent moves share a successor. Keep the smallest loss in this relaxation only.
-        moves = {}
-        for i in range(starts[s], starts[s + 1]):
-            key = (items[i, axes[0]], items[i, axes[1]])
-            if key not in moves or w[i] > moves[key]:
-                moves[key] = w[i]
-        best = w[starts[s] : starts[s + 1]].max()
-        for (x, y), value in moves.items():
-            loss = best - value
-            for c in range(nc - x):
-                for q in range(nq - y):
-                    dp[s, c, q] = max(dp[s, c, q], dp[s + 1, c + x, q + y] - loss)
-    return dp
+@jit()
+def propagate(need, items, starts, w, top):
+    """Write each pair's suffix limits directly into its contiguous block of the final table."""
+    limits = np.full((len(_PAIRS), 7, L, L), -1e18)
+    for a, (first, second) in enumerate(_PAIRS):
+        dp = limits[a]
+        dp[6] = top - need[a]
+        live_c, live_q = np.nonzero(need[a] < 1e18)
+        if not len(live_c):
+            continue
+        nc, nq = live_c.max() + 1, live_q.max() + 1
+        for s in range(5, -1, -1):
+            # Equivalent moves share a successor. Keep the smallest loss in this relaxation only.
+            moves = {}
+            for i in range(starts[s], starts[s + 1]):
+                key = (items[i, first], items[i, second])
+                if key not in moves or w[i] > moves[key]:
+                    moves[key] = w[i]
+            best = w[starts[s] : starts[s + 1]].max()
+            for (x, y), value in moves.items():
+                loss = best - value
+                for c in range(nc - x):
+                    for q in range(nq - y):
+                        dp[s, c, q] = max(dp[s, c, q], dp[s + 1, c + x, q + y] - loss)
+    return limits
 
 
 def build(region, dual, p, curves, tk):
@@ -274,9 +278,9 @@ def build(region, dual, p, curves, tk):
     price = dual.init_prices[0]
     if np.any(items[:, 1:5] < 0) or np.any(fixed[1:5] < 0):
         return EMPTY
-    if not len(cells) or not np.all(mm[:, 0] == mm[:, 1]) or not np.all(mm[:, 2] == mm[:, 3]):
+    if not len(cells) or not np.array_equal(mm[:, ::2], mm[:, 1::2]):
         return EMPTY
-    if not np.array_equal(price[1:], (gems[5, 5] - gems[1:5, 5]) / np.diag(gems)[1:5]) or np.any(price < 0):
+    if not np.array_equal(price[1:], gem_price_caps(gems)[1:]) or np.any(price < 0):
         return EMPTY
     if not np.all(cells[:, :2] > 0) or not np.all(cells[:, 4:6] > 0) or cells.max() >= MAX_STAT:
         return EMPTY
@@ -285,7 +289,7 @@ def build(region, dual, p, curves, tk):
     points = curves.f64["Perfect Points"]
     pp = points[int(dual.min_s[0]) :]
     margin = p.grid_head_len.flat[0] + p.grid_count_body_fever.flat[0] + p.grid_count_body_normal.flat[0] + 4
-    cost = 2 * pp[0] / 3 - 150
+    cost = great_cost(pp[0])
     if cost < 0 or np.max(pp[2:] - pp[:-2], initial=0) > gems[5, 5] - gems[0, 5]:
         return EMPTY
     base = (
@@ -306,6 +310,4 @@ def build(region, dual, p, curves, tk):
         (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"]),
         (tk, float(margin), float(cost), float(top)), price,
     )
-    pairs = ((1, 2), (1, 3), (1, 4), (3, 4))
-    limits = np.stack([propagate(row, items, starts, w, pair, top) for row, pair in zip(need, pairs, strict=True)], axis=-1)
-    return limits, opts, spans, points, top - conjugate
+    return propagate(need, items, starts, w, top), opts, spans, points, top - conjugate

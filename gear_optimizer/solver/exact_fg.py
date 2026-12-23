@@ -16,6 +16,7 @@ from .exact_bnb import (
     DualState,
     ExactFgSolve,
     FgSearchContext,
+    great_cost,
 )
 from .exact_dual import (
     _PINCER_K_MAX,
@@ -30,9 +31,9 @@ from .exact_fg_scoring import (
     _score_and_record_fg,
     _seed_fg_eligible,
 )
-from .projection import build
 from .exact_regions import _filter_fg_dual, _solve_fg_region, timing_seeds
 from .loadout_selection import LoadoutSelection
+from .projection import build
 from .search_contracts import FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
 from .search_inputs import SearchInputs
 
@@ -84,7 +85,7 @@ def solve_fg_exact(
     points = curves.f64["Perfect Points"]
 
     def extract_at(thresh, d_pair, surface_id):
-        c_pp = (2.0 / 3.0) * float(points[fg_dual.min_s[0]]) - 150.0
+        c_pp = great_cost(points[fg_dual.min_s[0]])
         return context.extract_fg(FgExtractRequest(
             bundle, timed.timeline_key, payload, inputs.ftff_shortlist, notes, cmfm_box, ftff_box, d_pair, thresh, c_pp,
             shortlist_token=inputs.shortlist_token, surface_id=surface_id,

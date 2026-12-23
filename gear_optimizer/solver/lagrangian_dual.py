@@ -28,13 +28,17 @@ def timing_relief(price, ft, ff):
 
 
 @jit(inline="always")
+def price_stats(stats, prices, initial=0.0):
+    for d in range(5):
+        initial += prices[d] * stats[d]
+    return initial
+
+
+@jit(inline="always")
 def row_worth(row, prices):
     # Forward rows already contain the weighted color. Reverse rows retain both colors.
     color = row[5] if row.shape[0] == 6 else 2 * row[5] + row[6]
-    return (
-        float(color) + prices[0] * row[0] + prices[1] * row[1]
-        + prices[2] * row[2] + prices[3] * row[3] + prices[4] * row[4]
-    )
+    return price_stats(row, prices, float(color))
 
 
 EMPTY_MINIS = ((-1.0e18, -1.0e18, -1.0e18), (-1, -1, -1))

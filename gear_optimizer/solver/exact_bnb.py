@@ -8,9 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from .exact_dual import (
-    DualPool,
-)
+from .exact_dual import DualPool
 from .loadout_selection import LoadoutSelection
 from .search_contracts import Box, FgExtractRequest, PincerScanRequest, PincerScanResult
 
@@ -41,6 +39,11 @@ VoronoiScanner = Callable[
 PincerScanner = Callable[[PincerScanRequest], PincerScanResult]
 FgPincerExtractor = Callable[[FgExtractRequest], tuple[np.ndarray, np.ndarray, np.ndarray, Box]]
 FusedEvaluator = Callable[[np.ndarray, int], tuple[np.ndarray, np.ndarray, dict]]
+
+
+def great_cost(perfect_points: float) -> float:
+    """Per-Great loss in the relaxed Force Greats score bound, before note rounding."""
+    return (2.0 / 3.0) * float(perfect_points) - 150.0
 
 
 @dataclass(frozen=True, slots=True)

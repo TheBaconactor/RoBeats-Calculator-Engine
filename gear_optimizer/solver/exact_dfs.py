@@ -11,7 +11,7 @@ from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
 
 from .exact_bnb import _FG_SEED_CHUNK, _SUB_BINS
-from .lagrangian_dual import EMPTY_MINIS, rank_mini, row_worth
+from .lagrangian_dual import EMPTY_MINIS, price_stats, rank_mini, row_worth
 from .projection import EMPTY, possible
 
 
@@ -154,17 +154,6 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
     )
 
 
-@jit(inline="always")
-def _pen5(pos_prices, j, ov, initial=0.0):
-    return (
-        initial + pos_prices[j, 0] * ov[0]
-        + pos_prices[j, 1] * ov[1]
-        + pos_prices[j, 2] * ov[2]
-        + pos_prices[j, 3] * ov[3]
-        + pos_prices[j, 4] * ov[4]
-    )
-
-
 @jit(nopython=True, cache=True)
 def _timing_grid(cells):
     """Invert live timing cells once, preserving each cell's own pre-gem floors and joint budget."""
@@ -222,10 +211,10 @@ def _subbox_ok(stats, loss, prices, primary, limits, bounds, hard_ftff):
             continue
         excess = (max(0., stats[0]-cap[0]), max(0., stats[1]-cap[1]), max(0., stats[2]-cap[2]),
                   max(0., stats[3]-cap[3]), max(0., stats[4]-cap[4]))
-        if _pen5(prices, primary, excess, loss[primary]) > limits[sb, primary]:
+        if price_stats(excess, prices[primary], loss[primary]) > limits[sb, primary]:
             continue
         for j in range(len(loss)):
-            if j != primary and _pen5(prices, j, excess, loss[j]) > limits[sb, j]:
+            if j != primary and price_stats(excess, prices[j], loss[j]) > limits[sb, j]:
                 break
         else:
             return True
@@ -285,13 +274,22 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
             chosen[slot] = gear_oid[at]
             item, remaining = gear_st[at], suf_min[slot + 1]
 
-        ok = True
         for d in range(5):
             stats[nd, d] = stats[depth, d] + item[d]
+        if gate[0].size and nd >= 3:
+            loss = (
+                mini_top3[0] - mini_w[i0, 0] - mini_w[i1, 0] - mini_w[i2, 0]
+                if is_mini else used[depth, 0] + gear_short[at, 0]
+            )
+            if not possible(gate, nd - 3, stats[nd], loss, prices[0, 0]):
+                continue
+        ok, penalized = True, False
+        for d in range(5):
             excess = stats[nd, d] + remaining[d] - caps[d]
             if excess > 0 and caps[d] < MAX_STAT and (d == 1 or d == 2 or (is_fg and d >= 3)):
                 ok = False
                 break
+            penalized |= excess > 0
             ov[d] = max(0.0, float(excess))
         if not ok:
             continue
@@ -300,13 +298,6 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
             continue
         if stats[nd, 4] + suffix_ff[nd, min(suffix_ff.shape[1] - 1, need)] < pre[1]:
             continue
-        if gate[0].size and nd >= 3:
-            loss = (
-                mini_top3[0] - mini_w[i0, 0] - mini_w[i1, 0] - mini_w[i2, 0]
-                if is_mini else used[depth, 0] + gear_short[at, 0]
-            )
-            if not possible(gate, nd - 3, stats[nd], loss, prices[0, 0]):
-                continue
         # Mini losses are relative to the best whole triple, never added to a partial triple loss.
         for j in range(len(lim)):
             if is_mini:
@@ -320,7 +311,7 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
                 value = used[mini_start, j] + loss
             else:
                 value = used[depth, j] + gear_short[at, j]
-            if value + _pen5(prices, j, ov) > lim[j]:
+            if (value + price_stats(ov, prices[j]) if penalized else value) > lim[j]:
                 ok = False
                 break
             used[nd, j] = value
@@ -425,12 +416,10 @@ def _walk_pieces(
             w, done = advance(buf[written:], m_sl, m_bsl) if pending is None else pending.result()
             pending = None
             written += w
-            if on_chunk is None:
-                if done:
-                    break
+            if on_chunk is None and not done:
                 return buf[:written], False
             # Batch small remainders after the first improvement, but apply bulk scores before the next piece.
-            if written and (written == chunk_size or (is_fg and (slack_drop == 0.0 or written >= _FG_SEED_CHUNK))):
+            if on_chunk is not None and written and (written == chunk_size or (is_fg and (slack_drop == 0.0 or written >= _FG_SEED_CHUNK))):
                 current = buf[:written]
                 if not done:
                     # The previous floor is conservative. Only chunk k+2 sees an improvement in k.

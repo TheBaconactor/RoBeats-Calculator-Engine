@@ -20,11 +20,13 @@ from .exact_bnb import (
     _SUB_BINS,
     _WIDE_SLACK,
     DualState,
+    great_cost,
 )
 from .exact_cuts import _add_pincer_cuts, active_cuts
-from .projection import EMPTY
 from .exact_dfs import _timing_grid, _walk_pieces
 from .exact_dual import _eval_10p_caps_batch, _reduce_dual_space, stat_bounds
+from .gem_search import _shape_value
+from .projection import EMPTY
 from .search_contracts import PincerScanResult, next_surface_id
 
 
@@ -86,8 +88,7 @@ def _shape_gap(shape, u, v, c, f):
     a, b = shape[u], shape[v]
     if a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3]:
         return 0.0
-    x = (a[0] * c + a[2]) * f + a[1] * c + a[3]
-    y = (b[0] * c + b[2]) * f + b[1] * c + b[3]
+    x, y = _shape_value(a, c, f), _shape_value(b, c, f)
     return x - y - 1.e-6 * (abs(x) + abs(y))
 
 
@@ -97,8 +98,7 @@ def _covers_shape(eff, great, u, v, bounds, threshold, cost):
     # B Δeff - cost Δgreat is bilinear at this floor. A nonnegative slope keeps it
     # nonnegative at higher B, even as child prices range from zero to cost.
     c0, c1, f0, f1 = bounds
-    a = eff[v]
-    peak = (a[0] * c1 + a[2]) * f1 + a[1] * c1 + a[3]
+    peak = _shape_value(eff[v], c1, f1)
     lo = max(0.0, (threshold - 2.0) / max(1.0, peak * 1.00002) - 0.1)
     for c in (c0, c1):
         for f in (f0, f1):
@@ -312,7 +312,7 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
     run_pincer, current_tk, eval_fg_fresh, project = ops
     points = curves.f64["Perfect Points"]
     root_base_n = min(11, len(base_pincer[0]))
-    d_bounds = ((2.0 / 3.0) * float(points[pp_box[0]]) - 150.0, int(dual.min_s[3]), int(dual.min_s[4]))
+    d_bounds = (great_cost(points[pp_box[0]]), int(dual.min_s[3]), int(dual.min_s[4]))
     lams, mus, ve, vf = base_pincer
     pending_wins: list[tuple[int, ...]] = []
     bounds, last_stride = None, 0
@@ -370,7 +370,7 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
         init_sub = len(sh_e) <= 2048 and (cur_box[1] - cur_box[0] + 1) * (cur_box[3] - cur_box[2] + 1) <= 3500
         st0 = _probe_stride(cur_box) if init_sub else _cut_stride(cur_box, len(sh_e))
         if restart == 0 and d_bounds[0] >= 0:
-            max_cost = (2.0 / 3.0) * float(points[pp_box[1]]) - 150.0
+            max_cost = great_cost(points[pp_box[1]])
             keep = _pincer_frontier(sh_e, sh_g, u_mm, curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], cur_box, current_tk(), max_cost)
             if len(keep) < len(sh_e):
                 sh_e, sh_g, u_mm = sh_e[keep], sh_g[keep], u_mm[keep]
