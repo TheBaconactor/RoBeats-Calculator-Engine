@@ -145,7 +145,7 @@ def _fg_pool_build(monkeypatch, tmp_path: Path, note_counts: dict[str, int], *, 
         path.write_text(_chart_text(name, [round(0.05 * note + 0.001 * index, 3) for note in range(notes)]), encoding="utf-8")
         paths.append(str(path))
     pool = _pool(monkeypatch, prebuild)
-    monkeypatch.setattr(prebuild.psutil, "virtual_memory", lambda: SimpleNamespace(available=available_gb * 1e9))
+    monkeypatch.setattr(prebuild, "available_bytes", lambda: int(available_gb * 1e9))
     monkeypatch.setattr(prebuild.psutil, "Process", lambda: SimpleNamespace(children=lambda recursive: []))
     monkeypatch.setattr(prebuild, "frontier_prebuild_worker_count", lambda: workers)
     monkeypatch.setattr(prebuild, "frontier_prebuild_cpu_count", lambda: 31)
@@ -228,7 +228,7 @@ def test_fg_prebuild_builds_duplicate_bundle_keys_once(monkeypatch, tmp_path: Pa
         notes = [1.0, 2.0, 3.0] if name == "other.txt" else [1.0, 2.0]
         (tmp_path / name).write_text(_chart_text("Same Song", notes), encoding="utf-8")
     pool = _pool(monkeypatch, prebuild)
-    monkeypatch.setattr(prebuild.psutil, "virtual_memory", lambda: SimpleNamespace(available=64e9))
+    monkeypatch.setattr(prebuild, "available_bytes", lambda: 64_000_000_000)
     monkeypatch.setattr(prebuild.psutil, "Process", lambda: SimpleNamespace(children=lambda recursive: []))
     tally = PrebuildTally(prebuild.FG_RESPONSE_FRONTIER_CACHE, 3)
 
