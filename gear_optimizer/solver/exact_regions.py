@@ -1,4 +1,4 @@
-"""Pincer region tightening, subdivision and streaming."""
+"""Tighten a Pincer region, certify its timing cells and exhaust the remaining candidates."""
 
 from __future__ import annotations
 
@@ -10,24 +10,13 @@ from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.rules import MAX_STAT
 
 from .exact_base import _max_phi
-from .exact_bnb import (
-    _FG_SEED_CHUNK,
-    _FG_STREAM_CHUNK,
-    _MAX_SPLIT_DEPTH,
-    _MAX_VERTICES,
-    _NO_TIMING,
-    _PROBE_CHUNK,
-    _SUB_BINS,
-    _WIDE_SLACK,
-    DualState,
-    great_cost,
-)
-from .exact_cuts import _add_pincer_cuts, active_cuts
+from .exact_bnb import _SUB_BINS, _NO_TIMING, _SUB_SIDE, DualState, great_cost
+from .exact_cuts import _add_pincer_cuts
 from .exact_dfs import _timing_grid, _walk_pieces
-from .exact_dual import _eval_10p_caps_batch, _reduce_dual_space, stat_bounds
+from .exact_dual import _reduce_dual_space, stat_bounds
 from .gem_search import _shape_value
 from .projection import EMPTY
-from .search_contracts import PincerScanResult, next_surface_id
+from .search_contracts import FG_MAX_BATCH, INACTIVE_SLACK, MAX_VORONOI_VERTICES, Box, PincerScanResult, next_surface_id
 
 
 def _filter_fg_dual(dual: DualState, u_mm: np.ndarray, box: tuple[int, int, int, int]) -> DualState | None:
@@ -136,29 +125,6 @@ def _stream_fg_pieces(
     _walk_pieces(pieces, chunk_size, score_chunk, gate=gate)
 
 
-def _fg_dual_seed_chunk(dual: DualState, prices: np.ndarray, bounds: tuple) -> np.ndarray:
-    """Try promising leaves first. These private bounds never certify a region or change its proof."""
-    v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing = bounds
-    diag = np.diag(v_sl)
-    best = int(np.argmax(diag))
-    wide = diag[best] > _WIDE_SLACK
-    if wide:
-        # Search the top third of the remaining slack across all pieces.
-        drop = diag[best] * (2.0 / 3.0)
-        v_sl, b_sl = v_sl - drop, b_sl - drop
-    else:
-        v_sl = v_sl.copy()
-        v_sl[np.arange(len(diag)) != best] = -1.0e18
-    pieces = v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing
-    # A wide band needs every live row before we can use it. Narrow seeds take a bounded prefix.
-    rows, done = _walk_pieces(
-        (dual.space, (dual.orig_ids, dual.mini_sig), prices, pieces, True), _FG_SEED_CHUNK,
-        raw_limit=None if wide else _FG_SEED_CHUNK,
-    )
-    # An overflowing band is biased toward the first pieces. Split it instead of scoring a partial sample.
-    return rows if done or not wide else rows[:0]
-
-
 @jit(nopython=True, cache=True)
 def timing_seeds(space, ids, prices):
     """Keep one high-value legal loadout per timing bucket for exact rescoring.
@@ -206,252 +172,115 @@ def _other_slot_minima(space: tuple) -> np.ndarray:
     return others
 
 
-def _best_mini_cells(space: tuple, u_mm: np.ndarray, prices: np.ndarray) -> np.ndarray:
-    """Isolate cells that can host the most valuable mini, so the rest can drop it before the first scan."""
-    items, starts, _, _ = space
-    minis = items[starts[6]:]
-    best = minis[np.argmax(minis[:, 5] + minis[:, :5] @ prices)]
-    ft, ff = np.minimum(MAX_STAT, best[3:5] + _other_slot_minima(space)[6, 3:5])
-    return (u_mm[:, 0] >= ft) & (u_mm[:, 2] >= ff)
+def _fever_bands(result: PincerScanResult) -> list[Box]:
+    """Visit the most promising FM bin first. The other bins form a lower and an upper interval."""
+    assert result.subboxes is not None
+    slacks, caps, mins, _, _ = result.subboxes
+    n = len(result.slacks)
+    diag = np.diagonal(slacks.reshape(n, _SUB_BINS, n), axis1=0, axis2=2)
+    bins, vertices = np.where(diag > INACTIVE_SLACK)
+    fm = bins % _SUB_SIDE
+    peak = fm[np.argmax(diag[bins, vertices])]
+    groups = (fm == peak, fm < peak, fm > peak)
+    areas = []
+    for mask in groups:
+        if mask.any():
+            ids = vertices[mask] * _SUB_BINS + bins[mask]
+            x0, y0 = mins[ids, :2].min(axis=0)
+            x1, y1 = caps[ids, 1:3].max(axis=0)
+            areas.append((int(x0), int(x1), int(y0), int(y1)))
+    return areas if len(areas) > 1 else []
 
 
-def _split_fg_children(region, dual, prices, witness):
-    """Separate a dual winner from the endpoint it overshoots, or bisect the widest axis."""
-    eff, great, mm, box = region
-    items, starts, _, _ = dual.space
-    other = _other_slot_minima(dual.space)
-    worth = items[:, 5] + items[:, :5] @ prices
-    picks = [a + np.argmax(worth[a:b]) for a, b in zip(starts[:6], starts[1:7], strict=True)]
-    picks.extend(starts[6] + np.argpartition(-worth[starts[6]:], 2)[:3])
-    u, cm, fm = witness
-    target = cm, fm, mm[u, 0], mm[u, 2]
-    ft, ff = mm[:, 0], mm[:, 2]
-    lo, hi = (*box[::2], ft.min(), ff.min()), (*box[1::2], ft.max(), ff.max())
-    best = 0
-    for slot, i in enumerate(picks):
-        need = items[i, 1:5] + other[min(slot, 6), 1:5]
-        for d, value in enumerate(need):
-            stat = min(MAX_STAT, int(value))
-            gain = max(1, int(items[i, 5])) * (stat - int(target[d]))
-            if lo[d] < stat <= hi[d] and gain > best:
-                best, axis, mid = gain, d, stat - 1
-    if not best:
-        axis = max((2, 3, 0, 1), key=lambda d: hi[d] - lo[d])
-        if hi[axis] - lo[axis] < 4:
-            return None
-        mid = (int(lo[axis]) + int(hi[axis])) // 2
-    if axis >= 2:
-        left = (ft, ff)[axis - 2] <= mid
-        return tuple((eff[mask], great[mask], mm[mask], box) for mask in (left, ~left))
-    lower, upper = list(box), list(box)
-    lower[2 * axis + 1], upper[2 * axis] = mid, mid + 1
-    return (eff, great, mm, tuple(lower)), (eff, great, mm, tuple(upper))
-
-
-def _cut_stride(box: tuple[int, int, int, int], n_u: int) -> int:
+def _geom_stride(box: tuple[int, int, int, int], cap: int) -> int:
+    """Monotonic power-of-2 stride in `1..min(cap, _SUB_SIDE)` keeping at least `_SUB_SIDE` tiles per side."""
     width = min(box[1] - box[0], box[3] - box[2])
-    if width >= 128 or (width >= 64 and n_u > 16384):
-        return 8
-    if width >= 24:
-        return 4
-    return 2 if width >= 8 else 1
+    stride = 1
+    while stride < cap and width >= 2 * _SUB_SIDE * stride:
+        stride *= 2
+    return stride
 
 
-def _inherit_pincer_cuts(
-    base_n: int, pincer: tuple, slacks: np.ndarray,
-) -> tuple:
-    """Pass the strongest active cuts to each child."""
-    n = len(slacks)
-    if n <= base_n:
-        return pincer
-    active = active_cuts(slacks, base_n)
-    extra = active[:12] if len(active) else np.arange(max(base_n, n - 8), n)
-    keep = np.concatenate((np.arange(base_n), extra))
-    return tuple(column[keep] for column in pincer)
-
-
-def _probe_stride(box: tuple[int, int, int, int]) -> int:
-    return 2 if (box[1] - box[0] >= 4 and box[3] - box[2] >= 4) else 1
-
-
-def _solve_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, depth, surface_id=0):
-    """Partition the root, then reprice only the remaining gear of each child."""
-    sh_e, sh_g, u_mm, box = region
-    if depth == 0:
-        fits = _best_mini_cells(dual.space, u_mm, base_pincer[0][0])
-        if 0 < fits.sum() < len(fits) / 2:
-            for side in (fits, ~fits):
-                child = sh_e[side], sh_g[side], u_mm[side], box
-                _solve_fg_region(child, dual, base_pincer, curves, ops, stream_chunk, 1)
-            return
-    else:
-        filtered = _filter_fg_dual(dual, u_mm, box)
-        if filtered is None:
-            return
-        if filtered is not dual:
-            dual = filtered
-            pp_box = (int(dual.min_s[0]), int(dual.max_s[0]))
-            b_ve, b_vf = _eval_10p_caps_batch(dual.signed.space, curves.f64["Perfect Points"], pp_box, dual.max_pre_pp, *base_pincer[:2])
-            base_pincer = (base_pincer[0], base_pincer[1], b_ve, b_vf)
-    split = _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, depth, surface_id)
-    if split is None:
-        return
-    children, child_pincer, surfaces, sid = split
-    # Give the higher combo multiplier the first chance to raise the initial board floor.
-    if depth == 0 and children[0][3][0] < children[1][3][0]:
-        children = children[::-1]
-    for idx, child in enumerate(children):
-        child_sid = sid if idx == 0 and child[0] is surfaces else 0
-        _solve_fg_region(child, dual, child_pincer, curves, ops, stream_chunk, depth + 1, child_sid)
-
-
-def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, depth, surface_id):
-    """Tighten one region, then split or exhaust its surviving pieces."""
-    sh_e, sh_g, u_mm, cur_box = region
-    pp_box = int(dual.min_s[0]), int(dual.max_s[0])
-    run_pincer, current_tk, eval_fg_fresh, project = ops
+def _solve_fg_region(region, dual: DualState, pincer, curves, ops, stream_chunk: int, surface_id: int):
+    """Coarse scans supply cuts. Only a unit scan supplies bounds for enumeration."""
+    eff, great, mm, box = region
+    scan, floor, score, project = ops
     points = curves.f64["Perfect Points"]
-    root_base_n = min(11, len(base_pincer[0]))
-    d_bounds = (great_cost(points[pp_box[0]]), int(dual.min_s[3]), int(dual.min_s[4]))
-    lams, mus, ve, vf = base_pincer
-    pending_wins: list[tuple[int, ...]] = []
-    bounds, last_stride = None, 0
-    cur_sid = surface_id or next_surface_id()
-
-    def scan(do_sub: bool, stride: int) -> PincerScanResult | None:
-        nonlocal sh_e, sh_g, u_mm, cur_box, bounds, last_stride, cur_sid, span_stride
-        # Only consecutive cut scans extend the same dual on the same aligned grid.
-        spans_mode = 0 if do_sub or stride < 4 else 1 + int(stride == span_stride)
-        span_stride = stride if spans_mode else 0
-        last_stride = stride
-        next_sid = 0 if do_sub else next_surface_id()
-        result = run_pincer(
-            (sh_e, sh_g, u_mm), (lams, mus, ve, vf), cur_box,
-            (do_sub, stride), d_bounds,
-            (cur_sid, next_sid, spans_mode),
+    pp_box = int(dual.min_s[0]), int(dual.max_s[0])
+    bounds = great_cost(points[pp_box[0]]), int(dual.min_s[3]), int(dual.min_s[4])
+    if bounds[0] >= 0:
+        keep = _pincer_frontier(
+            eff, great, mm, curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"],
+            box, floor(), great_cost(points[pp_box[1]]),
         )
-        cur_box, alive = result.box, result.alive
+        if len(keep) < len(eff):
+            eff, great, mm = eff[keep], great[keep], mm[keep]
+            surface_id = next_surface_id()
+
+    seen = set()
+    stride, previous_stride, previous = _geom_stride(box, _SUB_SIDE), 0, np.inf
+    while True:
+        exact = stride == 1
+        next_id = 0 if exact else next_surface_id()
+        spans = 0 if exact else 1 + int(stride == previous_stride)
+        result = scan((eff, great, mm), pincer, box, stride, bounds, (surface_id, next_id, spans))
+        box, alive = result.box, result.alive
         assert alive is not None
-        if cur_box[0] > cur_box[1] or not np.any(alive):
-            return None
-        bounds = _pincer_pieces(result) if do_sub else None
-        if not np.all(alive):
-            _remap_wpt(result.witnesses, alive)
-            sh_e, sh_g, u_mm = sh_e[alive], sh_g[alive], u_mm[alive]
-            cur_sid = next_sid or next_surface_id()
-        elif next_sid:
-            cur_sid = next_sid
-        return result
+        if box[0] > box[1] or not alive.any():
+            return
+        if not alive.all():
+            if not exact:
+                _remap_wpt(result.witnesses, alive)
+            eff, great, mm = eff[alive], great[alive], mm[alive]
+            surface_id = next_id or next_surface_id()
+        elif next_id:
+            surface_id = next_id
+        if exact:
+            break
+        slack = np.diag(result.slacks).max()
+        previous_stride = stride
+        if slack >= previous or len(pincer[0]) == MAX_VORONOI_VERTICES:
+            stride = 1
+            continue
+        previous = slack
+        *pincer, winners, added = _add_pincer_cuts(dual, curves, pp_box, mm, pincer, result, seen)
+        if winners:
+            score(np.asarray(winners, dtype=np.int32))
+        stride = _geom_stride(box, stride) if added else 1
 
-    def flush_wins() -> None:
-        if pending_wins:
-            eval_fg_fresh(np.asarray(pending_wins, dtype=np.int32))
-            pending_wins.clear()
+    prices = pincer[0] + pincer[1]
 
-    def traverse(exact: bool, stream: bool = False) -> bool:
-        nonlocal p_out
-        if bounds is None or (exact and last_stride > 1):
-            p_out = scan(True, 1 if exact else _probe_stride(cur_box))
-            if p_out is None:
-                return True
-        assert bounds is not None
-        pieces = dual.space, (dual.orig_ids, dual.mini_sig), lams + mus, bounds, True
-        if stream:
-            gate = project((sh_e, sh_g, u_mm, p_out.subboxes[-1]), dual)
-            _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_phi(sh_e, cur_box, curves), gate)
-            return True
-        capacity = min(stream_chunk, _PROBE_CHUNK if last_stride > 1 else _FG_STREAM_CHUNK)
-        rows, done = _walk_pieces(pieces, capacity, raw_limit=capacity)
-        if done and len(rows):
-            eval_fg_fresh(rows)
+    def pieces(out):
+        return dual.space, (dual.orig_ids, dual.mini_sig), prices, _pincer_pieces(out), True
+
+    def stream(proof, surfaces, out):
+        assert out.subboxes is not None
+        gate = project((*surfaces, out.subboxes[-1]), dual)
+        _stream_fg_pieces(proof, stream_chunk, floor, score, _max_phi(surfaces[0], out.box, curves), gate)
+
+    def probe(proof):
+        rows, done = _walk_pieces(proof, stream_chunk, raw_limit=stream_chunk)
+        if len(rows):
+            score(rows)
         return done
 
-    for restart in range(3):
-        init_sub = len(sh_e) <= 2048 and (cur_box[1] - cur_box[0] + 1) * (cur_box[3] - cur_box[2] + 1) <= 3500
-        st0 = _probe_stride(cur_box) if init_sub else _cut_stride(cur_box, len(sh_e))
-        if restart == 0 and d_bounds[0] >= 0:
-            max_cost = great_cost(points[pp_box[1]])
-            keep = _pincer_frontier(sh_e, sh_g, u_mm, curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], cur_box, current_tk(), max_cost)
-            if len(keep) < len(sh_e):
-                sh_e, sh_g, u_mm = sh_e[keep], sh_g[keep], u_mm[keep]
-                cur_sid = next_surface_id()
-        span_stride = 0
-        p_out = scan(init_sub, st0)
-        if p_out is None:
-            return
-        cut_keys: set[tuple[int, ...]] = set()
-        prev_max_sl, probed_nj = 1.0e18, 0
+    proof = pieces(result)
+    before = floor()
+    if probe(proof):
+        return
 
-        while True:
-            max_sl = float(np.diag(p_out.slacks).max())
-            empty = max_sl <= -1.0e17
-            if empty and last_stride == 1:
-                return
-            if max_sl > _WIDE_SLACK and max_sl > prev_max_sl * 0.99 and current_tk() > 0.0:
-                flush_wins()
-                if restart < 2 and last_stride > 1:
-                    p_out = scan(True, 1)
-                    if p_out is None:
-                        return
-                break
-            last_slack, prev_max_sl = prev_max_sl, max_sl
-            ready_probe = (
-                empty or current_tk() <= 0.0 or lams.shape[0] >= _MAX_VERTICES
-                or (max_sl <= 55.0 and (probed_nj == 0 or lams.shape[0] >= probed_nj + 6))
-            )
-            if ready_probe:
-                flush_wins()
-                if lams.shape[0] >= _MAX_VERTICES and max_sl > _WIDE_SLACK and depth < _MAX_SPLIT_DEPTH and current_tk() > 0.0:
-                    break
-                if traverse(empty or len(lams) >= _MAX_VERTICES):
-                    return
-                probed_nj = len(lams)
-                if lams.shape[0] >= _MAX_VERTICES:
-                    break
-            if max_sl <= _WIDE_SLACK and max_sl >= last_slack and last_stride > 1:
-                flush_wins()
-                if traverse(True):
-                    return
-                break
-            lams, mus, ve, vf, dual_wins, added = _add_pincer_cuts(
-                dual, curves, pp_box, u_mm, (lams, mus, ve, vf), p_out, cut_keys,
-            )
-            pending_wins.extend(dual_wins)
-            if dual_wins and (len(pending_wins) >= 16 or current_tk() <= 0.0):
-                flush_wins()
-            if added == 0:
-                flush_wins()
-                if max_sl <= _WIDE_SLACK and traverse(True):
-                    return
-                break
-            p_out = scan(False, _cut_stride(cur_box, len(sh_e)))
-            if p_out is None:
-                return
-
-        flush_wins()
-        old_tk = current_tk()
-        if restart < 2 and bounds is not None and last_stride == 1:
-            seeds = _fg_dual_seed_chunk(dual, lams + mus, bounds)
-            if len(seeds):
-                eval_fg_fresh(seeds)
-            if current_tk() > old_tk + 1.0:
-                lams, mus, ve, vf = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out.slacks)
-                continue
-            # A stalled seed leaves the exact timing proof valid. Exhaust small regions without further splits.
-            if len(sh_e) <= _SUB_BINS and np.diag(p_out.slacks).max() <= _WIDE_SLACK:
-                traverse(True, stream=True)
-                return
-        break
-
-    if depth < _MAX_SPLIT_DEPTH:
-        if last_stride > 1 and np.diag(p_out.slacks).max() <= -1.0e17:
-            p_out = scan(False, 1)
-            if p_out is None:
-                return
-        wm = int(np.argmax(np.diag(p_out.slacks)))
-        children = _split_fg_children((sh_e, sh_g, u_mm, cur_box), dual, lams[wm] + mus[wm], p_out.witnesses[wm])
-        if children is not None:
-            child_pincer = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out.slacks)
-            return children, child_pincer, sh_e, cur_sid
-
-    traverse(True, stream=True)
+    assert result.subboxes is not None
+    bands = _fever_bands(result) if len(result.subboxes[-1]) > 1 and dual.pool_size > FG_MAX_BATCH else []
+    if not bands and floor() == before:
+        stream(proof, (eff, great, mm), result)
+        return
+    for area in bands or [box]:
+        out = scan((eff, great, mm), pincer, area, 1, bounds, (surface_id, 0, 0))
+        alive = out.alive
+        assert alive is not None
+        if not alive.any():
+            continue
+        proof = pieces(out)
+        if bands and probe(proof):
+            continue
+        stream(proof, (eff[alive], great[alive], mm[alive]), out)

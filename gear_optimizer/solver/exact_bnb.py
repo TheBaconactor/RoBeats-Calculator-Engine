@@ -4,23 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import comb, prod
 from typing import Any
 
 import numpy as np
 
 from .exact_dual import DualPool
 from .loadout_selection import LoadoutSelection
-from .search_contracts import Box, FgExtractRequest, PincerScanRequest, PincerScanResult
+from .search_contracts import (
+    Box, FgExtractRequest, PincerScanRequest, PincerScanResult,
+    VORONOI_SUB_BINS, VORONOI_SUB_SIDE,
+)
 
-_MIN_CUT_GAIN = 0.05
-_SUB_SIDE = 8
-_SUB_BINS = _SUB_SIDE * _SUB_SIDE
-_MAX_VERTICES = 32
-_PROBE_CHUNK = 8_192
-_FG_STREAM_CHUNK = 16_384
-_FG_SEED_CHUNK = 2_048
-_WIDE_SLACK = 150.0
-_MAX_SPLIT_DEPTH = 4
+_SUB_SIDE = VORONOI_SUB_SIDE
+_SUB_BINS = VORONOI_SUB_BINS
 _NO_TIMING = np.empty((0, 0, 5), dtype=np.int16)
 
 BatchEvaluator = Callable[[np.ndarray, int, Callable[[], None] | None], tuple[np.ndarray, np.ndarray]]
@@ -68,7 +65,11 @@ class DualState:
     max_pre_pp: int
     init_values: np.ndarray
     init_prices: np.ndarray
-    seed_pool: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+
+    @property
+    def pool_size(self) -> int:
+        counts = np.diff(self.space[1]).tolist()
+        return prod(counts[:6]) * comb(counts[6], 3)
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from heapq import nlargest
+from math import ceil
 from operator import itemgetter
 
 import numpy as np
@@ -11,9 +12,10 @@ import numpy as np
 from gear_optimizer.core.jit_setup import jit
 
 from .base_stats import color_weights, unpack_totals
-from .exact_bnb import _FG_SEED_CHUNK, DualState, ExactFgSolve, FgBatchEvaluator, FgSearchContext
+from .exact_bnb import DualState, ExactFgSolve, FgBatchEvaluator, FgSearchContext
 from .exact_dfs import _sorted_minis
 from .loadout_selection import LoadoutSelection, effective_keys
+from .search_contracts import FG_MAX_BATCH, SLACK_UNIT
 from .search_inputs import SearchInputs
 
 
@@ -58,7 +60,7 @@ def _refresh_tk(elig: dict, tk_box: list[float], limit: int) -> None:
     if len(elig) >= limit:
         scores = np.fromiter(map(itemgetter(0), elig.values()), dtype=np.int64, count=len(elig))
         scores.partition(-limit)
-        tk_box[0] = float(scores[-limit]) - 1.0e-3
+        tk_box[0] = float(scores[-limit]) - SLACK_UNIT
 
 
 def _record_fg_winners(
@@ -118,20 +120,20 @@ def _score_and_record_fg(
     if eks is None:
         eks = effective_keys(genomes, *eff_tables)
         scored_eff.update(eks)
-    bulk = min_fg_floor <= 0 or len(genomes) >= _FG_SEED_CHUNK
+    bulk = min_fg_floor <= 0 or len(genomes) >= FG_MAX_BATCH
     if bulk:
         base_res, base_stats, winners = evaluators.evaluate_bulk(genomes, min_fg_floor)
         all_fg.update(winners)
         # Only small batches consult the miss cache. Retaining every streamed
         # miss would make memory grow with the exhaustive search.
         stat_keys = unpack_totals(base_stats)
-        if len(genomes) < _FG_SEED_CHUNK:
+        if len(genomes) < FG_MAX_BATCH:
             stat_keys = list(stat_keys)
             req_scores = np.maximum(min_fg_floor, base_res[:, 0].astype(np.int64) + 1).tolist()
             for key, req in zip(stat_keys, req_scores, strict=True):
                 if key not in all_fg and req < checked_floor.get(key, 1 << 60):
                     checked_floor[key] = req
-        cutoff = max(min_fg_floor, int(tk_box[0] + 0.5))
+        cutoff = max(min_fg_floor, ceil(tk_box[0]))
         _record_fg_winners((genomes, base_res, base_stats), zip(eks, stat_keys, strict=True), state, cutoff, limit)
         return
 
@@ -150,7 +152,7 @@ def _score_and_record_fg(
             if key not in all_fg:
                 checked_floor[key] = min_fg_floor
 
-    cutoff = max(min_fg_floor, int(tk_box[0] + 0.5))
+    cutoff = max(min_fg_floor, ceil(tk_box[0]))
     get_fg = all_fg.get
     survivors = [i for i, key in enumerate(stat_keys) if (w := get_fg(key)) is not None and w.inner_row[0] >= cutoff]
     if survivors:
@@ -173,7 +175,9 @@ def _seed_fg_eligible(
     """Fast 1-swap FG-guided seeding to establish initial `FG > Base` incumbents."""
     elig, _all_fg, scored_eff, _checked, tk_box = state
     gear_rank, mini_sig = eff_tables
-    n_centers = 10
+    starts, ids = neighbors
+    width = len(ids) + 2 * (starts[7] - starts[6])
+    n_centers = min(limit, max(1, FG_MAX_BATCH // width))
     centers = [v[2] for v in nlargest(n_centers, elig.values(), key=itemgetter(0))]
     if len(centers) < n_centers:
         for row in selection.genomes[:n_centers].tolist():
@@ -182,19 +186,17 @@ def _seed_fg_eligible(
                 centers.append(key)
                 if len(centers) >= n_centers:
                     break
-    for _ in range(3):
+    while centers:
         nb = _one_swap_batch(np.asarray(centers, dtype=np.int32), *neighbors)
         keep_idx, keep_ek = _fresh_eff_with_keys(nb, gear_rank, mini_sig, scored_eff)
         if not keep_idx:
             break
         old_tk = tk_box[0]
-        floor_i = int(old_tk + 0.5) if len(elig) >= limit else 0
+        floor_i = ceil(old_tk)
         _score_and_record_fg(nb[keep_idx], evaluators, eff_tables, state, floor_i, limit, inputs, keep_ek)
-        if len(elig) >= limit and tk_box[0] <= old_tk + 0.5:
+        if len(elig) >= limit and tk_box[0] <= old_tk:
             break
         centers = [v[2] for v in nlargest(n_centers, elig.values(), key=itemgetter(0))]
-        if not centers:
-            break
 
 
 def _rank_fg(all_fg: dict, elig: dict, base_eff: set[bytes], limit: int, proof_floor: int) -> ExactFgSolve:
@@ -225,33 +227,15 @@ def _prepare_fg_seed_state(
     evaluate_fg: FgBatchEvaluator,
     limit: int,
 ) -> tuple[set[bytes], tuple[dict, dict, set, dict, list[float]]]:
-    """Score the selection and Base seeds once. Their floors already cover every retained seed."""
-    gear_rank, mini_sig = dual.gear_rank, dual.mini_sig
+    """Start with the exact Base page. Its strict eligibility floors also certify every miss."""
     stats, scores = selection.base_stats, selection.scores
-    pool = dual.seed_pool
-    if pool is not None:
-        sp_g, sp_r, sp_s = pool
-        if len(sp_g) > 1024:
-            pick = np.argpartition(-sp_r[:, 0], 1024)[:1024]
-            sp_g, sp_r, sp_s = sp_g[pick], sp_r[pick], sp_s[pick]
-        stats = np.vstack((stats, sp_s))
-        scores = np.concatenate((scores, sp_r[:, 0]))
-    all_fg = evaluate_fg(stats, scores.astype(np.int64) + 1)
-    base_keys = effective_keys(selection.genomes, gear_rank, mini_sig)
+    required = scores.astype(np.int64) + 1
+    all_fg = evaluate_fg(stats, required)
+    base_keys = effective_keys(selection.genomes, dual.gear_rank, dual.mini_sig)
     base_eff = set(base_keys)
-    scored_eff, checked_floor, tk_box = base_eff.copy(), {}, [0.0]
-    fg_state = ({}, all_fg, scored_eff, checked_floor, tk_box)
-
-    def record(batch, keys):
-        stat_keys = list(unpack_totals(batch[2]))
-        for score, key in zip(batch[1][:, 0].tolist(), stat_keys, strict=True):
-            if key not in all_fg and score + 1 < checked_floor.get(key, 1 << 60):
-                checked_floor[key] = score + 1
-        _record_fg_winners(batch, zip(keys, stat_keys, strict=True), fg_state, int(tk_box[0] + 0.5), limit)
-
-    record((selection.genomes, selection.results, selection.base_stats), base_keys)
-    if pool is not None:
-        idx, keys = _fresh_eff_with_keys(sp_g, gear_rank, mini_sig, scored_eff)
-        if idx:
-            record((sp_g[idx], sp_r[idx], sp_s[idx]), keys)
-    return base_eff, fg_state
+    stat_keys = list(unpack_totals(stats))
+    checked = {key: score for key, score in zip(stat_keys, required.tolist(), strict=True) if key not in all_fg}
+    state = ({}, all_fg, base_eff.copy(), checked, [0.0])
+    batch = selection.genomes, selection.results, stats
+    _record_fg_winners(batch, zip(base_keys, stat_keys, strict=True), state, 0, limit)
+    return base_eff, state

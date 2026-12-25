@@ -4,12 +4,14 @@ from itertools import product
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.solver.projection import build, propagate, possible
 
 
-def test_suffix_limits_match_every_gear_completion():
+@pytest.mark.parametrize("capped", [False, True])
+def test_suffix_limits_match_every_gear_completion(capped):
     rng = np.random.default_rng(397)
     items = rng.integers(0, 13, (12, 6))
     items[1, 1:5] = items[0, 1:5]
@@ -19,7 +21,7 @@ def test_suffix_limits_match_every_gear_completion():
     w[6] = w[7]
     pairs = ((1, 2), (1, 3), (1, 4), (3, 4))
     targets = rng.uniform(100, 280, (len(pairs), 161, 161))
-    tables = propagate(targets, items, starts, w, 240.0)
+    tables = propagate(targets, items, starts, w, 240.0, capped)
     for axes, need, limits in zip(pairs, targets, tables, strict=True):
         for s in range(6):
             ids = np.array(list(product(*np.arange(2 * s, 12).reshape(-1, 2))))
@@ -27,13 +29,15 @@ def test_suffix_limits_match_every_gear_completion():
             loss = w[2 * s :].reshape(-1, 2).max(axis=1).sum() - w[ids].sum(axis=1)
             for c, f in [(0, 0), (55, 71), (134, 122), (159, 159)]:
                 x, y = c + totals[:, axes[0]], f + totals[:, axes[1]]
+                if capped and axes[1] == 2:
+                    y = np.minimum(y, 160)
                 valid = (x <= 160) & (y <= 160)
                 expected = (240.0 - need[x[valid], y[valid]] - loss[valid]).max(initial=-1e18)
                 np.testing.assert_allclose(limits[s, c, f], expected)
 
     # An unreachable pair must not suppress any other pair or inherit its entries.
     targets[1] = 1e18
-    sparse = propagate(targets, items, starts, w, 240.0)
+    sparse = propagate(targets, items, starts, w, 240.0, capped)
     assert np.all(sparse[1, :6] == -1e18)
     np.testing.assert_array_equal(sparse[[0, 2, 3]], tables[[0, 2, 3]])
 
@@ -238,3 +242,30 @@ def test_projected_union_visits_overlaps_once_and_preserves_joint_bounds():
     remaining, done = _walk_pieces(args, 1, consume, gate=gate)
     assert done and len(remaining) == 0
     assert sorted(visited) == [(0, 3), (1, 2), (1, 3)]
+
+
+def test_projection_keeps_capped_fever_for_every_gem_residue_and_gear_overflow():
+    dual, p, region = _timing_problem()
+    items, _, _, fixed = dual.space
+    items[:] = 0
+    fixed[3:5] = 60, 69
+    region[0][0, :2] = 100, 0
+    region[3][0, [5, 7]] = 160
+    curves = stat_curves()
+    cm, fm, pp = [curves.f64[k] for k in ("Combo Multiplier", "Fever Multiplier", "Perfect Points")]
+    x, y = np.ogrid[:91, :91]
+    for start in (154, 155, 156, 157, 158, 159, 160, 161, 165):
+        # One gear slot supplies the last six FM. Check the prefixes before and after it.
+        fixed[2] = start - 6
+        items[4, 2] = 6
+        power = pp[85] + fixed[5] + 12 * 90
+        unit = (power - 12 * (x + y)) * cm[np.minimum(160, 72 + 2 * x)]
+        base = 60 * np.floor(unit) + 40 * np.floor(unit * fm[np.minimum(160, start + 3 * y)])
+        gems = max(0, (160 - start + 2) // 3)
+        score = 100 * np.floor((power - 12 * gems) * cm[72] * fm[160])
+        assert score > base[x + y <= 90].max()
+        gate = build(region, dual, p, curves, score)
+        assert gate[0].size
+        for depth in range(7):
+            stats = fixed[:5] + (items[4, :5] if depth >= 3 else 0)
+            assert possible(gate, depth, stats, 0.0, 0.8), (start, depth)

@@ -18,7 +18,7 @@ from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_fronti
 from gear_optimizer.frontier.timeline_producer import GRID_SIZE
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_keys
-from gear_optimizer.solver.search_contracts import FgExtractRequest, PincerDual, PincerScanRequest, PincerScanResult
+from gear_optimizer.solver.search_contracts import INACTIVE_SLACK, FgExtractRequest, PincerDual, PincerScanRequest, PincerScanResult
 from gear_optimizer.solver.search_inputs import SearchInputs
 
 from . import (
@@ -250,7 +250,7 @@ def eval_seed_and_polish(
 
 
 def _decode_voronoi_slacks(arr: np.ndarray) -> np.ndarray:
-    out = np.where(arr > VORONOI_NEG_INF // 2, arr.astype(np.float64) / VORONOI_SLACK_SCALE, -1.0e18)
+    out = np.where(arr > VORONOI_NEG_INF // 2, arr.astype(np.float64) / VORONOI_SLACK_SCALE, INACTIVE_SLACK)
     return np.where(arr >= VORONOI_POS_INF - 1_000_000, 1.0e18, out)
 
 

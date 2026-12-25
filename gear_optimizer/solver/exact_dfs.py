@@ -10,7 +10,8 @@ import numpy as np
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER, STAT_GEM_GAIN_NORMAL
 
-from .exact_bnb import _FG_SEED_CHUNK, _SUB_BINS
+from .exact_bnb import _SUB_BINS
+from .search_contracts import INACTIVE_SLACK
 from .lagrangian_dual import EMPTY_MINIS, price_stats, rank_mini, row_worth
 from .projection import EMPTY, possible
 
@@ -369,11 +370,11 @@ def _walk_pieces(
     if gate[0].size:
         # The projection bounds the whole region. Walk its outer envelope once,
         # then require every price and stat constraint of one original subbox.
-        live = np.flatnonzero(np.diag(v_sl) > -1e17)
+        live = np.flatnonzero(np.diag(v_sl) > INACTIVE_SLACK)
         if not live.size:
             return buf[:0], True
         bins = live[:, None] * _SUB_BINS + np.arange(_SUB_BINS)
-        active = bins[b_sl[bins, live[:, None]] > -1e17]
+        active = bins[b_sl[bins, live[:, None]] > INACTIVE_SLACK]
         v_sl = v_sl[live].max(axis=0, keepdims=True)
         v_cp = v_cp[live].max(axis=0, keepdims=True)
         v_pmn = v_pmn[live].min(axis=0, keepdims=True)
@@ -384,10 +385,10 @@ def _walk_pieces(
     pos_prices = np.ascontiguousarray(np.maximum(tot_prices, 0.0), dtype=np.float64)
     for m in order:
         if not gate[0].size:
-            if v_sl[m, m] - slack_drop <= -1e17:
+            if v_sl[m, m] - slack_drop <= INACTIVE_SLACK:
                 continue
             start = m * _SUB_BINS
-            active = start + np.flatnonzero(b_sl[start : start + _SUB_BINS, m] > -1e17)
+            active = start + np.flatnonzero(b_sl[start : start + _SUB_BINS, m] > INACTIVE_SLACK)
         if not active.size:
             continue
         if bounds is None:
@@ -418,8 +419,7 @@ def _walk_pieces(
             written += w
             if on_chunk is None and not done:
                 return buf[:written], False
-            # Batch small remainders after the first improvement, but apply bulk scores before the next piece.
-            if on_chunk is not None and written and (written == chunk_size or (is_fg and (slack_drop == 0.0 or written >= _FG_SEED_CHUNK))):
+            if on_chunk is not None and written and (written == chunk_size or is_fg):
                 current = buf[:written]
                 if not done:
                     # The previous floor is conservative. Only chunk k+2 sees an improvement in k.

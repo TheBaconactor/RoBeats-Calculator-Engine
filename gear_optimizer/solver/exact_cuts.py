@@ -6,7 +6,7 @@ import numpy as np
 
 from gear_optimizer.core.jit_setup import bounded_threads, jit, prange
 
-from .exact_bnb import _MAX_VERTICES, _MIN_CUT_GAIN
+from .search_contracts import INACTIVE_SLACK, MAX_VORONOI_VERTICES, SLACK_UNIT
 from .exact_dual import (
     _SUBGRAD_STEPS,
     _cell_relief,
@@ -41,9 +41,9 @@ def _pincer_batch(space, points, pp_box, max_pre_pp, keys, starts):
     return lams, mus, wins
 
 
-def active_cuts(slacks, start=0):
+def _active_cuts(slacks):
     diag = np.diag(slacks)
-    act = start + np.flatnonzero(diag[start:] > -1.0e17)
+    act = np.flatnonzero(diag > INACTIVE_SLACK)
     return act[np.argsort(-diag[act])]
 
 
@@ -74,7 +74,7 @@ def _add_base_cuts(space, curves, pp_box, cells, dual, scan_res, cut_cells):
     values, prices, relief = dual
     ft, ff = cells
     slacks, post = scan_res
-    active = active_cuts(slacks)
+    active = _active_cuts(slacks)
 
     def propose(wave, parents):
         u, cm, fm = np.asarray(wave).T
@@ -86,11 +86,11 @@ def _add_base_cuts(space, curves, pp_box, cells, dual, scan_res, cut_cells):
             m = parents[i]
             before = values[m] + relief[cell, m] - prices[m, 1] * x - prices[m, 2] * y
             after = v[i] + r[cell, i] - p[i, 1] * x - p[i, 2] * y
-            if after < before - _MIN_CUT_GAIN:
+            if after < before - SLACK_UNIT:
                 take.append(i)
         return (v, p, r.T), take
 
-    budget = min(6, _MAX_VERTICES - len(prices))
+    budget = MAX_VORONOI_VERTICES - len(prices)
     (values, prices, rows), added = _extend((values, prices, relief.T), active, post[active], cut_cells, budget, propose)
     return values, prices, rows.T, added
 
@@ -107,7 +107,7 @@ def _add_pincer_cuts(pool, curves, pp_box, mm, dual, scan, seen):
     """Keep primal witnesses even when their corresponding cut is rejected."""
     space, ids = pool.signed
     points = curves.f64["Perfect Points"]
-    active = active_cuts(scan.slacks)
+    active = _active_cuts(scan.slacks)
     u, cm, fm = scan.witnesses[active].T
     keys = np.column_stack((mm[u, 0], mm[u, 2], cm, fm, scan.pre[active], scan.caps[active]))
     wins = []
@@ -117,8 +117,8 @@ def _add_pincer_cuts(pool, curves, pp_box, mm, dual, scan, seen):
         wins.append(rows)
         cuts = lam, mu, *_eval_10p_caps_batch(space, points, pp_box, pool.max_pre_pp, lam, mu)
         take = [i for i, key in enumerate(wave)
-                if _pincer_bound(cuts, i, key) < _pincer_bound(dual, parents[i], key) - _MIN_CUT_GAIN]
+                if _pincer_bound(cuts, i, key) < _pincer_bound(dual, parents[i], key) - SLACK_UNIT]
         return cuts, take
 
-    updated, added = _extend(dual, active, keys, seen, min(8, _MAX_VERTICES - len(dual[0])), propose)
+    updated, added = _extend(dual, active, keys, seen, MAX_VORONOI_VERTICES - len(dual[0]), propose)
     return *updated, winner_ids(ids, np.vstack(wins)) if wins else [], added

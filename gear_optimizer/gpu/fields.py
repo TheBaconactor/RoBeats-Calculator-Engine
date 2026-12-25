@@ -6,10 +6,14 @@ from gear_optimizer.frontier.timeline_producer import GRID_SIZE
 from gear_optimizer.gamedata import COMBO_RAMP_NOTES
 from gear_optimizer.rules import GEM_BUDGET
 
+from gear_optimizer.solver.search_contracts import (
+    FG_MAX_BATCH, MAX_GENOMES, MAX_VORONOI_VERTICES, VORONOI_SLACK_SCALE as VORONOI_SLACK_SCALE,
+    VORONOI_SUB_BINS, VORONOI_SUB_SIDE as VORONOI_SUB_SIDE,
+)
+
 from .runtime import ti
 
 GPU_SLOTS = 3  # Concurrent resident song contexts per GPU process (slot 0 is the single-song default).
-MAX_GENOMES = 7040  # Batch capacity for exact GPU gem evaluation and on-device 1-swap polish.
 MAX_SLOTS = 9  # 6 gear + 3 minis
 MAX_ITEMS = 65536  # Items per song (id 0 is the empty slot).
 ITEM_STAT_DIM = 10  # PP, CM, FM, FT, FF, Beat, Vibe, Rush, Flow, Chill
@@ -23,17 +27,12 @@ GA_RESULT_COLS = 7  # score, FT, FF, PP, CM, FM and element gems
 # Dual-ceiling Voronoi + 8x8 sub-box + FG Pincer scan tables (Base and FG).
 MAX_VORONOI_SURFACES = 16384
 MAX_PINCER_SURFACES = 131072
-MAX_VORONOI_VERTICES = 32
-VORONOI_SUB_SIDE = 8
-VORONOI_SUB_BINS = VORONOI_SUB_SIDE * VORONOI_SUB_SIDE
-VORONOI_SLACK_SCALE = 1000.0
 VORONOI_NEG_INF = -2000000000
 VORONOI_POS_INF = 2000000000
 VORONOI_PINCER_K = 12
 VORONOI_PINCER_COST_ROWS = VORONOI_PINCER_K + 3  # rows 0..K: exact 2D (a, b); K+1: CM; K+2: FM
 MAX_SWAP_CENTERS = 16
 # GPU exact Force Greats (FG) batch gem scorer dimensions.
-FG_MAX_BATCH = 4096
 FG_CELL_LANES = 32
 FG_SURF_CHUNK = 16
 FG_MAX_WORK = 131072

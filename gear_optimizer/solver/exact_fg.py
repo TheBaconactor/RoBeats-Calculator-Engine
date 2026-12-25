@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-from math import ceil, comb, prod
+from math import ceil
 
 import numpy as np
 
 from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierScoringBundle
 from gear_optimizer.frontier.timeline_producer import TimelineFrontierGridPayload
+from gear_optimizer.gamedata import COMBO_RAMP_NOTES
 from gear_optimizer.rules import GEM_BUDGET
 
 from .exact_bnb import (
-    _FG_STREAM_CHUNK,
-    _PROBE_CHUNK,
     DualState,
     ExactFgSolve,
     FgSearchContext,
@@ -21,7 +20,6 @@ from .exact_bnb import (
 from .exact_dual import (
     _PINCER_K_MAX,
     _eval_10p_caps_batch,
-    _fg_dual_ceiling_jit,
     _precompute_pincer_costs,
 )
 from .exact_fg_scoring import (
@@ -34,7 +32,7 @@ from .exact_fg_scoring import (
 from .exact_regions import _filter_fg_dual, _solve_fg_region, timing_seeds
 from .loadout_selection import LoadoutSelection
 from .projection import build
-from .search_contracts import FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
+from .search_contracts import FG_MAX_BATCH, FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
 from .search_inputs import SearchInputs
 
 
@@ -44,13 +42,13 @@ def _init_pincer_dual(dual: DualState, points: np.ndarray):
     pp_box = int(dual.min_s[0]), int(dual.max_s[0])
     costs = _precompute_pincer_costs(points, pp_box[0], gems6, _PINCER_K_MAX)
     z_cm, z_fm, z_ft, z_ff = -gems6[1:5, 5] / gems6.diagonal()[1:5]
+    pp0 = float(dual.init_prices[0, 0])
     base_lams = np.vstack((
         dual.init_prices,
         np.array([
             [0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.8, 1.5, 1.5, 0.8, 0.8],
-            [0.8, z_cm, z_fm, 0.0, 0.0],
-            [0.8, z_cm, z_fm, z_ft, z_ff],
+            [pp0, z_cm, z_fm, 0.0, 0.0],
+            [pp0, z_cm, z_fm, z_ft, z_ff],
             [0.0, z_cm, z_fm, z_ft, z_ff],
         ], dtype=np.float64),
     ))
@@ -66,7 +64,7 @@ def solve_fg_exact(
     *,
     limit: int,
     context: FgSearchContext,
-    stream_chunk: int = _FG_STREAM_CHUNK,
+    stream_chunk: int = FG_MAX_BATCH,
 ) -> ExactFgSolve:
     """Find provably optimal `#1..#limit` eligible Force Greats loadouts (`FG > Base`) via GPU Pincer BnC."""
     bundle, payload = frontiers
@@ -78,14 +76,15 @@ def solve_fg_exact(
     elig, all_fg, scored_eff, _checked_floor, tk_box = fg_state
 
     total_notes = timed.fg_inputs.total_notes
-    notes = (min(total_notes, 100), max(0, total_notes - 100))
+    notes = (min(total_notes, COMBO_RAMP_NOTES), max(0, total_notes - COMBO_RAMP_NOTES))
     margin = float(total_notes) + 4.0
     mn, mx = dual.min_s.tolist(), dual.max_s.tolist()
     cmfm_box, ftff_box = (mn[1], mx[1], mn[2], mx[2]), (mn[3], mx[3], mn[4], mx[4])
     points = curves.f64["Perfect Points"]
 
     def extract_at(thresh, d_pair, surface_id):
-        c_pp = great_cost(points[fg_dual.min_s[0]])
+        assert fg_dual is not None
+        c_pp = great_cost(float(points[int(fg_dual.min_s[0])]))
         return context.extract_fg(FgExtractRequest(
             bundle, timed.timeline_key, payload, inputs.ftff_shortlist, notes, cmfm_box, ftff_box, d_pair, thresh, c_pp,
             shortlist_token=inputs.shortlist_token, surface_id=surface_id,
@@ -100,9 +99,7 @@ def solve_fg_exact(
     if 0 < len(elig) < limit:
         expand_neighbors()
     fg_dual = dual
-    counts = inputs.slot_count.tolist()
-    pool_size = prod(max(1, c) for c in counts[:6]) * comb(counts[6], 3)
-    large_pool = pool_size > min(_PROBE_CHUNK, stream_chunk)
+    large_pool = dual.pool_size > stream_chunk
     if len(elig) < limit:
         cached_zero_sid = next_surface_id()
         cached_zero = extract_at(0.0, (dual.init_values, dual.init_prices), cached_zero_sid)
@@ -141,21 +138,14 @@ def solve_fg_exact(
         keep_idx, keep_ek = _fresh_eff_with_keys(genomes, gear_rank, mini_sig, scored_eff)
         if not keep_idx:
             return
-        floor_i = int(tk_box[0] + 0.5) if len(elig) >= limit else 0
+        floor_i = ceil(tk_box[0])
         _score_and_record_fg(genomes[keep_idx], context, eff_tables, fg_state, floor_i, limit, inputs, keep_ek)
 
-    slabs = [tk_box[0]]
-    if len(elig) < limit and large_pool:
-        nn = np.all(base_lams >= 0, axis=1)
-        seed_ref = _fg_dual_ceiling_jit(cached_zero[0], cached_zero[2], cached_zero[3], base_lams[nn],
-                                       base_ve[nn, GEM_BUDGET], curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
-        if seed_ref <= 0.0 and selection.scores.size:
-            seed_ref = float(selection.scores[0])
-        slabs = [seed_ref * f for f in (0.92, 0.80, 0.65, 0.45, 0.20) if seed_ref > 0.0] + [0.0]
+    # Until the board fills, the last retained Base score is a useful first target.
+    # Only the real board floor can close the proof.
+    slabs = (float(selection.scores[-1]), 0.0) if large_pool and len(elig) < limit and len(selection.scores) else (0.0,)
     ext_pair = np.ascontiguousarray(base_ve[:, GEM_BUDGET]), base_lams
     for slab_t in slabs:
-        if len(elig) >= limit and tk_box[0] >= slab_t and slab_t > 0.0 and len(slabs) > 1:
-            break
         t_start = eff_tk()
         if t_start == 0.0 and cached_zero is not None:
             region, reg_sid = cached_zero, cached_zero_sid
@@ -163,23 +153,25 @@ def solve_fg_exact(
             reg_sid = next_surface_id()
             region = extract_at(t_start, ext_pair, reg_sid)
         if len(region[0]):
-            pool = fg_dual if cached_zero is not None else _filter_fg_dual(fg_dual, region[2], region[3])
+            pool = fg_dual if region is cached_zero else _filter_fg_dual(fg_dual, region[2], region[3])
             if pool is None:
                 continue
             costs, pincer = (base_costs, base_pincer) if pool is fg_dual else _init_pincer_dual(pool, points)
 
-            def run_pincer(surf, d4, bx, flags, bounds, gpu_state):
-                sub, stride = flags
+            def run_pincer(surf, d4, bx, stride, bounds, gpu_state):
                 sid, next_sid, mode = gpu_state
+                lams_d, mus_d, ve_d, vf_d = d4
+                c_pp_b, min_ft_b, min_ff_b = bounds
+                cost_e, cost_f, w_ov_ff, w_ov_ft = costs
                 return context.pincer_scan(PincerScanRequest(
-                    timed.timeline_key, payload, surf, PincerDual(*d4, *costs[:2]), bx,
-                    eff_tk(), bounds[0], margin, *bounds[1:], *costs[2:],
-                    do_sub=sub, want_alive=True, stride=stride, do_timing=sub and stride == 1,
+                    timed.timeline_key, payload, surf, PincerDual(lams_d, mus_d, ve_d, vf_d, cost_e, cost_f), bx,
+                    eff_tk(), c_pp_b, margin, min_ft_b, min_ff_b, w_ov_ff, w_ov_ft,
+                    do_sub=stride == 1, want_alive=True, stride=stride, do_timing=stride == 1,
                     surface_id=sid, next_surface_id=next_sid, gpu_spans_mode=mode,
                 ))
 
             ops = run_pincer, eff_tk, eval_fg_fresh, project
-            _solve_fg_region(region, pool, pincer, curves, ops, stream_chunk, 0, reg_sid)
+            _solve_fg_region(region, pool, pincer, curves, ops, stream_chunk, reg_sid)
         if len(elig) >= limit and tk_box[0] >= slab_t:
             break
 

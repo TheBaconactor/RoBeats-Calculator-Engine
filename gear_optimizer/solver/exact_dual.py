@@ -477,27 +477,6 @@ def _tighten_box_2d(vr_max, prices, max_shape, multipliers, box4, num_floor):
     return lo_cm, hi_cm, lo_fm, hi_fm
 
 
-@jit(nopython=True, cache=True)
-def _fg_dual_ceiling_jit(sh_e, u_mm, box4, lams_nn, ve_nn, combo, fever):
-    """Sample dual bounds on a 5 by 5 grid to set the initial search floor."""
-    min_cm, max_cm, min_fm, max_fm = box4
-    best = 0.0
-    for u in range(len(sh_e)):
-        a, e, f, g = sh_e[u]
-        ft, ff = u_mm[u, 0], u_mm[u, 2]
-        for i in range(5):
-            cm = min_cm + (max_cm - min_cm) * i // 4
-            al, be = a * combo[cm] + f, e * combo[cm] + g
-            for k in range(5):
-                fm = min_fm + (max_fm - min_fm) * k // 4
-                bound = 1.0e30
-                for j in range(len(ve_nn)):
-                    p = lams_nn[j]
-                    bound = min(bound, ve_nn[j] - p[1]*cm - p[2]*fm - p[3]*ft - p[4]*ff)
-                best = max(best, bound * (al * fever[fm] + be))
-    return best
-
-
 def winner_ids(orig_ids, wins):
     ids = orig_ids[wins]
     ids[:, 6:].sort(axis=1)

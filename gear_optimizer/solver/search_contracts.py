@@ -9,6 +9,16 @@ from gear_optimizer.domain.frontier_types import TimelineFrontierGridPayload
 from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierScoringBundle
 from .ftff_combos import FtffShortlist
 
+# Shared dimensions of the host buffers and the compiled device fields.
+MAX_GENOMES = 7040
+FG_MAX_BATCH = 4096
+MAX_VORONOI_VERTICES = 32
+VORONOI_SUB_SIDE = 8
+VORONOI_SUB_BINS = VORONOI_SUB_SIDE**2
+VORONOI_SLACK_SCALE = 1000.0
+SLACK_UNIT = 1 / VORONOI_SLACK_SCALE
+INACTIVE_SLACK = -1.0e18
+
 Box = tuple[int, int, int, int]
 Surfaces = tuple[np.ndarray, np.ndarray, np.ndarray]
 

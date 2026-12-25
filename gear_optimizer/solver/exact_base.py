@@ -9,7 +9,7 @@ import numpy as np
 from gear_optimizer.frontier.timeline_producer import TimelineFrontierGridPayload
 from gear_optimizer.gamedata import StatCurves
 
-from .exact_bnb import _MAX_VERTICES, _NO_TIMING, _SUB_BINS, BatchEvaluator, DualState, ExactBaseSolve, ExactCallbacks
+from .exact_bnb import _NO_TIMING, _SUB_BINS, BatchEvaluator, DualState, ExactBaseSolve, ExactCallbacks
 from .exact_cuts import _add_base_cuts
 from .exact_dfs import _walk_pieces
 from .exact_dual import (
@@ -20,6 +20,7 @@ from .exact_dual import (
     _reduce_dual_space,
 )
 from .loadout_selection import genome_keys, select_top_effective
+from .search_contracts import MAX_GENOMES, MAX_VORONOI_VERTICES, SLACK_UNIT
 from .search_inputs import SearchInputs
 
 
@@ -45,19 +46,21 @@ def _base_pieces(space, curves, boxes, surfaces, dual, scan, threshold):
     values, prices, relief = dual
     vor = scan((shapes, mm), relief, (values, prices), box, (threshold, False))
     cut_cells = set()
-    for step in range(2):
-        if vor[3][0] > vor[3][1]:
-            return None
-        if step and (np.diag(vor[0]).max() <= 70.0 or len(values) >= _MAX_VERTICES):
+    previous = np.inf
+    while vor[3][0] <= vor[3][1]:
+        slack = np.diag(vor[0]).max()
+        if vor[4] is not None and (slack >= previous or len(prices) == MAX_VORONOI_VERTICES):
             break
+        previous = slack
         values, prices, relief, added = _add_base_cuts(
             space, curves, pp_box, (ft, ff), (values, prices, relief), vor[:2], cut_cells,
         )
-        if step and not added:
+        if not added and vor[4] is not None:
             break
         vor = scan((shapes, mm), relief, (values, prices), vor[3], (threshold, True))
-    if vor[3][0] > vor[3][1]:
+    else:
         return None
+    assert vor[4] is not None
     n = len(prices)
     zeros = np.zeros((n * _SUB_BINS, 2), dtype=np.int32)
     pieces = (vor[0], vor[2], zeros[:n], *vor[4], zeros, _NO_TIMING)
@@ -73,7 +76,7 @@ def solve_base_exact(
     limit: int,
     on_submitted: Callable[[], None] | None = None,
     callbacks: ExactCallbacks,
-    stream_chunk: int = 8_192,
+    stream_chunk: int = MAX_GENOMES,
 ) -> ExactBaseSolve:
     """Find provably optimal `#1..#limit` Base loadouts via capless GPU Voronoi Branch-and-Cut."""
     gear_rank, mini_sig = effective
@@ -102,7 +105,7 @@ def solve_base_exact(
     seen_g = set(genome_keys(all_g))
 
     def current_tk() -> float:
-        return float(sel.scores[-1]) - 1.0e-3 if sel.scores.shape[0] >= limit else 0.0
+        return float(sel.scores[-1]) - SLACK_UNIT if sel.scores.shape[0] >= limit else 0.0
 
     def eval_fresh(genomes: np.ndarray) -> float:
         nonlocal sel, n_eval
@@ -133,5 +136,5 @@ def solve_base_exact(
         _walk_pieces((space, (orig_ids, mini_sig), prices, pieces, False), stream_chunk, eval_fresh)
     if signed is None:
         signed = _reduce_dual_space(space, orig_ids, signed=True)
-    dual = DualState(space, orig_ids, signed, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs, (all_g, all_r, all_s))
+    dual = DualState(space, orig_ids, signed, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs)
     return ExactBaseSolve(sel, dual, n_eval)

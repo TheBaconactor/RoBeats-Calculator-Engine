@@ -6,8 +6,7 @@ Verifies mathematical soundness against brute-force enumeration for BOTH Base an
 - multi-seed eligible FG leaderboard (`FG > Base`) identity through the full Pincer + 10-price dual;
 - explicit counterexample where every Base top-K loadout is non-eligible (`FG == Base`) while true FG winners score
   strictly below Base `#K`;
-- tiny-chunk streaming (`stream_chunk=16`) proving resumable chunked DFS + online bound raising + hierarchical splitting
-  produces byte-identical ranked `#1..#limit` leaderboards against exhaustive brute force;
+- small streaming batches and exact rescans after a floor increase against exhaustive brute force;
 - end-to-end `@pytest.mark.gpu` brute-force parity through the real production GPU callbacks.
 """
 
@@ -681,8 +680,6 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path, monke
 
     # A single swap fills a one-place board. With no eligible Base center, the
     # large-pool search must still sample timing pairs before proving the board.
-    from dataclasses import replace
-
     from gear_optimizer.solver import exact_fg as search
 
     sampled = []
@@ -694,10 +691,9 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path, monke
         return seeds
 
     monkeypatch.setattr(search, "timing_seeds", record_seeds)
-    dual = replace(exact_base.dual, seed_pool=None)
     board = solve_fg_exact(
         inputs, exact_base.selection, (bundle, payload), limit=1, stream_chunk=1,
-        context=_reference_context(dual, pincer, cpu_fg_pincer_extractor(curves), evaluate, cpu_fg),
+        context=_reference_context(exact_base.dual, pincer, cpu_fg_pincer_extractor(curves), evaluate, cpu_fg),
     )
     assert sampled
     _assert_ranked_leaderboard_matches(_collect_exact_fg_eligible(exact_base, board, gear_rank, mini_sig), bf_elig, 1)
@@ -752,10 +748,11 @@ def test_base_stream_size_does_not_restart_the_search():
     assert run(3) == (wide_scans, count)
 
 
-def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monkeypatch):
-    """Exercise small streaming batches, floor updates and FG region splits against exhaustive search."""
+@pytest.mark.parametrize(("seed", "chunk", "scans"), [(42, 3, 1), (2, 3, 1), (2, 64, 2)])
+def test_chunked_streaming_rescans_only_on_a_higher_floor(tmp_path, seed, chunk, scans):
+    """Check both an unchanged floor and a successful probe against exhaustive search."""
     inputs, gear_rank, mini_sig = _synthetic_inputs(
-        "Rush", "Chill", seed=42, mode="precise", n_minis=6, burst_chart=True
+        "Rush", "Chill", seed=seed, mode="precise", n_minis=6, burst_chart=True
     )
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
     evaluate = _cpu_eval_factory(inputs)
@@ -819,21 +816,20 @@ def test_capless_chunked_streaming_and_splitting_match_bruteforce(tmp_path, monk
             memo=fg_memo,
         )
 
-    # A small buffer must not force another Pincer pass once exact timing cells are available.
-    monkeypatch.setattr("gear_optimizer.solver.exact_regions._PROBE_CHUNK", 3)
+    # Only the larger prefix contains enough new winners to raise this board.
     exact_fg = solve_fg_exact(
         inputs,
         exact_base.selection,
         (bundle, payload),
         limit=limit,
         context=_reference_context(exact_base.dual, pincer, cpu_fg_pincer_extractor(inputs.curves), evaluate, cpu_fg),
-        stream_chunk=16,
+        stream_chunk=chunk,
     )
     got_fg_elig = _collect_exact_fg_eligible(exact_base, exact_fg, gear_rank, mini_sig)
     _assert_ranked_leaderboard_matches(got_fg_elig, bf_fg_elig, limit)
-    # The first seed raises the floor. The second, tighter scan supplies the final DFS proof.
-    assert len(exact_scans) == 2
-    assert exact_scans[0][0] < exact_scans[1][0]
+    assert len(exact_scans) == scans
+    if scans == 2:
+        assert exact_scans[0][0] < exact_scans[1][0]
     assert all(timing for _, timing in exact_scans)
 
 
@@ -1153,7 +1149,7 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor(monkeypatch):
     assert calls_late == [("fg", [120, 120, 120]), ("base", 2)]
     assert early_board == late_board
 
-    monkeypatch.setattr("gear_optimizer.solver.exact_fg_scoring._FG_SEED_CHUNK", len(genomes))
+    monkeypatch.setattr("gear_optimizer.solver.exact_fg_scoring.FG_MAX_BATCH", len(genomes))
     assert run(0, streamed=True) == (calls_early, early_board)
 
 
@@ -1285,18 +1281,18 @@ def _one_fg_piece(slack):
     return SimpleNamespace(space=space, orig_ids=ids, mini_sig=ids), np.zeros((1, 5)), scan
 
 
-def test_wide_fg_seed_leaves_proof_bounds_intact_on_overflow(monkeypatch):
-    from gear_optimizer.solver.exact_regions import _fg_dual_seed_chunk, _pincer_pieces
+def test_budgeted_direct_walk_leaves_proof_bounds_intact_on_overflow():
     from gear_optimizer.solver.exact_dfs import _walk_pieces
+    from gear_optimizer.solver.exact_regions import _pincer_pieces
 
     dual, prices, scan = _one_fg_piece(300.0)
     bounds = _pincer_pieces(scan)
-    # The seed band admits losses up to 100. The proof still has to consider all four.
     dual.space[0][:4, 5] = [300, 200, 100, 0]
-    np.testing.assert_array_equal(_fg_dual_seed_chunk(dual, prices, bounds)[:, 0], [0, 1])
-    monkeypatch.setattr("gear_optimizer.solver.exact_regions._FG_SEED_CHUNK", 1)
-    assert len(_fg_dual_seed_chunk(dual, prices, bounds)) == 0
     args = dual.space, (dual.orig_ids, dual.mini_sig), prices, bounds, True
+    # A budgeted pass stops cleanly at raw_limit without mutating proof bounds, returning all rows seen so far.
+    partial, done = _walk_pieces(args, 4, raw_limit=2)
+    assert not done
+    np.testing.assert_array_equal(partial[:, 0], [0, 1])
     rows, done = _walk_pieces(args, 4)
     assert done
     np.testing.assert_array_equal(rows[:, 0], [0, 1, 2, 3])
