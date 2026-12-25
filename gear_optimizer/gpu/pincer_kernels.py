@@ -356,7 +356,7 @@ def _pincer_scan_row(
                             if pt_alive != 0:
                                 prev_m, prev_sl = res[2], res[3]
                             elif corner_only:
-                                pt_alive = _pincer_tile_step_up(spec, ft, ff, b0_vec, tile, tinfo)
+                                pt_alive = _pincer_tile_step_up(spec, ft, ff, sh, sg, b0_vec, tile, tinfo, sd_gains)
                             if pt_alive != 0:
                                 if fm_a < row_fm_lo:
                                     row_fm_lo = fm_a

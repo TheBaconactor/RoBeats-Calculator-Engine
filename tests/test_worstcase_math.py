@@ -848,3 +848,76 @@ def test_projection_inverse_o1_jskip_and_parallel_match_exact() -> None:
     assert np.array_equal(r1[0], r4[0])
     assert np.array_equal(r1[1], r4[1])
     assert np.array_equal(r1[2], r4[2])
+
+
+@pytest.mark.gpu
+def test_pincer_4corner_bilinear_tile_dominance_sound() -> None:
+    """Coarse-stride (`stride=4, 8`, `do_sub=False`) GPU Pincer with 4-corner bilinear tile dominance
+    for k=0, Step-Up, and Step-Down must be a 100% sound superset of exact `stride=1` survival (box + alive)."""
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+    from gear_optimizer.gpu.exact_search import voronoi_pincer_scan
+    from gear_optimizer.solver.exact_dual import _eval_10p_caps_batch, _precompute_pincer_costs
+    from gear_optimizer.solver.search_contracts import PincerDual, PincerScanRequest
+    from tests.test_exact_bnb import _synthetic_inputs
+
+    inputs, _, _ = _synthetic_inputs("Rush", "Chill", seed=101, mode="precise", n_minis=4, burst_chart=True)
+    curves = stat_curves()
+    payload = build_timeline_payload(inputs.timed_song, curves)
+    points = curves.f64["Perfect Points"]
+    gems6 = np.diag([2, 2, 3, 3, 3, 0]).astype(np.int64)
+    gems6[:, 5] = [0, 0, 0, 3, 6, 12]
+    items6 = np.zeros((10, 6), dtype=np.int64)
+    for i in range(10):
+        items6[i] = [12, 8 + (i % 3) * 4, 8 + (i % 4) * 3, 6 + (i % 5) * 4, 6 + (i % 4) * 5, 40 + i * 10]
+    starts = np.array([0, 1, 2, 3, 4, 5, 6, 10], dtype=np.int64)
+    space = (items6, starts, gems6, np.zeros(6, dtype=np.int64))
+    lams = np.array(
+        [[0.8, 2.0, 2.0, 1.5, 1.5], [0.8, 0.0, 4.0, 2.0, 0.5], [0.8, -0.5, 2.0, 1.0, 1.0]],
+        dtype=np.float64,
+    )
+    mus = np.array(
+        [[0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0, 4.0]],
+        dtype=np.float64,
+    )
+    ve, vf = _eval_10p_caps_batch(space, points, (0, MAX_STAT), MAX_STAT, lams, mus)
+    elem_cost, free_cost, w_ov_m_ff, w_ov_m_ft = _precompute_pincer_costs(points, 0, gems6, 12)
+
+    # Mix surfaces spanning near-base (killed by k=0/Step-Up/Step-Down) and clearly-above-base survivors.
+    n_u = 24
+    eff = np.empty((n_u, 4), dtype=np.float32)
+    grt = np.empty((n_u, 4), dtype=np.float32)
+    mm = np.empty((n_u, 4), dtype=np.int32)
+    for u in range(n_u):
+        ft = 20 + (u % 6) * 15
+        ff = 20 + (u // 6) * 25
+        scale = 0.8 + 0.35 * (u % 5)
+        eff[u] = [scale * 18.0, scale * 10.0, scale * 8.0, scale * 5.0]
+        grt[u] = [1.0, 0.8, 0.6, 0.4]
+        mm[u] = [ft, ft, ff, ff]
+    box = (10, 110, 10, 110)
+    dual = PincerDual(lams, mus, ve, vf, elem_cost, free_cost)
+    exact = voronoi_pincer_scan(
+        PincerScanRequest(
+            inputs.timed_song.timeline_key, payload, (eff, grt, mm), dual,
+            box, 20_000.0, 20.0, 50.0, 10, 10, w_ov_m_ff, w_ov_m_ft,
+            do_sub=False, want_alive=True, stride=1, do_timing=False,
+        ),
+        lambda: False,
+    )
+    assert exact.alive is not None and exact.alive.any() and not exact.alive.all()
+    for stride in (4, 8):
+        coarse = voronoi_pincer_scan(
+            PincerScanRequest(
+                inputs.timed_song.timeline_key, payload, (eff, grt, mm), dual,
+                box, 20_000.0, 20.0, 50.0, 10, 10, w_ov_m_ff, w_ov_m_ft,
+                do_sub=False, want_alive=True, stride=stride, do_timing=False,
+            ),
+            lambda: False,
+        )
+        assert coarse.alive is not None
+        # Soundness: every stride=1 survivor must remain alive at coarse stride, and box must cover exact.box.
+        assert np.all(coarse.alive[exact.alive])
+        assert coarse.box[0] <= exact.box[0] and coarse.box[1] >= exact.box[1]
+        assert coarse.box[2] <= exact.box[2] and coarse.box[3] >= exact.box[3]
+        # Effectiveness: coarse 4-corner screening must actually prune dominated surfaces.
+        assert not coarse.alive.all()
