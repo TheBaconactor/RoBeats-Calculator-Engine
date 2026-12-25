@@ -56,6 +56,9 @@ def _fresh_eff_with_keys(
     return keep_idx, keep_ek
 
 
+_MAX_INELIGIBLE_EFF = 500_000
+
+
 @dataclass(slots=True)
 class FgSearchState:
     """Mutable incumbent state tracked across Force Greats seeding and exact search."""
@@ -63,8 +66,25 @@ class FgSearchState:
     elig: dict[bytes, tuple[int, tuple[int, ...], tuple[int, ...], np.ndarray, np.ndarray]] = field(default_factory=dict)
     all_fg: dict[tuple[int, ...], Any] = field(default_factory=dict)
     scored_eff: set[bytes] = field(default_factory=set)
+    ineligible_eff: set[bytes] = field(default_factory=set)
+    ineligible_chunks: list[tuple[list[bytes], np.ndarray | None]] = field(default_factory=list)
+    ineligible_count: int = 0
     checked_floor: dict[tuple[int, ...], int] = field(default_factory=dict)
     tk: float = 0.0
+
+    def materialize_ineligible(self) -> set[bytes]:
+        """Materialize deferred `FG <= Base` chunks only when a refill pass actually runs."""
+        if self.ineligible_chunks:
+            inelig = self.ineligible_eff
+            for eks, perm in self.ineligible_chunks:
+                if len(inelig) >= _MAX_INELIGIBLE_EFF:
+                    break
+                if perm is None:
+                    inelig.update(eks)
+                else:
+                    inelig.update(eks[i] for i in perm.tolist())
+            self.ineligible_chunks.clear()
+        return self.ineligible_eff
 
 
 def _refresh_tk(state: FgSearchState, limit: int) -> None:
@@ -151,6 +171,17 @@ def _score_and_record_fg(
 
     base_res, base_stats, winners = evaluators.evaluate_bulk(genomes, min_fg_floor)
     all_fg.update(winners)
+    # Defer `FG <= Base` set hashing unless a refill pass actually runs (zero cost on single-pass songs).
+    if not winners and min_fg_floor > 0 and state.ineligible_count < _MAX_INELIGIBLE_EFF:
+        bscores = base_res[:, 0]
+        if int(bscores.min()) >= min_fg_floor - 1:
+            state.ineligible_chunks.append((eks, None))
+            state.ineligible_count += len(eks)
+        else:
+            perm = np.flatnonzero(bscores >= min_fg_floor - 1)
+            if perm.size:
+                state.ineligible_chunks.append((eks, perm))
+                state.ineligible_count += int(perm.size)
     # Only small batches consult the miss cache. Retaining every streamed
     # miss would make memory grow with the exhaustive search.
     stat_keys = unpack_totals(base_stats)

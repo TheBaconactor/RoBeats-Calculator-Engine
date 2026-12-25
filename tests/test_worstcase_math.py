@@ -710,6 +710,34 @@ def test_solve_fg_exact_prior_state_refill_matches_fresh_search(tmp_path) -> Non
     assert eval_fg_calls >= calls_before_refill
 
 
+def test_fg_state_defers_and_materializes_only_base_proved_ineligible_rows() -> None:
+    """Only rows with `Base + 1 >= min_fg_floor` that missed FG are unconditionally `FG <= Base`;
+    rows with `Base + 1 < min_fg_floor` must NOT be marked permanently ineligible for lower-floor refills."""
+    from gear_optimizer.solver.exact_bnb import FgSearchContext
+    from gear_optimizer.solver.exact_fg_scoring import FgSearchState, _score_and_record_fg
+
+    genomes = np.array([[1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 5, 6, 7, 8, 10]], dtype=np.int32)
+    base_res = np.array([[999, 0, 0, 0, 0, 0, 0], [500, 0, 0, 0, 0, 0, 0]], dtype=np.int32)
+    base_stats = np.zeros((2, 7), dtype=np.int32)
+    state = FgSearchState()
+    ctx = FgSearchContext(
+        dual=None,  # type: ignore[arg-type]
+        pincer_scan=None,  # type: ignore[arg-type]
+        extract_fg=None,  # type: ignore[arg-type]
+        evaluate_batch=None,  # type: ignore[arg-type]
+        evaluate_fg=None,  # type: ignore[arg-type]
+        evaluate_bulk=lambda _g, _fl: (base_res, base_stats, {}),
+    )
+    eks = [b"base-ge-floor", b"base-lt-floor"]
+    _score_and_record_fg(genomes, ctx, (np.zeros(11, np.int32), np.zeros(11, np.int32)), state, 1000, 51, None, eks)  # type: ignore[arg-type]
+    # Deferred before refill: set is still empty until materialize_ineligible() is called.
+    assert len(state.ineligible_eff) == 0
+    assert len(state.ineligible_chunks) == 1
+    inelig = state.materialize_ineligible()
+    assert inelig == {b"base-ge-floor"}
+    assert b"base-lt-floor" not in inelig
+
+
 @pytest.mark.gpu
 def test_gpu_pincer_candidate_log_and_overflow_tiebreak_match_cpu_exact(monkeypatch) -> None:
     """Lock-free Pincer witness candidate log must match CPU exact minimum-(u, cm, fm) witnesses

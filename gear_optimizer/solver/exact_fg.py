@@ -84,10 +84,13 @@ def solve_fg_exact(
 
         base_keys = effective_keys(selection.genomes, gear_rank, mini_sig)
         base_eff = set(base_keys)
+        prior_inelig = prior_state.materialize_ineligible()
         fg_state = FgSearchState(
             elig=dict(prior_state.elig),
             all_fg=dict(prior_state.all_fg),
-            scored_eff=base_eff | set(prior_state.elig.keys()),
+            scored_eff=base_eff | set(prior_state.elig.keys()) | prior_inelig,
+            ineligible_eff=set(prior_inelig),
+            ineligible_count=len(prior_inelig),
             checked_floor=dict(prior_state.checked_floor),
         )
         _refresh_tk(fg_state, limit)
@@ -223,6 +226,9 @@ def solve_fg_exact(
     if prior_state is not None:
         prior_state.elig.update(fg_state.elig)
         prior_state.all_fg.update(fg_state.all_fg)
+        prior_state.ineligible_eff.update(fg_state.ineligible_eff)
+        prior_state.ineligible_chunks.extend(fg_state.ineligible_chunks)
+        prior_state.ineligible_count = fg_state.ineligible_count
         for key, fl in fg_state.checked_floor.items():
             if fl < prior_state.checked_floor.get(key, 1 << 60):
                 prior_state.checked_floor[key] = fl
