@@ -124,14 +124,15 @@ def _score_and_record_fg(
     if eks is None:
         eks = effective_keys(genomes, *eff_tables)
         scored_eff.update(eks)
-    bulk = min_fg_floor <= 0 or len(genomes) >= FG_MAX_BATCH
-    if bulk:
+    # Screening can submit each candidate twice, first to FG and then to Base.
+    stream = 2 * len(genomes) >= FG_MAX_BATCH
+    if min_fg_floor <= 0 or stream:
         base_res, base_stats, winners = evaluators.evaluate_bulk(genomes, min_fg_floor)
         all_fg.update(winners)
         # Only small batches consult the miss cache. Retaining every streamed
         # miss would make memory grow with the exhaustive search.
         stat_keys = unpack_totals(base_stats)
-        if len(genomes) < FG_MAX_BATCH:
+        if not stream:
             stat_keys = list(stat_keys)
             req_scores = np.maximum(min_fg_floor, base_res[:, 0].astype(np.int64) + 1).tolist()
             for key, req in zip(stat_keys, req_scores, strict=True):

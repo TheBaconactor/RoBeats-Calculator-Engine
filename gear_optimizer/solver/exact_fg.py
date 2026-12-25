@@ -107,16 +107,11 @@ def solve_fg_exact(
         if fg_dual is None:
             return _rank_fg(all_fg, elig, base_eff, limit, ceil(tk_box[0]))
 
-        # Without an eligible Base center, swaps can fill the board at a low
-        # score. Still seed across timing pairs before starting the proof.
-        if not elig:
-            expand_neighbors()
         if large_pool:
-            before = len(elig)
             seeds = timing_seeds(fg_dual.signed.space, fg_dual.signed.orig_ids, dual.init_prices[0])
             _score_and_record_fg(seeds, context, eff_tables, fg_state, 0, limit, inputs)
-            if len(elig) > before:
-                expand_neighbors()
+        if not elig or large_pool:
+            expand_neighbors()
 
     base_costs, base_pincer = _init_pincer_dual(fg_dual, points)
     base_lams, _, base_ve, _ = base_pincer
