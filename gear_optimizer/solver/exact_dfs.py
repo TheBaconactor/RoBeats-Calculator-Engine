@@ -697,6 +697,17 @@ def _dfs_piece_chunk(groups, tables, stat_tables, piece_ctx, sub_ctx, state, out
             continue
         if stats[nd, 4] + suffix_ff[nd, min(suffix_ff.shape[1] - 1, need)] < pre[1]:
             continue
+        live = True
+        d_lo = 0.0
+        d_hi_gate = 1.0e18
+        if nd == 9:
+            live = not timing.size or _timing_ok(stats[9], timing)
+            if not live and not has_probe:
+                continue
+            if gate[0].size and not is_mini:
+                d_lo, d_hi_gate = leaf_delta_bounds(gate, stats[9], used[depth, 0] + g_short[at, 0], prices[0, 0])
+                if d_lo > d_hi_gate + 1.0e-9:
+                    continue
         # Mini losses are relative to the best whole triple, never added to a partial triple loss.
         piece_head = 1.0e18
         for j in range(len(lim)):
@@ -730,9 +741,6 @@ def _dfs_piece_chunk(groups, tables, stat_tables, piece_ctx, sub_ctx, state, out
             depth = nd
             continue
 
-        live = not timing.size or _timing_ok(stats[9], timing)
-        if not live and not has_probe:
-            continue
         g0, g1, g2, g3, g4, g5 = chosen[0], chosen[1], chosen[2], chosen[3], chosen[4], chosen[5]
         is_singleton = (
             g_mem_off[g0 + 1] - g_mem_off[g0] == 1
@@ -743,7 +751,7 @@ def _dfs_piece_chunk(groups, tables, stat_tables, piece_ctx, sub_ctx, state, out
             and g_mem_off[g5 + 1] - g_mem_off[g5] == 1
         )
         if is_singleton:
-            if gate[0].size and not possible(gate, 6, stats[9], used[9, 0], prices[0, 0]):
+            if gate[0].size and (d_lo > 0.0 or d_hi_gate < 0.0):
                 continue
             if _subbox_slack(stats[9], used[9], prices, primary, sub_lim, sub_bounds, sub_owner, is_fg, 0.0) < 0.0:
                 continue
@@ -775,12 +783,10 @@ def _dfs_piece_chunk(groups, tables, stat_tables, piece_ctx, sub_ctx, state, out
             + g_max_delta[g3] + g_max_delta[g4] + g_max_delta[g5]
         )
         if gate[0].size:
-            d_lo, d_hi_gate = leaf_delta_bounds(gate, stats[9], used[9, 0], prices[0, 0])
-            if d_lo > d_hi_gate + 1.0e-9 or d_lo > piece_head + 1.0e-9 or d_lo > max_d + 1.0e-9:
+            if d_lo > piece_head + 1.0e-9 or d_lo > max_d + 1.0e-9:
                 continue
             d_hi = min(piece_head, d_hi_gate)
         else:
-            d_lo = 0.0
             d_hi = piece_head
         d_sub = _subbox_slack(
             stats[9], used[9], prices, primary, sub_lim, sub_bounds, sub_owner, is_fg, min(d_hi, max_d),
