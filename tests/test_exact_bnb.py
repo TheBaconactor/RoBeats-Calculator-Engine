@@ -753,7 +753,7 @@ def test_base_stream_size_does_not_restart_the_search():
 
 @pytest.mark.parametrize(
     ("seed", "minis", "chunk", "scans"),
-    [(42, 6, 3, 1), (2, 6, 3, 1), (2, 6, 64, 2), (42, 8, 3, 3)],
+    [(42, 6, 3, 1), (2, 6, 3, 1), (2, 6, 64, 2), (42, 8, 3, 4)],
 )
 def test_chunked_streaming_and_fever_bands_match_bruteforce(tmp_path, seed, minis, chunk, scans):
     """Check an unchanged floor, a successful probe and disjoint fever bands against exhaustive search."""
@@ -794,7 +794,7 @@ def test_chunked_streaming_and_fever_bands_match_bruteforce(tmp_path, seed, mini
         sub, _, stride, timing = params[7:]
         result = scan(timeline, surfaces, prices, box, params, spans)
         if sub and stride == 1:
-            exact_scans.append((params[0], timing, box, result[-1]))
+            exact_scans.append((params[0], timing, box, len(prices[0]), result[-1]))
         return result
 
     callbacks = ExactCallbacks(
@@ -837,11 +837,14 @@ def test_chunked_streaming_and_fever_bands_match_bruteforce(tmp_path, seed, mini
     assert len(exact_scans) == scans
     if scans == 2:
         assert exact_scans[0][0] < exact_scans[1][0]
-    assert all(timing for _, timing, _, _ in exact_scans)
+    assert all(scan[1] for scan in exact_scans)
     if scans > 2:
         # The peak is on an edge, leaving just one neighboring band. Cover every live subbox exactly once.
-        bands = [box for _, _, box, _ in exact_scans[1:]]
-        slacks, caps, minima, _, _ = exact_scans[0][-1]
+        first, refined, *children = exact_scans
+        assert refined[3] > first[3]
+        assert all(child[3] == refined[3] for child in children)
+        bands = [child[2] for child in children]
+        slacks, caps, minima, _, _ = refined[-1]
         active = np.any(slacks > -1e18, axis=1)
         assert active.any()
         for low, high in zip(minima[active], caps[active], strict=True):

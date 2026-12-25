@@ -16,7 +16,7 @@ from .exact_dfs import _timing_grid, _walk_pieces
 from .exact_dual import _reduce_dual_space, stat_bounds
 from .gem_search import _shape_value
 from .projection import EMPTY
-from .search_contracts import FG_MAX_BATCH, INACTIVE_SLACK, MAX_VORONOI_VERTICES, Box, PincerScanResult, next_surface_id
+from .search_contracts import FG_MAX_BATCH, INACTIVE_SLACK, Box, PincerScanResult, next_surface_id
 
 
 def _filter_fg_dual(dual: DualState, u_mm: np.ndarray, box: tuple[int, int, int, int]) -> DualState | None:
@@ -192,17 +192,17 @@ def _fever_bands(result: PincerScanResult) -> list[Box]:
     return areas if len(areas) > 1 else []
 
 
-def _geom_stride(box: tuple[int, int, int, int], cap: int) -> int:
-    """Monotonic power-of-2 stride in `1..min(cap, _SUB_SIDE)` keeping at least `_SUB_SIDE` tiles per side."""
+def _geom_stride(box: Box) -> int:
+    """Keep at least one coarse sample per GPU bin on each axis."""
     width = min(box[1] - box[0], box[3] - box[2])
     stride = 1
-    while stride < cap and width >= 2 * _SUB_SIDE * stride:
+    while stride < _SUB_SIDE and width >= 2 * _SUB_SIDE * stride:
         stride *= 2
     return stride
 
 
 def _solve_fg_region(region, dual: DualState, pincer, curves, ops, stream_chunk: int, surface_id: int):
-    """Coarse scans supply cuts. Only a unit scan supplies bounds for enumeration."""
+    """Compact the surfaces, then enumerate. Only an overflowing proof needs additional prices."""
     eff, great, mm, box = region
     scan, floor, score, project = ops
     points = curves.f64["Perfect Points"]
@@ -217,41 +217,8 @@ def _solve_fg_region(region, dual: DualState, pincer, curves, ops, stream_chunk:
             eff, great, mm = eff[keep], great[keep], mm[keep]
             surface_id = next_surface_id()
 
-    seen = set()
-    stride, previous_stride, previous = _geom_stride(box, _SUB_SIDE), 0, np.inf
-    while True:
-        exact = stride == 1
-        next_id = 0 if exact else next_surface_id()
-        spans = 0 if exact else 1 + int(stride == previous_stride)
-        result = scan((eff, great, mm), pincer, box, stride, bounds, (surface_id, next_id, spans))
-        box, alive = result.box, result.alive
-        assert alive is not None
-        if box[0] > box[1] or not alive.any():
-            return
-        if not alive.all():
-            if not exact:
-                _remap_wpt(result.witnesses, alive)
-            eff, great, mm = eff[alive], great[alive], mm[alive]
-            surface_id = next_id or next_surface_id()
-        elif next_id:
-            surface_id = next_id
-        if exact:
-            break
-        slack = np.diag(result.slacks).max()
-        previous_stride = stride
-        if slack >= previous or len(pincer[0]) == MAX_VORONOI_VERTICES:
-            stride = 1
-            continue
-        previous = slack
-        *pincer, winners, added = _add_pincer_cuts(dual, curves, pp_box, mm, pincer, result, seen)
-        if winners:
-            score(np.asarray(winners, dtype=np.int32))
-        stride = _geom_stride(box, stride) if added else 1
-
-    prices = pincer[0] + pincer[1]
-
     def pieces(out):
-        return dual.space, (dual.orig_ids, dual.mini_sig), prices, _pincer_pieces(out), True
+        return dual.space, (dual.orig_ids, dual.mini_sig), pincer[0] + pincer[1], _pincer_pieces(out), True
 
     def stream(proof, surfaces, out):
         assert out.subboxes is not None
@@ -259,24 +226,59 @@ def _solve_fg_region(region, dual: DualState, pincer, curves, ops, stream_chunk:
         _stream_fg_pieces(proof, stream_chunk, floor, score, _max_phi(surfaces[0], out.box, curves), gate)
 
     def probe(proof):
-        size = min(stream_chunk, FG_MAX_BATCH)
-        rows, done = _walk_pieces(proof, size, raw_limit=size)
+        rows, done = _walk_pieces(proof, stream_chunk, raw_limit=stream_chunk)
         if len(rows):
             score(rows)
         return done
 
+    def tighten(stride):
+        nonlocal eff, great, mm, box, surface_id
+        next_id = next_surface_id() if stride > 1 else 0
+        result = scan((eff, great, mm), pincer, box, stride, bounds, (surface_id, next_id))
+        box, alive = result.box, result.alive
+        assert alive is not None
+        if not alive.any():
+            return None
+        if not alive.all():
+            if stride == 1:
+                _remap_wpt(result.witnesses, alive)
+            eff, great, mm = eff[alive], great[alive], mm[alive]
+            surface_id = next_id or next_surface_id()
+        elif next_id:
+            surface_id = next_id
+        return result
+
+    stride = _geom_stride(box)
+    if stride > 1 and tighten(stride) is None:
+        return
+    result = tighten(1)
+    if result is None:
+        return
     proof = pieces(result)
     before = floor()
     if probe(proof):
         return
-
+    large = dual.pool_size > FG_MAX_BATCH
+    if large:
+        updated, winners = _add_pincer_cuts(dual, curves, pp_box, mm, pincer, result)
+        if winners:
+            score(np.asarray(winners, dtype=np.int32))
+        if len(updated[0]) > len(pincer[0]):
+            pincer = updated
+            result = tighten(1)
+            if result is None:
+                return
+            proof = pieces(result)
+            before = floor()
+            if probe(proof):
+                return
     assert result.subboxes is not None
-    bands = _fever_bands(result) if len(result.subboxes[-1]) > 1 and dual.pool_size > FG_MAX_BATCH else []
+    bands = _fever_bands(result) if large and len(result.subboxes[-1]) > 1 else []
     if not bands and floor() == before:
         stream(proof, (eff, great, mm), result)
         return
     for area in bands or [box]:
-        out = scan((eff, great, mm), pincer, area, 1, bounds, (surface_id, 0, 0))
+        out = scan((eff, great, mm), pincer, area, 1, bounds, (surface_id, 0))
         alive = out.alive
         assert alive is not None
         if not alive.any():

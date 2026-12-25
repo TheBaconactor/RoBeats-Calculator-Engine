@@ -159,7 +159,7 @@ def solve_fg_exact(
             costs, pincer = (base_costs, base_pincer) if pool is fg_dual else _init_pincer_dual(pool, points)
 
             def run_pincer(surf, d4, bx, stride, bounds, gpu_state):
-                sid, next_sid, mode = gpu_state
+                sid, next_sid = gpu_state
                 lams_d, mus_d, ve_d, vf_d = d4
                 c_pp_b, min_ft_b, min_ff_b = bounds
                 cost_e, cost_f, w_ov_ff, w_ov_ft = costs
@@ -167,7 +167,7 @@ def solve_fg_exact(
                     timed.timeline_key, payload, surf, PincerDual(lams_d, mus_d, ve_d, vf_d, cost_e, cost_f), bx,
                     eff_tk(), c_pp_b, margin, min_ft_b, min_ff_b, w_ov_ff, w_ov_ft,
                     do_sub=stride == 1, want_alive=True, stride=stride, do_timing=stride == 1,
-                    surface_id=sid, next_surface_id=next_sid, gpu_spans_mode=mode,
+                    surface_id=sid, next_surface_id=next_sid,
                 ))
 
             ops = run_pincer, eff_tk, eval_fg_fresh, project
