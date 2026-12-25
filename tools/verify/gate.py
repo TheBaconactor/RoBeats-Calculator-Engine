@@ -43,7 +43,11 @@ from typing import Any
 
 import numpy as np
 
-TREE = Path(__file__).resolve().parents[2]
+TREE = (
+    Path(os.environ["GATE_TARGET_TREE"]).resolve()
+    if os.environ.get("GATE_TARGET_TREE")
+    else Path(__file__).resolve().parents[2]
+)
 sys.path.insert(0, str(TREE))
 
 CHARTS = (
@@ -280,6 +284,7 @@ def worker_bench(run: Path, passes: int = 4) -> None:
     from gear_optimizer.store import schema
 
     run_settings, engine_paths = settings.read_run_settings(), settings.paths()
+    schema.ensure(engine_paths.database)
     catalog = load_catalog(engine_paths.game_export)
     gears, minis = catalog.gears, catalog.minis
     tasks = build_queue(run_settings, SharedRunContext(curves=stat_curves(), gears=gears, minis=minis))
@@ -549,11 +554,11 @@ def _environment(inputs: Path, run: Path) -> dict[str, str]:
     }
 
 
-def _execute(run: Path, name: str, command: list[str], env: dict[str, str]) -> float:
+def _execute(run: Path, name: str, command: list[str], env: dict[str, str], *, cwd: Path | None = None) -> float:
     """Run one process of the record (its output in <run>/<name>.log); its wall seconds. Fails loud."""
     started = time.perf_counter()
     with open(run / f"{name}.log", "w") as log:
-        code = subprocess.run(command, cwd=TREE, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+        code = subprocess.run(command, cwd=cwd or TREE, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     if code:
         raise SystemExit(f"{name} failed with exit code {code}: see {run / f'{name}.log'}")
     return time.perf_counter() - started
@@ -735,17 +740,18 @@ def ab(base_tree: Path, rounds: int, root: Path, *, max_cpu_regression: float = 
     return compare("ab-base", "ab-candidate", root, max_cpu_regression=max_cpu_regression)
 
 
-def record_worker_bench(label: str, root: Path, passes: int = 4) -> dict[str, Any]:
+def record_worker_bench(label: str, root: Path, passes: int = 4, *, target_tree: Path | None = None) -> dict[str, Any]:
+    tree = (target_tree or TREE).resolve()
     inputs = _frozen_inputs(root)
     run = root / "runs" / label
     shutil.rmtree(run, ignore_errors=True)
     run.mkdir(parents=True)
-    env = _environment(inputs, run)
-    _execute(run, "versions", [sys.executable, __file__, "versions", str(run)], env)
+    env = _environment(inputs, run) | {"PYTHONPATH": str(tree), "GATE_TARGET_TREE": str(tree)}
+    _execute(run, "versions", [sys.executable, __file__, "versions", str(run)], env, cwd=tree)
     cache_versions = json.loads((run / "versions.json").read_text())
     frontiers = root / "frontiers" / "--".join(cache_versions)
     env |= {"TIMELINE_FRONTIER_CACHE_DIR": str(frontiers / "timeline"), "FG_RESPONSE_FRONTIER_CACHE_DIR": str(frontiers / "fg")}
-    _execute(run, "worker_bench", [sys.executable, __file__, "worker_bench", str(run), "--passes", str(passes)], env)
+    _execute(run, "worker_bench", [sys.executable, __file__, "worker_bench", str(run), "--passes", str(passes)], env, cwd=tree)
     data = json.loads((run / "worker_bench.json").read_text())
     med_t = statistics.median(data["thread_ms"])
     med_p = statistics.median(data["process_ms"])
@@ -762,12 +768,7 @@ def bench(base_tree: Path, rounds: int, passes: int, root: Path) -> int:
         order = ("base", "candidate") if round_ % 2 == 1 else ("candidate", "base")
         for side in order:
             if side == "base":
-                subprocess.run(
-                    [sys.executable, str(base_tree / "tools/verify/gate.py"), "bench-worker", f"bench-base-{round_}",
-                     "--passes", str(passes), "--root", str(root)],
-                    check=True,
-                )
-                base_runs.append(json.loads((root / "runs" / f"bench-base-{round_}" / "worker_bench.json").read_text()))
+                base_runs.append(record_worker_bench(f"bench-base-{round_}", root, passes, target_tree=base_tree))
             else:
                 cand_runs.append(record_worker_bench(f"bench-candidate-{round_}", root, passes))
     base_digests = {r["rows_digest"] for r in base_runs}
