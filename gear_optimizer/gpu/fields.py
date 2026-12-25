@@ -24,6 +24,7 @@ GA_RESULT_COLS = 7  # score, FT, FF, PP, CM, FM and element gems
 MAX_VORONOI_SURFACES = 16384
 MAX_PINCER_SURFACES = 131072
 MAX_VORONOI_VERTICES = 32
+VORONOI_CAND_CAP = 1024
 VORONOI_SUB_SIDE = 8
 VORONOI_SUB_BINS = VORONOI_SUB_SIDE * VORONOI_SUB_SIDE
 VORONOI_SLACK_SCALE = 1000.0
@@ -146,6 +147,8 @@ _FIELDS = {
     "vor_c_need": (ti.i32, MAX_VORONOI_VERTICES),
     "vor_c_any_need": (ti.i32, 1),
     "vor_c_min_sl": (ti.i32, 1),
+    "vor_cand_cnt": (ti.i32, MAX_VORONOI_VERTICES),
+    "vor_cand": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_CAND_CAP, 8)),
     "vor_v_cp": (ti.i32, (MAX_VORONOI_VERTICES, 5)),
     "vor_box": (ti.i32, 4),
     "vor_b_sl": (ti.i32, (MAX_VORONOI_VERTICES * VORONOI_SUB_BINS, MAX_VORONOI_VERTICES)),

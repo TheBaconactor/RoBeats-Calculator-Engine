@@ -5,6 +5,7 @@ from gear_optimizer.rules import GEM_BUDGET, MAX_STAT
 from . import fields
 from .fields import (
     GRID_SIZE,
+    VORONOI_CAND_CAP,
     VORONOI_NEG_INF,
     VORONOI_PINCER_COST_ROWS,
     VORONOI_PINCER_K,
@@ -31,7 +32,6 @@ from .voronoi_kernels import (
     VoronoiPincerSpec,
     _fg_base_dominates,
     _flag_witness_tiebreak,
-    _record_chunk_witness,
     _reset_chunk_witnesses,
     _reset_voronoi_subboxes,
     _update_scan_box,
@@ -161,6 +161,24 @@ def _pincer_eval_tile(
             sl_m_i = ti.cast(ti.min(1.9e9, (b_min - req) * VORONOI_SLACK_SCALE + 2.0), ti.i32)
             out_m, out_sl = m_star, sl_m_i
             if ti.static(mode == _WITNESS_SCAN):
+                if (
+                    (m_star != target_m or sl_m_i != target_sl)
+                    and sl_m_i > fields.vor_v_wsl[m_star]
+                    and sl_m_i >= fields.vor_c_wsl[m_star]
+                ):
+                    prev = ti.atomic_max(fields.vor_c_wsl[m_star], sl_m_i)
+                    if sl_m_i >= prev and fields.vor_cand_cnt[m_star] <= VORONOI_CAND_CAP:
+                        cidx = ti.atomic_add(fields.vor_cand_cnt[m_star], 1)
+                        if cidx < VORONOI_CAND_CAP:
+                            cslot = m_star * VORONOI_CAND_CAP + cidx
+                            fields.vor_cand[cslot, 0] = sl_m_i
+                            fields.vor_cand[cslot, 1] = tid
+                            fields.vor_cand[cslot, 2] = tile[1]
+                            fields.vor_cand[cslot, 3] = tile[3]
+                            fields.vor_cand[cslot, 4] = pre_ft
+                            fields.vor_cand[cslot, 5] = pre_ff
+                            fields.vor_cand[cslot, 6] = ke_cap
+                            fields.vor_cand[cslot, 7] = kf_cap
                 if spec.do_sub != 0:
                     _record_pincer_subboxes(
                         spec, m_star, tile, ti.Vector([ft, ff, pre_ft, pre_ff, ke_cap, kf_cap]), req
@@ -302,8 +320,10 @@ def _pincer_scan_row(
                             cv = cv1
                         res = ti.Vector([0, 0, -1, -1])
                         if witness_info[0] >= 0.5:
+                            p_m = prev_m if ti.static(mode == _WITNESS_SCAN) else target_m
+                            p_sl = prev_sl if ti.static(mode == _WITNESS_SCAN) else target_sl
                             res = _pincer_eval_tile(
-                                spec, mode, PincerPoint(tid, u, ft, ff, sl_floor, target_m, target_sl),
+                                spec, mode, PincerPoint(tid, u, ft, ff, sl_floor, p_m, p_sl),
                                 witness_tile, cv, b0_vec, witness_info, sd_gains,
                             )
                         if res[1] != 0:
@@ -311,9 +331,7 @@ def _pincer_scan_row(
                         if ti.static(mode == _WITNESS_SCAN):
                             pt_alive = res[0]
                             if pt_alive != 0:
-                                if res[2] != prev_m or res[3] != prev_sl:
-                                    _record_chunk_witness(res[2], tid, res[3])
-                                    prev_m, prev_sl = res[2], res[3]
+                                prev_m, prev_sl = res[2], res[3]
                             elif corner_only:
                                 pt_alive = _pincer_tile_step_up(spec, ft, ff, b0_vec, tile, tinfo)
                             if pt_alive != 0:
@@ -332,6 +350,49 @@ def _pincer_scan_row(
 
 
 @ti.func
+def _pincer_complete_witness_pre(
+    spec: VoronoiPincerSpec,
+    eff: _F32_ROWS,
+    great: _F32_ROWS,
+    bounds: _I32_ROWS,
+    u: ti.i32,
+    w_cm: ti.i32,
+    w_fm: ti.i32,
+    pre_ft: ti.i32,
+    pre_ff: ti.i32,
+) -> ti.types.vector(2, ti.i32):
+    """Complete missing Step-Down pre-gem bounds for a single 1x1 witness point when `spec.need_pre != 3`."""
+    u_src = spec.surf_offset + u
+    ft, ff = bounds[u_src, 0], bounds[u_src, 2]
+    sh = ti.Vector([eff[u_src, i] for i in ti.static(range(4))])
+    sg = ti.Vector([great[u_src, i] for i in ti.static(range(4))])
+    cv = fields.ref_cm_field[w_cm]
+    b0_vec = fields.vor_base_up[ft, ff]
+    pt_lin = ti.Vector([
+        sh[0] * cv + sh[2], sh[1] * cv + sh[3],
+        sg[0] * cv + sg[2], sg[1] * cv + sg[3],
+        b0_vec[0] * cv + b0_vec[2], b0_vec[1] * cv + b0_vec[3],
+    ])
+    pt_tile = ti.Vector([w_cm, w_cm, w_fm, w_fm])
+    tinfo = _pincer_tile_dual_k0(spec, True, ft, ff, pt_lin, pt_tile, ti.f32(0.0))
+    b_hi, g_ov_min, req, phi_hi, c_psi_lo, fv0 = (
+        tinfo[1], ti.cast(tinfo[2], ti.i32), tinfo[3], tinfo[4], tinfo[5], tinfo[6]
+    )
+    vals = ti.Vector([
+        cv, fv0, phi_hi * 1.00001,
+        ti.max(ti.f32(0.0), req - 0.1), b_hi + 0.1, c_psi_lo * (0.99999 if c_psi_lo >= 0.0 else 1.00001),
+    ])
+    sd_gains = ti.Vector([
+        spec.margin, spec.w_ov_minus_ff, spec.w_ov_minus_ft, spec.w_ov_minus_ff_pos, spec.w_ov_minus_ft_pos,
+    ])
+    wp_pair = _pincer_step_down(
+        ti.Vector([ft, ff, spec.min_ft, spec.min_ff]),
+        vals, sd_gains, g_ov_min, 3 - spec.need_pre,
+    )
+    return ti.Vector([ti.max(pre_ft, wp_pair[0]), ti.max(pre_ff, wp_pair[1])])
+
+
+@ti.func
 def _voronoi_pincer_chunk_body(
     spec: VoronoiPincerSpec, spans: _I32_ROWS,
     eff: _F32_ROWS, great: _F32_ROWS, bounds: _I32_ROWS,
@@ -344,9 +405,35 @@ def _voronoi_pincer_chunk_body(
     for m in range(spec.n_j):
         c_sl = fields.vor_c_wsl[m]
         if c_sl > fields.vor_v_wsl[m]:
-            w_tid = fields.vor_c_wtid[m]
-            if fields.vor_c_wtie[m] < c_sl and w_tid < n_tid:
-                if _pincer_scan_row(spec, eff, great, bounds, w_tid, _WITNESS_EXTRACT, m, c_sl, spans) == 0:
+            cnt = fields.vor_cand_cnt[m]
+            if 0 < cnt <= VORONOI_CAND_CAP:
+                best_tid = ti.i32(2147483647)
+                best_fm = ti.i32(2147483647)
+                best_slot = ti.i32(-1)
+                base_slot = m * VORONOI_CAND_CAP
+                for k in range(cnt):
+                    cslot = base_slot + k
+                    if fields.vor_cand[cslot, 0] == c_sl:
+                        ktid = fields.vor_cand[cslot, 1]
+                        kfm = fields.vor_cand[cslot, 3]
+                        if ktid < best_tid or (ktid == best_tid and kfm < best_fm):
+                            best_tid, best_fm, best_slot = ktid, kfm, cslot
+                if best_slot >= 0:
+                    w_u_loc = best_tid // n_cm
+                    w_cm = fields.vor_cand[best_slot, 2]
+                    w_fm = fields.vor_cand[best_slot, 3]
+                    w_pft = fields.vor_cand[best_slot, 4]
+                    w_pff = fields.vor_cand[best_slot, 5]
+                    w_ke = fields.vor_cand[best_slot, 6]
+                    w_kf = fields.vor_cand[best_slot, 7]
+                    if spec.need_pre != 3:
+                        wp = _pincer_complete_witness_pre(spec, eff, great, bounds, w_u_loc, w_cm, w_fm, w_pft, w_pff)
+                        w_pft, w_pff = wp[0], wp[1]
+                    fields.vor_v_wsl[m] = c_sl
+                    fields.vor_v_wpt[m] = ti.Vector([spec.u_offset + w_u_loc, w_cm, w_fm])
+                    fields.vor_v_wpre[m] = ti.Vector([w_pft, w_pff])
+                    fields.vor_v_wk[m] = ti.Vector([w_ke, w_kf])
+                else:
                     _flag_witness_tiebreak(m, c_sl)
             else:
                 _flag_witness_tiebreak(m, c_sl)

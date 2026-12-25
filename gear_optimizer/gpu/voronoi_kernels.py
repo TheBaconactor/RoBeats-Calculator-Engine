@@ -230,6 +230,7 @@ def _reset_chunk_witnesses(n_j: ti.i32, n_u: ti.i32):
         fields.vor_c_wtid[m] = 2147483647
         fields.vor_c_wtie[m] = -2147483647
         fields.vor_c_need[m] = 0
+        fields.vor_cand_cnt[m] = 0
     for _ in range(1):
         fields.vor_c_any_need[0] = 0
         fields.vor_c_min_sl[0] = 2147483647

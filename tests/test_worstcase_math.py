@@ -708,3 +708,90 @@ def test_solve_fg_exact_prior_state_refill_matches_fresh_search(tmp_path) -> Non
         limit=10,
     )
     assert eval_fg_calls >= calls_before_refill
+
+
+@pytest.mark.gpu
+def test_gpu_pincer_candidate_log_and_overflow_tiebreak_match_cpu_exact(monkeypatch) -> None:
+    """Lock-free Pincer witness candidate log must match CPU exact minimum-(u, cm, fm) witnesses
+    across tied fast-path cases (`do_sub` True/False, `stride` 1/4, `need_pre` 0/1/2/3), cross-chunk
+    scans, AND candidate-log overflow fallback."""
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+    from gear_optimizer.gpu import exact_search, fields
+    from gear_optimizer.gpu.exact_search import voronoi_pincer_scan
+    from gear_optimizer.solver.search_contracts import PincerDual, PincerScanRequest
+    from tests.exact_bnb_support import cpu_voronoi_pincer_scanner
+    from tests.test_exact_bnb import _synthetic_inputs
+
+    inputs, _, _ = _synthetic_inputs("Rush", "Chill", seed=123, mode="precise", n_minis=4, burst_chart=True)
+    payload = build_timeline_payload(inputs.timed_song, inputs.curves)
+    cpu_scan = cpu_voronoi_pincer_scanner(inputs.curves, payload)
+
+    n_k = fields.VORONOI_PINCER_K + 1
+    elem_cost = np.full((fields.VORONOI_PINCER_COST_ROWS, n_k), 4.0, dtype=np.float64)
+    free_cost = np.full((fields.VORONOI_PINCER_COST_ROWS, n_k), 8.0, dtype=np.float64)
+    elem_cost[0, 0] = free_cost[0, 0] = 0.0
+    lams = np.array([[0.0, 0.0, 0.0, 0.0, 0.0], [0.5, 0.4, 0.3, 0.2, 0.1]], dtype=np.float64)
+    ve = np.full((2, GEM_BUDGET + 1), 600.0, dtype=np.float64)
+    vf = np.full((2, GEM_BUDGET + 1), 600.0, dtype=np.float64)
+
+    # Case 1: Identical surfaces causing multi-thread exact ties within VORONOI_CAND_CAP, across need_pre & stride.
+    eff_small = np.tile(np.array([[45.0, 20.0, 10.0, 5.0]], dtype=np.float32), (12, 1))
+    grt_small = np.tile(np.array([[1.0, 1.0, 0.5, 0.5]], dtype=np.float32), (12, 1))
+    mm_small = np.tile(np.array([[60, 60, 60, 60]], dtype=np.int32), (12, 1))
+    for mus_row, do_sub, stride in (
+        ([0.0, 0.0, 0.0, 0.0, 0.0], False, 1),
+        ([0.0, 0.0, 0.0, 0.0, 0.0], False, 4),
+        ([0.0, 0.0, 0.0, 0.2, 0.0], False, 1),
+        ([0.0, 0.0, 0.0, 0.0, 0.2], False, 4),
+        ([0.0, 0.0, 0.0, 0.2, 0.2], True, 1),
+    ):
+        mus = np.array([mus_row, mus_row], dtype=np.float64)
+        req = PincerScanRequest(
+            inputs.timed_song.timeline_key, payload, (eff_small, grt_small, mm_small),
+            PincerDual(lams, mus, ve, vf, elem_cost, free_cost),
+            (20, 40, 20, 40), 1.0, 10.0, 50.0, 10, 10, 6.0, 6.0,
+            do_sub=do_sub, want_alive=True, stride=stride, do_timing=do_sub,
+        )
+        gpu_res = voronoi_pincer_scan(req, lambda: False)
+        assert int(fields.vor_c_any_need[0]) == 0
+        # Minimum surface index 0 must deterministically win every active vertex across all 12 identical surfaces.
+        active = np.diag(gpu_res.slacks) > -1.0e17
+        assert np.any(active)
+        assert np.all(gpu_res.witnesses[active, 0] == 0)
+        if stride == 1:
+            c_sl, c_wpt, c_wpre, c_wk, _c_cp, _c_pmn, c_box, c_alive, _c_subs = cpu_scan(
+                (req.key, req.payload), req.surfaces, (lams, mus, ve, vf, elem_cost, free_cost),
+                req.box, (1.0, 10.0, 50.0, 10, 10, 6.0, 6.0, do_sub, True, stride, do_sub),
+            )
+            assert gpu_res.box == c_box
+            assert np.array_equal(gpu_res.alive, c_alive)
+            assert np.array_equal(gpu_res.witnesses[active], c_wpt[active])
+            assert np.array_equal(gpu_res.pre[active], c_wpre[active])
+            assert np.array_equal(gpu_res.caps[active], c_wk[active])
+            assert np.allclose(np.diag(gpu_res.slacks)[active], np.diag(c_sl)[active], atol=5.0e-2)
+        with monkeypatch.context() as mp:
+            mp.setattr(exact_search, "MAX_PINCER_SURFACES", 5)
+            chunked = voronoi_pincer_scan(req, lambda: False)
+            assert chunked.box == gpu_res.box
+            assert np.array_equal(chunked.alive, gpu_res.alive)
+            assert np.array_equal(chunked.witnesses, gpu_res.witnesses)
+            assert np.array_equal(chunked.pre, gpu_res.pre)
+            assert np.array_equal(chunked.caps, gpu_res.caps)
+
+    # Case 2: Force candidate-log overflow (> VORONOI_CAND_CAP identical tied threads) to verify deterministic fallback.
+    n_ovf = fields.VORONOI_CAND_CAP + 64
+    eff_ovf = np.tile(np.array([[45.0, 20.0, 10.0, 5.0]], dtype=np.float32), (n_ovf, 1))
+    grt_ovf = np.tile(np.array([[1.0, 1.0, 0.5, 0.5]], dtype=np.float32), (n_ovf, 1))
+    mm_ovf = np.tile(np.array([[60, 60, 60, 60]], dtype=np.int32), (n_ovf, 1))
+    lams_z = np.zeros((1, 5), dtype=np.float64)
+    mus_z = np.zeros((1, 5), dtype=np.float64)
+    req_ovf = PincerScanRequest(
+        inputs.timed_song.timeline_key, payload, (eff_ovf, grt_ovf, mm_ovf),
+        PincerDual(lams_z, mus_z, ve[:1], vf[:1], elem_cost, free_cost),
+        (30, 30, 30, 30), 1.0, 10.0, 50.0, 10, 10, 6.0, 6.0,
+        do_sub=False, want_alive=True, stride=1, do_timing=False,
+    )
+    gpu_ovf = voronoi_pincer_scan(req_ovf, lambda: False)
+    assert int(fields.vor_c_any_need[0]) == 1
+    assert gpu_ovf.witnesses[0].tolist() == [0, 30, 30]
+    assert gpu_ovf.alive is not None and bool(gpu_ovf.alive.all())
