@@ -7,10 +7,12 @@ objects), so a long kernel on one thread does not stall the process's other thre
 from __future__ import annotations
 
 from contextlib import contextmanager
+import sys
 from typing import Callable, TypeVar
 
 _F = TypeVar("_F", bound=Callable[..., object])
 
+from gear_optimizer.core.cpu_affinity import performance_core_count
 from gear_optimizer.settings import numba_cache_dir
 
 _CACHE_DIR = numba_cache_dir()
@@ -21,13 +23,18 @@ setattr(numba.config, "CACHE_DIR", _CACHE_DIR)  # numba may have been imported b
 
 
 prange = numba.prange
+# On Apple Silicon, spreading short parallel=True cut waves across slower E-cores adds OpenMP barrier tail latency.
+_PARALLEL_CAP = performance_core_count() if sys.platform == "darwin" else 0
 
 
 @contextmanager
 def bounded_threads(count: int):
-    """Limit this thread's parallel regions while other GPU leases are active."""
+    """Limit this thread's parallel regions while other GPU leases are active (and stay on P-cores on macOS)."""
     previous = numba.get_num_threads()
-    numba.set_num_threads(min(previous, count))
+    target = min(previous, count)
+    if _PARALLEL_CAP > 0:
+        target = min(target, _PARALLEL_CAP)
+    numba.set_num_threads(max(1, target))
     try:
         yield
     finally:

@@ -11,6 +11,7 @@ sends it while the player types the row. The process compiles its kernels on loo
 from __future__ import annotations
 
 import contextlib
+import gc
 import msgspec
 import os
 from pathlib import Path
@@ -89,6 +90,8 @@ def main() -> int:
 
         catalog, curves = load_catalog(paths().game_export), stat_curves()
         _compile_kernels(catalog, curves)
+        gc.collect()
+        gc.freeze()
         set_memory_watchdog_limit(compute_memory_guard_limit(read_run_settings()))
 
         @lru_cache(maxsize=3)

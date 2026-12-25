@@ -9,6 +9,7 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -90,7 +91,10 @@ def _fg_prebuild_live_worker_commit_gb() -> float:
             memory = proc.memory_info()
         except psutil.Error:
             continue  # the worker exited while we looked
-        total += float(getattr(memory, "private", 0) or memory.vms) / 1e9
+        # On macOS, memory_info() has no `.private` attribute and `.vms` reports ~500 GB of Mach virtual
+        # address space (dyld shared cache), which would permanently block >1 worker. Measure actual RSS there.
+        used = getattr(memory, "private", 0) or (memory.rss if sys.platform == "darwin" else memory.vms)
+        total += float(used) / 1e9
     return total
 
 

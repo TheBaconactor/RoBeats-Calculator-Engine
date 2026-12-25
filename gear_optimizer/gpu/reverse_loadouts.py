@@ -42,7 +42,7 @@ def catalog(values, starts, previous, shifts, words):
     if shifts.shape[1] > 32:
         raise ValueError("reverse lookup supports at most 32 distinct team rows")
     assert_lookup_owner()
-    init_taichi()
+    init_taichi(profile="reverse")
     n, residues = len(values), len(previous)
     layers = np.zeros((n, _LEVELS + 1, residues, 2 * words), dtype=np.uint32)
     teams = np.empty((n, residues, 64 * words + shifts[:, :, 0].max()), dtype=np.uint32)

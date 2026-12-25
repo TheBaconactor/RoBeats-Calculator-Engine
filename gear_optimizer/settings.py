@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import configparser
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -239,11 +240,16 @@ def service_settings() -> ServiceSettings:
     )
 
 
+def taichi_advanced_optimization() -> str:
+    """Return the effective TI_ADVANCED_OPTIMIZATION setting ("0" or "1") for cache keying."""
+    return os.environ.get("TI_ADVANCED_OPTIMIZATION", "1").strip() or "1"
+
+
 def configure_taichi(device: str | None = None) -> None:
     os.environ.setdefault("TI_ENABLE_PYBUF", "0")
-    if os.name == "nt":
-        # Taichi 1.7's advanced IR pass on the Pincer kernel can exceed the
-        # ten-minute startup deadline. Keep IEEE math and the Vulkan backend.
+    if os.name == "nt" or sys.platform == "darwin":
+        # Taichi 1.7's advanced IR pass on the fused Pincer/FG kernels takes 5–10+ minutes
+        # on both Windows Vulkan and macOS MoltenVK with negligible warm gain. Keep IEEE math.
         os.environ.setdefault("TI_ADVANCED_OPTIMIZATION", "0")
     if device is not None:
         os.environ["TAICHI_VULKAN_VISIBLE_DEVICE"] = device
@@ -251,6 +257,9 @@ def configure_taichi(device: str | None = None) -> None:
 
 def configure_worker_blas() -> None:
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 
 def numba_cache_dir() -> str:

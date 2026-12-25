@@ -15,7 +15,33 @@ from typing import Iterator
 
 from gear_optimizer import settings
 from gear_optimizer.core.file_lock import exclusive_file_lock
+from gear_optimizer.core.logic_fingerprint import module_logic_fingerprint
 from gear_optimizer.core.output import quiet_stdio
+
+# Explicit Taichi kernel/func/field/struct modules per runtime profile. Pure-Python host orchestration modules
+# (batches.py, exact_search.py, executor.py, fg_scoring.py, device.py, runtime.py) are intentionally excluded so
+# editing host logic never triggers a cold SPIR-V / Metal kernel recompile.
+_SOLVER_KERNEL_FILES: tuple[str, ...] = (
+    "gpu/base_eval_kernels.py",
+    "gpu/fg_eval.py",
+    "gpu/fg_extract.py",
+    "gpu/fg_upload.py",
+    "gpu/fields.py",
+    "gpu/pincer_bounds.py",
+    "gpu/pincer_kernels.py",
+    "gpu/polish_kernels.py",
+    "gpu/scoring.py",
+    "gpu/upload_kernels.py",
+    "gpu/voronoi_kernels.py",
+    "rules.py",
+)
+_REVERSE_KERNEL_FILES: tuple[str, ...] = (
+    "gpu/reverse_lines.py",
+    "gpu/reverse_loadouts.py",
+    "gpu/scoring.py",
+    "domain/reverse.py",
+    "rules.py",
+)
 
 _ti_initialized = False
 # Whether THIS process has ever completed a Taichi materialization. Distinct from
@@ -169,36 +195,36 @@ def _select_vulkan_device() -> None:
         logger.warning("[Taichi] Could not select Vulkan device %s", target, exc_info=True)
 
 
-def _get_offline_cache_dir() -> str:
-    """<engine>/bin/taichi_cache/v2/ti_<version>/<key>, created; the key hashes every GPU kernel source and its
-    compile-time rule constants, so only a change there (not every commit) pays the Vulkan warm-up compile."""
-    taichi_root = os.path.dirname(os.path.abspath(__file__))
-    pkg_root = os.path.dirname(taichi_root)
-    repo_root = os.path.dirname(pkg_root)
-    extra = (
-        os.path.join(pkg_root, "domain", "reverse.py"),
-        os.path.join(pkg_root, "rules.py"),
-    )
-    sources = sorted({
-        *(
-            os.path.join(root, name)
-            for root, _dirs, files in os.walk(taichi_root)
-            for name in files
-            if name.endswith(".py")
-        ),
-        *(path for path in extra if os.path.isfile(path)),
-    })
-    digest = hashlib.blake2b(digest_size=16)
-    for path in sources:
-        digest.update(os.path.relpath(path, repo_root).replace("\\", "/").encode("utf-8", errors="replace"))
-        with open(path, "rb") as source:
-            for chunk in iter(lambda: source.read(64 * 1024), b""):
-                digest.update(chunk)
+def _kernel_source_paths(profile: str = "all") -> tuple[Path, ...]:
+    """Resolve the Taichi kernel/struct source files governing offline cache invalidation for `profile`."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    if profile == "solver":
+        rel_files: tuple[str, ...] = _SOLVER_KERNEL_FILES
+    elif profile == "reverse":
+        rel_files = _REVERSE_KERNEL_FILES
+    elif profile == "all":
+        rel_files = tuple(sorted(set(_SOLVER_KERNEL_FILES) | set(_REVERSE_KERNEL_FILES)))
+    else:
+        raise ValueError(f"Unknown Taichi offline cache profile: {profile!r}")
+    return tuple((pkg_root / rel).resolve() for rel in rel_files)
+
+
+def _get_offline_cache_dir(profile: str = "solver") -> str:
+    """<engine>/bin/taichi_cache/v3/<profile>/ti_<version>/<key>, created.
+
+    Uses AST-based logic fingerprinting over only the Taichi kernel/func/field/struct sources for `profile`
+    (`solver`, `reverse`, or `all`), plus compiler flags (`TI_ADVANCED_OPTIMIZATION`, block dim), so host-only edits,
+    comments/docstrings, and unrelated profiles keep 100% cache hits.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    fp = module_logic_fingerprint(_kernel_source_paths(profile), length=12)
+    adv = "adv0" if settings.taichi_advanced_optimization() == "0" else "adv1"
+    key = hashlib.blake2b(f"{fp}:{adv}:bd{_GPU_BLOCK_DIM}".encode("ascii"), digest_size=8).hexdigest()[:12]
     raw_ver = getattr(ti, "__version__", "unknown") or "unknown"
     if isinstance(raw_ver, tuple):
         raw_ver = ".".join(str(x) for x in raw_ver)
     ti_ver = "".join((c if (c.isalnum() or c in "._-") else "_") for c in str(raw_ver)).replace(".", "_")
-    cache_dir = os.path.join(repo_root, "bin", "taichi_cache", "v2", f"ti_{ti_ver}", digest.hexdigest()[:12])
+    cache_dir = str(repo_root / "bin" / "taichi_cache" / "v3" / profile / f"ti_{ti_ver}" / key)
     os.makedirs(cache_dir, exist_ok=True)
     return cache_dir
 
@@ -215,7 +241,7 @@ def _init_taichi_quietly(init_kwargs: dict) -> None:
         ti.init(**init_kwargs)
 
 
-def init_taichi():
+def init_taichi(*, profile: str = "solver"):
     """Initialize Taichi on the Vulkan backend, once per process, in f32 precision."""
     global _ti_initialized
     global _ti_materialized_once
@@ -225,7 +251,7 @@ def init_taichi():
             return
         _assert_darwin_main_thread_materialization()
         _select_vulkan_device()
-        _offline_cache_dir = _get_offline_cache_dir()
+        _offline_cache_dir = _get_offline_cache_dir(profile)
         init_kwargs = dict(
             arch=ti.vulkan,
             default_fp=ti.f32,

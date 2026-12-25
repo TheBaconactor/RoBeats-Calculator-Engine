@@ -45,11 +45,10 @@ def _apply_background_only_policy() -> None:
         set_policy = objc.objc_msgSend
         set_policy.restype = ctypes.c_bool
         set_policy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
-        if not set_policy(
-            application,
-            objc.sel_registerName(b"setActivationPolicy:"),
-            2,  # NSApplicationActivationPolicyProhibited
-        ):
-            logger.warning("Could not mark the Python daemon as background-only")
+        sel = objc.sel_registerName(b"setActivationPolicy:")
+        # Try Prohibited (2) first; under launchd ProcessType=Interactive on newer macOS,
+        # Accessory (1) keeps the daemon out of the Dock when Prohibited is rejected.
+        if not set_policy(application, sel, 2) and not set_policy(application, sel, 1):
+            logger.debug("Could not mark the Python daemon as background-only")
     except (AttributeError, OSError):
-        logger.warning("Could not mark the Python daemon as background-only", exc_info=True)
+        logger.debug("Could not mark the Python daemon as background-only", exc_info=True)

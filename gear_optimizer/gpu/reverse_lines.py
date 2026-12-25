@@ -146,7 +146,7 @@ def _start() -> None:
     assert_lookup_owner()
     if tables.rows is not None:
         return
-    init_taichi()
+    init_taichi(profile="reverse")
     for name, (dtype, shape, *vector) in _FIELDS.items():
         field = ti.Vector.field(vector[0], dtype=dtype, shape=shape) if vector else ti.field(dtype=dtype, shape=shape)
         setattr(tables, name, field)

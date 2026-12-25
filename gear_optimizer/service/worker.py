@@ -5,6 +5,7 @@ keep throwaway frontiers purely in memory, and catalog promotions drain on a bac
 from __future__ import annotations
 
 import contextlib
+import gc
 import logging
 import os
 import queue
@@ -218,6 +219,8 @@ def main() -> int:
                             send({"id": request["id"], "ok": False, "error": str(exc), "restart": True})
                             break
                         reassert_process_background_only()
+                        gc.collect()
+                        gc.freeze()
                     (uploads if request["uploaded"] else official).submit(handle, request)
         finally:
             promoter.drain()

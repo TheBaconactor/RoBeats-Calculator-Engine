@@ -19,6 +19,56 @@ import sys
 
 logger = logging.getLogger(__name__)
 
+# macOS pthread QoS classes (from <sys/qos.h>): hint XNU to keep compute threads on Apple Silicon P-cores.
+_DARWIN_QOS_USER_INTERACTIVE = 0x21
+_DARWIN_QOS_USER_INITIATED = 0x19
+
+
+def _darwin_perflevel_cpus() -> tuple[int, int] | None:
+    """Return `(p_cores, e_cores)` on Apple Silicon macOS via sysctl, or None if unavailable/non-hybrid."""
+    if sys.platform != "darwin":
+        return None
+    from gear_optimizer.core.memory import _sysctl_uint
+
+    try:
+        p_cores = int(_sysctl_uint("hw.perflevel0.physicalcpu"))
+        e_cores = int(_sysctl_uint("hw.perflevel1.physicalcpu"))
+    except OSError:
+        return None
+    return (p_cores, e_cores) if p_cores > 0 and e_cores > 0 else None
+
+
+def _apply_darwin_qos(qos_class: int) -> bool:
+    """Hint macOS XNU to schedule this thread on P-cores (best-effort; never blocks startup)."""
+    if sys.platform != "darwin":
+        return False
+    from gear_optimizer.core.memory import _LIBC
+
+    if _LIBC is None:
+        return False
+    try:
+        import ctypes
+
+        fn = _LIBC.pthread_set_qos_class_self_np
+        fn.argtypes = [ctypes.c_uint, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        return int(fn(qos_class, 0)) == 0
+    except (AttributeError, OSError):
+        return False
+
+
+def performance_core_count() -> int:
+    """Number of performance cores on hybrid Windows/Apple Silicon hosts, or logical_core_count() elsewhere."""
+    if sys.platform == "win32":
+        found = _performance_core_mask()
+        if found is not None:
+            return len(found[1])
+    elif sys.platform == "darwin":
+        hybrid = _darwin_perflevel_cpus()
+        if hybrid is not None:
+            return hybrid[0]
+    return logical_core_count()
+
 
 def _windows_logical_cpu_efficiency_classes() -> list[tuple[int, int]] | None:
     """(logical_processor_index, EfficiencyClass) from Windows CpuSet information."""
@@ -125,9 +175,12 @@ def _apply_affinity_mask(mask: int) -> None:
 
 
 def pin_to_performance_cores() -> None:
-    """Best-effort: confine this MAIN process to the P-cores at full clock. The FG prebuild's worker
-    pool then pins each worker to the full P+E frontier set (pin_frontier_prebuild_worker) so the
-    heavy build uses every core; this call keeps the lightweight main/coordination process fast."""
+    """Best-effort: confine this MAIN process to the P-cores at full clock (Windows affinity mask; macOS QoS hint).
+    The FG prebuild's worker pool then pins each worker to the full P+E frontier set (pin_frontier_prebuild_worker)
+    so the heavy build uses every core; this call keeps the lightweight main/coordination process fast."""
+    if sys.platform == "darwin":
+        _apply_darwin_qos(_DARWIN_QOS_USER_INTERACTIVE)
+        return
     if sys.platform != "win32":
         return
     try:
@@ -142,19 +195,27 @@ def pin_to_performance_cores() -> None:
 
 
 def solve_worker_count() -> int:
-    """A run's solve workers when config.ini sets none: one per logical P-core on a Windows hybrid CPU (16 on the
-    i9-13900K box; 100 songs x 2 modes: 0.25 s per solve, 0.32 with 8 workers, 2.02 for the one-process engine), a
-    quarter of the logical cores elsewhere (unmeasured; each worker also runs the FG scoring threads)."""
+    """A run's solve workers when config.ini sets none: one per P-core on hybrid Windows and Apple Silicon CPUs
+    (16 on i9-13900K; 4 on Apple M4 -> 3 CPU workers + 1 GPU server matching all 4 P-cores on 16 GB Unified Memory),
+    or a quarter of logical cores elsewhere."""
     if sys.platform == "win32":
         found = _performance_core_mask()
         if found is not None:
             return len(found[1])
+    elif sys.platform == "darwin":
+        hybrid = _darwin_perflevel_cpus()
+        if hybrid is not None:
+            return hybrid[0]
     return max(1, logical_core_count() // 4)
 
 
 def pin_solve_worker(index: int, workers: int) -> None:
     """Best-effort: on a Windows hybrid CPU put solve worker `index` of `workers` on the P-cores when it is among the
-    first three quarters, else on the E-cores (each at full clock); elsewhere the OS places it."""
+    first three quarters, else on the E-cores (each at full clock); on macOS request USER_INITIATED QoS for P-core
+    preference; elsewhere the OS places it."""
+    if sys.platform == "darwin":
+        _apply_darwin_qos(_DARWIN_QOS_USER_INITIATED)
+        return
     if sys.platform != "win32":
         return
     try:
@@ -244,7 +305,10 @@ def pin_frontier_prebuild_worker() -> None:
     memory weight (a few multi-threaded giant builds or many single-threaded light ones), so fixed bands
     leave CPUs idle while a giant's reducer threads timeshare one CPU. Running ABOVE_NORMAL with EcoQoS
     cleared keeps the scheduler from parking the workers on E-cores. Affinity masks are Windows-only
-    here; other platforms leave placement to the OS."""
+    here; macOS requests USER_INITIATED QoS and other platforms leave placement to the OS."""
+    if sys.platform == "darwin":
+        _apply_darwin_qos(_DARWIN_QOS_USER_INITIATED)
+        return
     if sys.platform != "win32":
         return
     try:
@@ -288,5 +352,12 @@ def timeline_prebuild_worker_count() -> int:
     at the measured per-worker peak (at least one)."""
     import psutil
 
-    budget_gb = max(0.0, psutil.virtual_memory().available / 1e9 - TIMELINE_PREBUILD_SYSTEM_RESERVE_GB)
+    vm = psutil.virtual_memory()
+    total_gb = float(getattr(vm, "total", 0) or 0) / 1e9
+    reserve_gb = (
+        min(TIMELINE_PREBUILD_SYSTEM_RESERVE_GB, total_gb * 0.25)
+        if total_gb > 0.0
+        else TIMELINE_PREBUILD_SYSTEM_RESERVE_GB
+    )
+    budget_gb = max(0.0, vm.available / 1e9 - reserve_gb)
     return min(frontier_prebuild_worker_count(), max(1, int(budget_gb / TIMELINE_PREBUILD_GB_PER_WORKER)))

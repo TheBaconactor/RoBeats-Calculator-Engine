@@ -307,18 +307,24 @@ def test_runtime_dependencies_flow_to_lower_layers():
     assert not violations, "\n".join(violations)
 
 
-def test_all_taichi_kernel_sources_participate_in_offline_cache_key(monkeypatch):
+def test_all_taichi_kernel_sources_participate_in_offline_cache_key():
     from gear_optimizer.gpu import runtime
 
     gpu = _REPO_ROOT / "gear_optimizer" / "gpu"
-    expected = {p.resolve() for p in gpu.rglob("*.py") if "@ti.kernel" in p.read_text(encoding="utf-8")}
-    assert expected and gpu / "reverse_loadouts.py" in expected
-    hashed = set()
-
-    def track(path, mode):
-        hashed.add(Path(path).resolve())
-        return open(path, mode)
-
-    monkeypatch.setattr(runtime, "open", track, raising=False)
-    runtime._get_offline_cache_dir()
-    assert expected <= hashed
+    expected = {
+        p.resolve()
+        for p in gpu.rglob("*.py")
+        if any(tok in p.read_text(encoding="utf-8") for tok in ("@ti.kernel", "@ti.func", "ti.types.struct"))
+    }
+    assert expected and (gpu / "reverse_loadouts.py").resolve() in expected
+    all_sources = set(runtime._kernel_source_paths("all"))
+    solver_sources = set(runtime._kernel_source_paths("solver"))
+    reverse_sources = set(runtime._kernel_source_paths("reverse"))
+    assert expected <= all_sources
+    # Pure-Python host orchestration modules must NOT invalidate compiled Taichi kernels.
+    for host_only in ("batches.py", "exact_search.py", "executor.py", "fg_scoring.py", "runtime.py"):
+        assert (gpu / host_only).resolve() not in all_sources
+    # Solver and reverse profiles must remain decoupled.
+    assert (gpu / "reverse_lines.py").resolve() not in solver_sources
+    assert (gpu / "pincer_kernels.py").resolve() not in reverse_sources
+    assert runtime._get_offline_cache_dir("solver") != runtime._get_offline_cache_dir("reverse")
