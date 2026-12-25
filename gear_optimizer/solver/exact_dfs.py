@@ -16,6 +16,10 @@ from .lagrangian_dual import EMPTY_MINIS, price_stats, rank_mini, row_worth
 from .projection import EMPTY, ProjectionGate, leaf_delta_bounds, mini_possible, possible
 
 
+# Only run per-slot 5-stat grouping when the gear product is large enough to amortize compaction.
+_GROUP_MIN_PRODUCT = 512
+
+
 class PieceTables(NamedTuple):
     gear_short: np.ndarray
     gear_oid: np.ndarray
@@ -899,10 +903,16 @@ def _walk_pieces(
         if prepared is None:
             continue
         compact, tables, stat_tables = prepared
-        if int(compact[6]) == 6:
+        n_gear = int(compact[6])
+        slot_prod = 1
+        for s in range(6):
+            slot_prod *= int(compact[s + 1] - compact[s])
+            if slot_prod > _GROUP_MIN_PRODUCT:
+                break
+        if slot_prod <= _GROUP_MIN_PRODUCT:
             groups = GearGroups(
                 compact[:7], tables.gear_short, stat_tables.gear_st,
-                ident_off[:7], zero_d[:6], tables.gear_oid, zero_d[:6],
+                ident_off[: n_gear + 1], zero_d[:n_gear], tables.gear_oid, zero_d[:n_gear],
             )
         else:
             groups = _group_gear_slots(compact, tables.gear_short, tables.gear_oid, stat_tables.gear_st, primary)

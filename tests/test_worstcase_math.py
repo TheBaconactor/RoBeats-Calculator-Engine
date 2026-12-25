@@ -257,9 +257,10 @@ def test_projection_handles_clamped_fm_160_all_residues_and_overflow() -> None:
     assert checked == n_slot0 * 4
 
 
-def test_dfs_5stat_grouping_preserves_non_monotone_fg_upper_bound_and_chunks() -> None:
+def test_dfs_5stat_grouping_preserves_non_monotone_fg_upper_bound_and_chunks(monkeypatch) -> None:
     """5-stat DFS grouping must expand lower-element members when a gate rejects a too-strong representative,
     and must resume identically across arbitrary chunk sizes and probe limits."""
+    monkeypatch.setattr("gear_optimizer.solver.exact_dfs._GROUP_MIN_PRODUCT", 1)
     # Slot 0: 3 items with identical 5-stat (elem 100, 60, 20)
     # Slot 1: 2 items with identical 5-stat (elem 50, 10) + 1 distinct 5-stat item (elem 55)
     # Slots 2..5: singletons; Minis: 3 singletons
