@@ -20,7 +20,7 @@ from .exact_dual import (
     _reduce_dual_space,
 )
 from .loadout_selection import genome_keys, select_top_effective
-from .search_contracts import MAX_GENOMES, MAX_VORONOI_VERTICES, SLACK_UNIT
+from .search_contracts import MAX_GENOMES, SLACK_UNIT
 from .search_inputs import SearchInputs
 
 
@@ -45,20 +45,11 @@ def _base_pieces(space, curves, boxes, surfaces, dual, scan, threshold):
         return None
     values, prices, relief = dual
     vor = scan((shapes, mm), relief, (values, prices), box, (threshold, False))
-    cut_cells = set()
-    previous = np.inf
-    while vor[3][0] <= vor[3][1]:
-        slack = np.diag(vor[0]).max()
-        if vor[4] is not None and (slack >= previous or len(prices) == MAX_VORONOI_VERTICES):
-            break
-        previous = slack
-        values, prices, relief, added = _add_base_cuts(
-            space, curves, pp_box, (ft, ff), (values, prices, relief), vor[:2], cut_cells,
-        )
-        if not added and vor[4] is not None:
-            break
-        vor = scan((shapes, mm), relief, (values, prices), vor[3], (threshold, True))
-    else:
+    if vor[3][0] > vor[3][1]:
+        return None
+    values, prices, relief = _add_base_cuts(space, curves, pp_box, (ft, ff), dual, vor[:2])
+    vor = scan((shapes, mm), relief, (values, prices), vor[3], (threshold, True))
+    if vor[3][0] > vor[3][1]:
         return None
     assert vor[4] is not None
     n = len(prices)

@@ -70,7 +70,7 @@ def _extend(dual, active, keys, seen, budget, propose):
     return dual, added
 
 
-def _add_base_cuts(space, curves, pp_box, cells, dual, scan_res, cut_cells):
+def _add_base_cuts(space, curves, pp_box, cells, dual, scan_res):
     values, prices, relief = dual
     ft, ff = cells
     slacks, post = scan_res
@@ -91,8 +91,8 @@ def _add_base_cuts(space, curves, pp_box, cells, dual, scan_res, cut_cells):
         return (v, p, r.T), take
 
     budget = MAX_VORONOI_VERTICES - len(prices)
-    (values, prices, rows), added = _extend((values, prices, relief.T), active, post[active], cut_cells, budget, propose)
-    return values, prices, rows.T, added
+    (values, prices, rows), _ = _extend((values, prices, relief.T), active, post[active], set(), budget, propose)
+    return values, prices, rows.T
 
 
 def _pincer_bound(dual, j, target):

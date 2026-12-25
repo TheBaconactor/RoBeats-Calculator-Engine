@@ -32,7 +32,7 @@ from .exact_fg_scoring import (
 from .exact_regions import _filter_fg_dual, _solve_fg_region, timing_seeds
 from .loadout_selection import LoadoutSelection
 from .projection import build
-from .search_contracts import FG_MAX_BATCH, FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
+from .search_contracts import MAX_GENOMES, FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
 from .search_inputs import SearchInputs
 
 
@@ -64,7 +64,7 @@ def solve_fg_exact(
     *,
     limit: int,
     context: FgSearchContext,
-    stream_chunk: int = FG_MAX_BATCH,
+    stream_chunk: int = MAX_GENOMES,
 ) -> ExactFgSolve:
     """Find provably optimal `#1..#limit` eligible Force Greats loadouts (`FG > Base`) via GPU Pincer BnC."""
     bundle, payload = frontiers

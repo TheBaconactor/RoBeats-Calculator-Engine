@@ -259,7 +259,8 @@ def _solve_fg_region(region, dual: DualState, pincer, curves, ops, stream_chunk:
         _stream_fg_pieces(proof, stream_chunk, floor, score, _max_phi(surfaces[0], out.box, curves), gate)
 
     def probe(proof):
-        rows, done = _walk_pieces(proof, stream_chunk, raw_limit=stream_chunk)
+        size = min(stream_chunk, FG_MAX_BATCH)
+        rows, done = _walk_pieces(proof, size, raw_limit=size)
         if len(rows):
             score(rows)
         return done

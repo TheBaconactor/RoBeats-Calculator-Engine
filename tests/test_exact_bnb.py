@@ -748,11 +748,14 @@ def test_base_stream_size_does_not_restart_the_search():
     assert run(3) == (wide_scans, count)
 
 
-@pytest.mark.parametrize(("seed", "chunk", "scans"), [(42, 3, 1), (2, 3, 1), (2, 64, 2)])
-def test_chunked_streaming_rescans_only_on_a_higher_floor(tmp_path, seed, chunk, scans):
-    """Check both an unchanged floor and a successful probe against exhaustive search."""
+@pytest.mark.parametrize(
+    ("seed", "minis", "chunk", "scans"),
+    [(42, 6, 3, 1), (2, 6, 3, 1), (2, 6, 64, 2), (42, 8, 3, 3)],
+)
+def test_chunked_streaming_and_fever_bands_match_bruteforce(tmp_path, seed, minis, chunk, scans):
+    """Check an unchanged floor, a successful probe and disjoint fever bands against exhaustive search."""
     inputs, gear_rank, mini_sig = _synthetic_inputs(
-        "Rush", "Chill", seed=seed, mode="precise", n_minis=6, burst_chart=True
+        "Rush", "Chill", seed=seed, mode="precise", n_minis=minis, burst_chart=True
     )
     payload = build_timeline_payload(inputs.timed_song, inputs.curves)
     evaluate = _cpu_eval_factory(inputs)
@@ -786,9 +789,10 @@ def test_chunked_streaming_rescans_only_on_a_higher_floor(tmp_path, seed, chunk,
 
     def pincer(timeline, surfaces, prices, box, params, spans):
         sub, _, stride, timing = params[7:]
+        result = scan(timeline, surfaces, prices, box, params, spans)
         if sub and stride == 1:
-            exact_scans.append((params[0], timing))
-        return scan(timeline, surfaces, prices, box, params, spans)
+            exact_scans.append((params[0], timing, box, result[-1]))
+        return result
 
     callbacks = ExactCallbacks(
         seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, limit), voronoi_scan=scanner
@@ -816,7 +820,7 @@ def test_chunked_streaming_rescans_only_on_a_higher_floor(tmp_path, seed, chunk,
             memo=fg_memo,
         )
 
-    # Only the larger prefix contains enough new winners to raise this board.
+    # On seed 2 the larger prefix contains enough new winners to raise the floor.
     exact_fg = solve_fg_exact(
         inputs,
         exact_base.selection,
@@ -830,7 +834,17 @@ def test_chunked_streaming_rescans_only_on_a_higher_floor(tmp_path, seed, chunk,
     assert len(exact_scans) == scans
     if scans == 2:
         assert exact_scans[0][0] < exact_scans[1][0]
-    assert all(timing for _, timing in exact_scans)
+    assert all(timing for _, timing, _, _ in exact_scans)
+    if scans > 2:
+        # The peak is on an edge, leaving just one neighboring band. Cover every live subbox exactly once.
+        bands = [box for _, _, box, _ in exact_scans[1:]]
+        slacks, caps, minima, _, _ = exact_scans[0][-1]
+        active = np.any(slacks > -1e18, axis=1)
+        assert active.any()
+        for low, high in zip(minima[active], caps[active], strict=True):
+            assert sum(
+                x0 <= low[0] <= high[1] <= x1 and y0 <= low[1] <= high[2] <= y1 for x0, x1, y0, y1 in bands
+            ) == 1
 
 
 @pytest.mark.gpu
