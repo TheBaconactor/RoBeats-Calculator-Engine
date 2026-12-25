@@ -1128,3 +1128,97 @@ def test_projection_tight_float_bounds_preserve_boundary_fg_winner_and_prune_nea
     gate_win = build(region_win, dual, p, curves, float(fg_win))
     assert gate_win[0].size > 0
     assert possible(gate_win, 6, fixed[:5], 0.0, 0.8)
+
+
+def test_walk_pieces_midstream_gate_rebuild_preserves_all_winners_and_prunes_stale_rows() -> None:
+    """Hot-swapping a tighter ProjectionGate mid-walk when `tk` jumps must keep the exact DFS cursor
+    sound (zero dropped winners) while pruning unvisited rows below the new higher floor."""
+    from types import SimpleNamespace
+
+    from gear_optimizer.solver.exact_bnb import _NO_TIMING, _SUB_BINS
+    from gear_optimizer.solver.exact_dfs import _walk_pieces
+    from gear_optimizer.solver.projection import build
+
+    curves = stat_curves()
+    # Create a small pool with >4096 loadouts (8*8*8*8*2 = 8192) spanning a spread of element power.
+    choices = [
+        [[0, 72, 0, 0, 0, 500 - 15 * i] for i in range(8)],
+        [[0, 0, 69, 0, 0, 100 - 5 * i] for i in range(8)],
+        [[0, 0, 0, 60, 0, 100 - 4 * i] for i in range(8)],
+        [[0, 0, 0, 0, 69, 100 - 3 * i] for i in range(8)],
+        [[0, 0, 0, 0, 0, 20 - 10 * i] for i in range(2)],
+        [[0] * 6],
+        [[0] * 6] * 3,
+    ]
+    items = np.array(sum(choices, []), dtype=np.int64)
+    starts = np.cumsum([0] + [len(ch) for ch in choices])
+    fixed = np.array([85, 0, 0, 0, 0, 300], dtype=np.int64)
+    gems = np.diag([2, 2, 3, 3, 3, 0]).astype(np.int64)
+    gems[:, 5] = [0, 0, 0, 3, 6, 12]
+    price = np.array([[0.8, 6.0, 4.0, 3.0, 2.0]], dtype=np.float64)
+    space = items, starts, gems, fixed
+    dual = SimpleNamespace(space=space, init_prices=price, min_s=fixed[:5])
+    counts = np.zeros((1, 161, 161), np.int32)
+    counts[0, 60, 69] = 1
+    p = SimpleNamespace(
+        grid_frontier_offset=np.zeros_like(counts),
+        grid_frontier_count=counts,
+        grid_frontier_head_coeffs_pool=np.zeros((1, 1, 4), np.int32),
+        grid_frontier_body_fever_pool=np.array([[40]], dtype=np.int32),
+        grid_frontier_body_normal_pool=np.array([[60]], dtype=np.int32),
+        grid_head_len=np.array([0], dtype=np.int32),
+        grid_count_body_fever=np.array([40], dtype=np.int32),
+        grid_count_body_normal=np.array([60], dtype=np.int32),
+    )
+    cells = np.array([[60, 69, 0, 0, 72, 69, 72, 69]], np.int32)
+    eff = np.array([[42.0, 58.0, 0.0, 0.0]], dtype=np.float32)
+    region = eff, np.zeros_like(eff), np.array([[60, 60, 69, 69]], np.int32), cells
+    ids = np.arange(len(items), dtype=np.int32)
+    slacks = np.full((_SUB_BINS, 1), -1e18)
+    slacks[0, 0] = 1e6
+    caps = np.full((_SUB_BINS, 5), 160, np.int32)
+    pre = np.zeros((_SUB_BINS, 2), np.int32)
+    pieces = (
+        slacks[:1], caps[:1], pre[:1], slacks, caps,
+        np.zeros((_SUB_BINS, 4), np.int32), pre, _NO_TIMING,
+    )
+    cm72, fm69 = float(curves.f64["Combo Multiplier"][72]), float(curves.f64["Fever Multiplier"][69])
+    phi = 42.0 * cm72 * fm69 + 58.0 * cm72
+    tk_lo = 1.0
+    # Cutoff that eliminates roughly the lower half of loadouts after wave 0.
+    tk_hi = float((curves.f64["Perfect Points"][85] + 300 + 90 * 12 + 730.0) * phi)
+    gate_lo = build(region, dual, p, curves, tk_lo)
+    gate_hi = build(region, dual, p, curves, tk_hi)
+
+    # Reference walk starting directly at tk_hi: all rows >= tk_hi.
+    ref_rows: set[tuple[int, ...]] = set()
+    _walk_pieces(
+        (space, (ids, ids), price, pieces, True), 8192,
+        lambda rows: (ref_rows.update(map(tuple, rows.tolist())) or 0.0),
+        gate=gate_hi,
+    )
+    assert len(ref_rows) > 0
+
+    # Dynamic walk starting at tk_lo that raises tk -> tk_hi after wave 0 and triggers gate rebuild.
+    seen: list[tuple[int, ...]] = []
+    rebuilds = [0]
+    raised = [False]
+
+    def on_chunk(rows: np.ndarray) -> float:
+        seen.extend(map(tuple, rows.tolist()))
+        if not raised[0]:
+            raised[0] = True
+            return (tk_hi - tk_lo) / phi
+        return 0.0
+
+    def rebuild() -> ProjectionGate:
+        rebuilds[0] += 1
+        return gate_hi
+
+    _walk_pieces(
+        (space, (ids, ids), price, pieces, True), 8192,
+        on_chunk, gate=gate_lo, rebuild_gate=rebuild,
+    )
+    assert rebuilds[0] == 1
+    assert ref_rows <= set(seen)
+    assert len(seen) < 8192

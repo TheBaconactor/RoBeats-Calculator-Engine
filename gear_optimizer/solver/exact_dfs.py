@@ -855,6 +855,7 @@ _prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dfs")
 def _walk_pieces(
     pieces: tuple, chunk_size: int, on_chunk: Callable[[np.ndarray], float] | None = None,
     *, raw_limit: int | None = None, gate: ProjectionGate = EMPTY,
+    rebuild_gate: Callable[[], ProjectionGate] | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Return unconsumed rows and whether the search finished. A consumer drains every completed chunk."""
     space, (orig_ids, mini_sig), tot_prices, vor_pieces, is_fg = pieces
@@ -865,6 +866,18 @@ def _walk_pieces(
     probe_left = np.array([raw_limit] if raw_limit is not None else [], dtype=np.int64)
     spare = None
     slack_drop = 0.0
+    active_gate = gate
+    gate_drop = 0.0
+    gate_rebuilds = 0
+    first_wave_cap = 4096
+    first_wave = (
+        rebuild_gate is not None
+        and active_gate[0].size > 0
+        and is_fg
+        and on_chunk is not None
+        and raw_limit is None
+        and chunk_size > first_wave_cap
+    )
     order = list(range(len(v_sl)))
     merged_primary = -1
     if gate[0].size:
@@ -943,35 +956,56 @@ def _walk_pieces(
             np.zeros(6, np.int64), np.zeros(7, np.float64), np.zeros(6, np.int32),
         )
 
-        def advance(out, slacks, sub_slacks):
+        def advance(out, slacks, sub_slacks, cur_gate):
             return _dfs_piece_chunk(
                 groups, tables, stat_tables,
-                PieceContext(pos_prices, slacks, v_cp[m], v_pmn[m], primary, is_fg, timing, gate),
+                PieceContext(pos_prices, slacks, v_cp[m], v_pmn[m], primary, is_fg, timing, cur_gate),
                 SubboxContext(sub_slacks, sub_cp, sub_mn, sub_pmn, sub_owner), state, out, probe_left,
             )
 
         pending = None
         while True:
-            w, done = advance(buf[written:], m_sl, m_bsl) if pending is None else pending.result()
-            pending = None
+            if pending is None:
+                step_out = buf[written : min(chunk_size, written + first_wave_cap)] if first_wave else buf[written:]
+                w, done = advance(step_out, m_sl, m_bsl, active_gate)
+            else:
+                w, done = pending.result()
+                pending = None
             written += w
             if on_chunk is None and not done:
                 return buf[:written], False
+            hit_cap = written >= (first_wave_cap if first_wave else chunk_size)
             # Batch small remainders after the first improvement, but apply bulk scores before the next piece.
-            if on_chunk is not None and written and (written == chunk_size or (is_fg and (slack_drop == 0.0 or written >= _FG_SEED_CHUNK))):
+            if on_chunk is not None and written and (hit_cap or (is_fg and (slack_drop == 0.0 or written >= _FG_SEED_CHUNK))):
                 current = buf[:written]
-                if not done:
+                sync_wave = first_wave
+                first_wave = False
+                if not done and not sync_wave:
                     # The previous floor is conservative. Only chunk k+2 sees an improvement in k.
                     if spare is None:
                         spare = np.empty_like(buf)
                     buf, spare = spare, buf
-                    pending = _prefetch.submit(advance, buf, m_sl, m_bsl)
+                    pending = _prefetch.submit(advance, buf, m_sl, m_bsl, active_gate)
                 delta = on_chunk(current)
                 written = 0
                 if delta > 0.0:
                     slack_drop += delta
+                    gate_drop += delta
                     m_sl = m_sl - delta
                     m_bsl = m_bsl - delta
+                    if (
+                        not done
+                        and rebuild_gate is not None
+                        and gate_rebuilds < 2
+                        and gate_drop >= (5.0 if sync_wave else 6.0)
+                    ):
+                        new_gate = rebuild_gate()
+                        if new_gate[0].size:
+                            active_gate = new_gate
+                        gate_drop = 0.0
+                        gate_rebuilds += 1
+                        if sync_wave and gate_rebuilds < 2:
+                            first_wave = True
             if done:
                 break
     if on_chunk is not None and written:

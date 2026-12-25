@@ -174,7 +174,8 @@ def _pincer_pieces(vor_out: PincerScanResult) -> tuple:
 
 def _stream_fg_pieces(
     pieces: tuple[tuple, tuple[np.ndarray, np.ndarray], np.ndarray, tuple, bool],
-    chunk_size: int, threshold: Callable[[], float], evaluate: Callable[[np.ndarray], None], max_phi: float, gate: ProjectionGate = EMPTY,
+    chunk_size: int, threshold: Callable[[], float], evaluate: Callable[[np.ndarray], None], max_phi: float,
+    gate: ProjectionGate = EMPTY, rebuild_gate: Callable[[], ProjectionGate] | None = None,
 ) -> None:
     """Reduce remaining slack only by the rise above the active slab and board floor."""
     def score_chunk(rows: np.ndarray) -> float:
@@ -182,7 +183,7 @@ def _stream_fg_pieces(
         evaluate(rows)
         return (threshold() - before) / max_phi if max_phi > 0.0 else 0.0
 
-    _walk_pieces(pieces, chunk_size, score_chunk, gate=gate)
+    _walk_pieces(pieces, chunk_size, score_chunk, gate=gate, rebuild_gate=rebuild_gate)
 
 
 def _fg_dual_seed_chunk(dual: DualState, prices: np.ndarray, bounds: tuple) -> np.ndarray:
@@ -448,8 +449,10 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
         pieces = dual.space, (dual.orig_ids, dual.mini_sig), lams + mus, bounds, True
         if stream:
             assert p_out is not None and p_out.subboxes is not None
-            gate = project((sh_e, sh_g, u_mm, p_out.subboxes[-1]), dual)
-            _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_phi(sh_e, cur_box, curves), gate)
+            proj_region = sh_e, sh_g, u_mm, p_out.subboxes[-1]
+            gate = project(proj_region, dual)
+            rebuild = (lambda: project(proj_region, dual)) if gate[0].size else None
+            _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_phi(sh_e, cur_box, curves), gate, rebuild)
             return True
         # Without a projection gate, probing at high slack overflows raw_limit and discards every row.
         if float(np.diag(bounds[0]).max()) > 85.0 and current_tk() > 0.0:
