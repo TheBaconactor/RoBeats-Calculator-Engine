@@ -540,6 +540,18 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
             if len(sh_e) <= _SUB_BINS and np.diag(p_out.slacks).max() <= _WIDE_SLACK:
                 traverse(True, stream=True)
                 return
+            # Bridge Pincer's Lagrangian integrality gap: when a deep/narrow region stalls at high slack
+            # with exact subboxes already computed, hand off directly to discrete-DP projection if a gate builds.
+            if depth >= 1 and len(sh_e) <= 32 and p_out.subboxes is not None:
+                proj_region = sh_e, sh_g, u_mm, p_out.subboxes[-1]
+                gate = project(proj_region, dual)
+                if gate[0].size:
+                    pieces = dual.space, (dual.orig_ids, dual.mini_sig), lams + mus, bounds, True
+                    _stream_fg_pieces(
+                        pieces, stream_chunk, current_tk, eval_fg_fresh,
+                        _max_phi(sh_e, cur_box, curves), gate, lambda: project(proj_region, dual),
+                    )
+                    return
         break
 
     if depth < _MAX_SPLIT_DEPTH:

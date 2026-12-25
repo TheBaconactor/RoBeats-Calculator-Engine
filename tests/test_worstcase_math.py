@@ -1222,3 +1222,87 @@ def test_walk_pieces_midstream_gate_rebuild_preserves_all_winners_and_prunes_sta
     assert rebuilds[0] == 1
     assert ref_rows <= set(seen)
     assert len(seen) < 8192
+
+
+def test_solve_fg_region_hands_off_stalled_high_slack_depth1_to_projection_without_splitting() -> None:
+    """When a `depth >= 1` region with `<= 32` surfaces stalls above `_WIDE_SLACK` after exact
+    subboxes are computed, `_search_fg_region` must hand off to `project(...)` instead of splitting."""
+    from types import SimpleNamespace
+
+    from gear_optimizer.solver.exact_bnb import _SUB_BINS, _WIDE_SLACK, DualState
+    from gear_optimizer.solver.exact_dual import stat_bounds
+    from gear_optimizer.solver.exact_regions import _search_fg_region
+    from gear_optimizer.solver.projection import build
+    from gear_optimizer.solver.search_contracts import PincerScanResult
+
+    curves = stat_curves()
+    items = np.zeros((9, 6), dtype=np.int64)
+    starts = np.array([0, 1, 2, 3, 4, 5, 6, 9], dtype=np.int64)
+    fixed = np.array([85, 72, 69, 60, 69, 420], dtype=np.int64)
+    gems = np.diag([2, 2, 3, 3, 3, 0]).astype(np.int64)
+    gems[:, 5] = [0, 0, 0, 3, 6, 12]
+    price = np.array([[0.8, 6.0, 4.0, 3.0, 2.0]], dtype=np.float64)
+    space = items, starts, gems, fixed
+    ids = np.arange(len(items), dtype=np.int32)
+    dual = DualState(
+        space, ids, (space, ids), np.zeros(9, np.int32), ids,
+        *stat_bounds(space), np.array([1.0e6]), price,
+    )
+    counts = np.zeros((1, 161, 161), np.int32)
+    counts[0, 60, 69] = 1
+    p = SimpleNamespace(
+        grid_frontier_offset=np.zeros_like(counts),
+        grid_frontier_count=counts,
+        grid_frontier_head_coeffs_pool=np.zeros((1, 1, 4), np.int32),
+        grid_frontier_body_fever_pool=np.array([[40]], dtype=np.int32),
+        grid_frontier_body_normal_pool=np.array([[60]], dtype=np.int32),
+        grid_head_len=np.array([0], dtype=np.int32),
+        grid_count_body_fever=np.array([40], dtype=np.int32),
+        grid_count_body_normal=np.array([60], dtype=np.int32),
+    )
+    eff = np.array([[41.0, 59.0, 0.0, 0.0]], dtype=np.float32)
+    grt = np.zeros_like(eff)
+    u_mm = np.array([[60, 60, 69, 69]], dtype=np.int32)
+    cells = np.array([[60, 69, 0, 0, 72, 69, 72, 69]], dtype=np.int32)
+    box = (60, 80, 60, 80)
+
+    # Synthetic stalled high-slack Pincer output (`slack = _WIDE_SLACK + 80.0`, stalls across cuts).
+    wpt = np.array([[0, 72, 69]], dtype=np.int32)
+    wpre = np.array([[60, 69]], dtype=np.int32)
+    wk = np.array([[90, 90]], dtype=np.int32)
+    cp = np.array([[160, 80, 80, 60, 69]], dtype=np.int32)
+    pmn = np.array([[60, 69]], dtype=np.int32)
+
+    def run_pincer(_surf, dp, bx, *_args, **_kwargs):
+        n_v = len(dp[0])
+        sl_v = np.full((n_v, n_v), _WIDE_SLACK + 80.0, dtype=np.float64)
+        b_sl_v = np.full((n_v * _SUB_BINS, n_v), -1e18, dtype=np.float64)
+        b_sl_v[0, :] = _WIDE_SLACK + 80.0
+        subs = (
+            b_sl_v, np.repeat(cp, n_v * _SUB_BINS, axis=0), np.zeros((n_v * _SUB_BINS, 4), np.int32),
+            np.repeat(pmn, n_v * _SUB_BINS, axis=0), cells,
+        )
+        return PincerScanResult(
+            sl_v, np.repeat(wpt, n_v, axis=0), np.repeat(wpre, n_v, axis=0), np.repeat(wk, n_v, axis=0),
+            np.repeat(cp, n_v, axis=0), np.repeat(pmn, n_v, axis=0), bx, np.array([True]), subs,
+        )
+
+    proj_calls = [0]
+    eval_rows: list[int] = []
+
+    def project(reg, d):
+        proj_calls[0] += 1
+        return build(reg, d, p, curves, 1.0)
+
+    def eval_fg(rows: np.ndarray) -> None:
+        eval_rows.append(len(rows))
+
+    base_pincer = (price.copy(), np.zeros_like(price), np.full((1, GEM_BUDGET + 1), 1e5), np.full((1, GEM_BUDGET + 1), 1e5))
+    # Must return None (exhausted via projection) instead of returning split children!
+    split_res = _search_fg_region(
+        (eff, grt, u_mm, box), dual, base_pincer, curves,
+        (run_pincer, lambda: 1.0, eval_fg, project), 16_384, depth=1, surface_id=0,
+    )
+    assert split_res is None
+    assert proj_calls[0] >= 1
+    assert sum(eval_rows) >= 1
