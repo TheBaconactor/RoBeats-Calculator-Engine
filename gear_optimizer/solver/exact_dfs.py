@@ -694,6 +694,7 @@ def _dfs_piece_chunk(groups, tables, stat_tables, piece_ctx, sub_ctx, state, out
         if stats[nd, 4] + suffix_ff[nd, min(suffix_ff.shape[1] - 1, need)] < pre[1]:
             continue
         # Mini losses are relative to the best whole triple, never added to a partial triple loss.
+        piece_head = 1.0e18
         for j in range(len(lim)):
             if is_mini:
                 loss = mini_top3[j] - mini_w[i0, j]
@@ -706,10 +707,15 @@ def _dfs_piece_chunk(groups, tables, stat_tables, piece_ctx, sub_ctx, state, out
                 value = used[mini_start, j] + loss
             else:
                 value = used[depth, j] + g_short[at, j]
-            if (value + price_stats(ov, prices[j]) if penalized else value) > lim[j]:
+            val_pen = value + price_stats(ov, prices[j]) if penalized else value
+            if val_pen > lim[j]:
                 ok = False
                 break
             used[nd, j] = value
+            if nd == 9:
+                rem = lim[j] - val_pen
+                if rem < piece_head:
+                    piece_head = rem
         if not ok:
             continue
         if nd < 9:
@@ -720,14 +726,23 @@ def _dfs_piece_chunk(groups, tables, stat_tables, piece_ctx, sub_ctx, state, out
             depth = nd
             continue
 
-        leaf_ok, live, is_singleton, d_lo, d_hi = _leaf_eval_window(
-            stats[9], used[9], caps, prices, lim, primary, is_fg, timing, gate,
-            sub_lim, sub_bounds, sub_owner, chosen, g_mem_off, g_max_delta, has_probe,
-        )
-        if not leaf_ok:
+        live = not timing.size or _timing_ok(stats[9], timing)
+        if not live and not has_probe:
             continue
-        m0, m1, m2 = _sorted_minis(mini_oid[chosen[6]], mini_oid[chosen[7]], mini_oid[chosen[8]])
+        g0, g1, g2, g3, g4, g5 = chosen[0], chosen[1], chosen[2], chosen[3], chosen[4], chosen[5]
+        is_singleton = (
+            g_mem_off[g0 + 1] - g_mem_off[g0] == 1
+            and g_mem_off[g1 + 1] - g_mem_off[g1] == 1
+            and g_mem_off[g2 + 1] - g_mem_off[g2] == 1
+            and g_mem_off[g3 + 1] - g_mem_off[g3] == 1
+            and g_mem_off[g4 + 1] - g_mem_off[g4] == 1
+            and g_mem_off[g5 + 1] - g_mem_off[g5] == 1
+        )
         if is_singleton:
+            if gate[0].size and not possible(gate, 6, stats[9], used[9, 0], prices[0, 0]):
+                continue
+            if _subbox_slack(stats[9], used[9], prices, primary, sub_lim, sub_bounds, sub_owner, is_fg, 0.0) < 0.0:
+                continue
             # Charge a probe for each raw candidate. A selective filter must not turn a probe into a full search.
             if has_probe:
                 if probe_left[0] == 0:
@@ -739,11 +754,40 @@ def _dfs_piece_chunk(groups, tables, stat_tables, piece_ctx, sub_ctx, state, out
             if written >= len(out_genomes):
                 cursor[0], cursor[1], pos[depth] = depth, -1, at
                 return written, False
-            for k in range(6):
-                out_genomes[written, k] = mem_oid[g_mem_off[chosen[k]]]
-            out_genomes[written, 6], out_genomes[written, 7], out_genomes[written, 8] = m0, m1, m2
+            out_genomes[written, 0] = mem_oid[g_mem_off[g0]]
+            out_genomes[written, 1] = mem_oid[g_mem_off[g1]]
+            out_genomes[written, 2] = mem_oid[g_mem_off[g2]]
+            out_genomes[written, 3] = mem_oid[g_mem_off[g3]]
+            out_genomes[written, 4] = mem_oid[g_mem_off[g4]]
+            out_genomes[written, 5] = mem_oid[g_mem_off[g5]]
+            out_genomes[written, 6], out_genomes[written, 7], out_genomes[written, 8] = _sorted_minis(
+                mini_oid[chosen[6]], mini_oid[chosen[7]], mini_oid[chosen[8]]
+            )
             written += 1
             continue
+
+        max_d = (
+            g_max_delta[g0] + g_max_delta[g1] + g_max_delta[g2]
+            + g_max_delta[g3] + g_max_delta[g4] + g_max_delta[g5]
+        )
+        if gate[0].size:
+            d_lo, d_hi_gate = leaf_delta_bounds(gate, stats[9], used[9, 0], prices[0, 0])
+            if d_lo > d_hi_gate + 1.0e-9 or d_lo > piece_head + 1.0e-9 or d_lo > max_d + 1.0e-9:
+                continue
+            d_hi = min(piece_head, d_hi_gate)
+        else:
+            d_lo = 0.0
+            d_hi = piece_head
+        d_sub = _subbox_slack(
+            stats[9], used[9], prices, primary, sub_lim, sub_bounds, sub_owner, is_fg, min(d_hi, max_d),
+        )
+        if d_sub < 0.0 or d_sub + 1.0e-9 < d_lo:
+            continue
+        if d_sub < d_hi:
+            d_hi = d_sub
+        if d_lo > d_hi + 1.0e-9:
+            continue
+        m0, m1, m2 = _sorted_minis(mini_oid[chosen[6]], mini_oid[chosen[7]], mini_oid[chosen[8]])
 
         acc = 0.0
         for s in range(5, -1, -1):
@@ -836,6 +880,8 @@ def _walk_pieces(
     elif is_fg and on_chunk is not None:
         order.append(order.pop(int(np.argmax(np.diag(v_sl)))))
     bounds = None
+    ident_off = np.arange(len(items6) + 1, dtype=np.int64)
+    zero_d = np.zeros(len(items6), dtype=np.float64)
     pos_prices = np.ascontiguousarray(np.maximum(tot_prices, 0.0), dtype=np.float64)
     for m in order:
         primary = merged_primary if merged_primary >= 0 else m
@@ -853,16 +899,25 @@ def _walk_pieces(
         if prepared is None:
             continue
         compact, tables, stat_tables = prepared
-        groups = _group_gear_slots(compact, tables.gear_short, tables.gear_oid, stat_tables.gear_st, primary)
+        if int(compact[6]) == 6:
+            groups = GearGroups(
+                compact[:7], tables.gear_short, stat_tables.gear_st,
+                ident_off[:7], zero_d[:6], tables.gear_oid, zero_d[:6],
+            )
+        else:
+            groups = _group_gear_slots(compact, tables.gear_short, tables.gear_oid, stat_tables.gear_st, primary)
         raw_bsl = b_sl[active] - slack_drop
         raw_cp, raw_mn, raw_pmn = b_cp[active], b_mn[active], b_pmn[active]
         raw_owner = np.asarray(active, dtype=np.int64) // _SUB_BINS
-        keep_sb = _prune_subboxes(raw_bsl, raw_cp, raw_mn, raw_pmn, raw_owner, primary)
-        m_bsl = np.ascontiguousarray(raw_bsl[keep_sb])
-        sub_cp = np.ascontiguousarray(raw_cp[keep_sb])
-        sub_mn = np.ascontiguousarray(raw_mn[keep_sb])
-        sub_pmn = np.ascontiguousarray(raw_pmn[keep_sb])
-        sub_owner = np.ascontiguousarray(raw_owner[keep_sb])
+        if merged_primary >= 0 and len(active) >= 8:
+            keep_sb = _prune_subboxes(raw_bsl, raw_cp, raw_mn, raw_pmn, raw_owner, primary)
+            m_bsl = np.ascontiguousarray(raw_bsl[keep_sb])
+            sub_cp = np.ascontiguousarray(raw_cp[keep_sb])
+            sub_mn = np.ascontiguousarray(raw_mn[keep_sb])
+            sub_pmn = np.ascontiguousarray(raw_pmn[keep_sb])
+            sub_owner = np.ascontiguousarray(raw_owner[keep_sb])
+        else:
+            m_bsl, sub_cp, sub_mn, sub_pmn, sub_owner = raw_bsl, raw_cp, raw_mn, raw_pmn, raw_owner
 
         stats = np.zeros((10, 5), np.int32)
         stats[0] = fixed6[:5]

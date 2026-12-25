@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import struct
@@ -209,6 +210,46 @@ def _kernel_source_paths(profile: str = "all") -> tuple[Path, ...]:
     return tuple((pkg_root / rel).resolve() for rel in rel_files)
 
 
+def _cached_logic_fingerprint(paths: tuple[Path, ...], cache_root: Path) -> str:
+    """Content-addressed disk memo over `module_logic_fingerprint` keyed by exact raw file bytes.
+
+    Avoids ~65ms of AST parsing per process startup when kernel files are unchanged while preserving
+    exact AST insensitivity to comments/docstrings/whitespace whenever a file changes.
+    """
+    raw_hasher = hashlib.blake2b(digest_size=16)
+    for path in paths:
+        raw_hasher.update(str(path).encode("utf-8"))
+        raw_hasher.update(b"\x00")
+        raw_hasher.update(path.read_bytes())
+        raw_hasher.update(b"\x1e")
+    raw_key = raw_hasher.hexdigest()
+    meta_path = cache_root / ".ast_fingerprints.json"
+    table: dict[str, str] = {}
+    try:
+        loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            table = {str(k): str(v) for k, v in loaded.items()}
+            cached = table.get(raw_key)
+            if cached:
+                return cached
+    except OSError:
+        pass
+    except ValueError:
+        pass
+    fp = module_logic_fingerprint(paths, length=12)
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        table[raw_key] = fp
+        if len(table) > 32:
+            table = dict(list(table.items())[-32:])
+        tmp = meta_path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(table, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, meta_path)
+    except OSError:
+        pass
+    return fp
+
+
 def _get_offline_cache_dir(profile: str = "solver") -> str:
     """<engine>/bin/taichi_cache/v3/<profile>/ti_<version>/<key>, created.
 
@@ -217,14 +258,15 @@ def _get_offline_cache_dir(profile: str = "solver") -> str:
     comments/docstrings, and unrelated profiles keep 100% cache hits.
     """
     repo_root = Path(__file__).resolve().parents[2]
-    fp = module_logic_fingerprint(_kernel_source_paths(profile), length=12)
+    v3_root = repo_root / "bin" / "taichi_cache" / "v3"
+    fp = _cached_logic_fingerprint(_kernel_source_paths(profile), v3_root)
     adv = "adv0" if settings.taichi_advanced_optimization() == "0" else "adv1"
     key = hashlib.blake2b(f"{fp}:{adv}:bd{_GPU_BLOCK_DIM}".encode("ascii"), digest_size=8).hexdigest()[:12]
     raw_ver = getattr(ti, "__version__", "unknown") or "unknown"
     if isinstance(raw_ver, tuple):
         raw_ver = ".".join(str(x) for x in raw_ver)
     ti_ver = "".join((c if (c.isalnum() or c in "._-") else "_") for c in str(raw_ver)).replace(".", "_")
-    cache_dir = str(repo_root / "bin" / "taichi_cache" / "v3" / profile / f"ti_{ti_ver}" / key)
+    cache_dir = str(v3_root / profile / f"ti_{ti_ver}" / key)
     os.makedirs(cache_dir, exist_ok=True)
     return cache_dir
 

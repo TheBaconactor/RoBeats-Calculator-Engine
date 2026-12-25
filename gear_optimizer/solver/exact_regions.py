@@ -62,55 +62,99 @@ def _filter_fg_dual(dual: DualState, u_mm: np.ndarray, box: tuple[int, int, int,
                      *stat_bounds(space), dual.init_values, dual.init_prices)
 
 
+@jit(inline="always")
+def _corner_covers(eu, gu, ev, gv, lo_v, cost):
+    for j in range(4):
+        de = eu[j] - ev[j]
+        if de != 0.0:
+            de -= 1.0e-6 * (abs(eu[j]) + abs(ev[j]))
+        if de < 0.0:
+            return False
+        dg = gv[j] - gu[j]
+        if dg != 0.0:
+            dg -= 1.0e-6 * (abs(gv[j]) + abs(gu[j]))
+        if lo_v * de + cost * dg < 0.0:
+            return False
+    return True
+
+
 @jit(nopython=True, cache=True)
 def _pincer_frontier(eff, great, mm, combo, fever, box, threshold, cost):
-    """Compact same-cell proof surfaces only. Exact scoring keeps every pattern and its tie order."""
-    bounds = combo[box[0]], combo[box[1]], fever[box[2]], fever[box[3]]
-    keep = np.empty(len(mm), dtype=np.int64)
+    """Compact same-cell proof surfaces in O(N) using an L1-resident 16-surface window.
+
+    Checks the stack top first (O(1) fast path) and eliminates non-adjacent dominated surfaces
+    within the cell without allocating O(N) scratch buffers.
+    """
+    c0, c1, f0, f1 = combo[box[0]], combo[box[1]], fever[box[2]], fever[box[3]]
+    n_mm = len(mm)
+    keep = np.empty(n_mm, dtype=np.int64)
+    # 16-entry L1-resident window of precomputed 4-corner (eff, great) values for the active cell.
+    win_e = np.empty((16, 4), dtype=np.float64)
+    win_g = np.empty((16, 4), dtype=np.float64)
+    win_lo = np.empty(16, dtype=np.float64)
+    cur_e = np.empty(4, dtype=np.float64)
+    cur_g = np.empty(4, dtype=np.float64)
     n = 0
-    cell_start = 0
-    for i in range(len(mm)):
-        if n > cell_start and (mm[keep[cell_start], 0] != mm[i, 0] or mm[keep[cell_start], 2] != mm[i, 2]):
-            cell_start = n
+    wlen = 0
+    cell_ft = -1
+    cell_ff = -1
+    for i in range(n_mm):
+        ft_i, ff_i = mm[i, 0], mm[i, 2]
+        if ft_i != cell_ft or ff_i != cell_ff:
+            cell_ft, cell_ff = ft_i, ff_i
+            wlen = 0
+        ei, gi = eff[i], great[i]
+        cur_e[0] = _shape_value(ei, c0, f0)
+        cur_e[1] = _shape_value(ei, c0, f1)
+        cur_e[2] = _shape_value(ei, c1, f0)
+        cur_e[3] = _shape_value(ei, c1, f1)
+        cur_g[0] = _shape_value(gi, c0, f0)
+        cur_g[1] = _shape_value(gi, c0, f1)
+        cur_g[2] = _shape_value(gi, c1, f0)
+        cur_g[3] = _shape_value(gi, c1, f1)
+        lo_i = max(0.0, (threshold - 2.0) / max(1.0, cur_e[3] * 1.00002) - 0.1)
+        # Fast path: check stack top first (eliminates most dominated surfaces in 1 comparison).
+        if wlen > 0:
+            top = wlen - 1
+            if win_e[top, 3] >= cur_e[3] - 1.0e-6 * (abs(win_e[top, 3]) + abs(cur_e[3])):
+                if _corner_covers(win_e[top], win_g[top], cur_e, cur_g, lo_i, cost):
+                    continue
         covered = False
-        w = cell_start
-        for pos in range(cell_start, n):
-            k = keep[pos]
-            if not covered and _covers_shape(eff, great, k, i, bounds, threshold, cost):
-                covered = True
-            if covered or not _covers_shape(eff, great, i, k, bounds, threshold, cost):
-                keep[w] = k
-                w += 1
-        n = w
+        base = n - wlen
+        out_w = 0
+        for p in range(wlen):
+            if not covered and win_e[p, 3] >= cur_e[3] - 1.0e-6 * (abs(win_e[p, 3]) + abs(cur_e[3])):
+                if _corner_covers(win_e[p], win_g[p], cur_e, cur_g, lo_i, cost):
+                    covered = True
+            keep_p = covered
+            if not keep_p:
+                if cur_e[3] < win_e[p, 3] - 1.0e-6 * (abs(cur_e[3]) + abs(win_e[p, 3])):
+                    keep_p = True
+                else:
+                    keep_p = not _corner_covers(cur_e, cur_g, win_e[p], win_g[p], win_lo[p], cost)
+            if keep_p:
+                if out_w != p:
+                    keep[base + out_w] = keep[base + p]
+                    win_e[out_w] = win_e[p]
+                    win_g[out_w] = win_g[p]
+                    win_lo[out_w] = win_lo[p]
+                out_w += 1
+        n = base + out_w
+        wlen = out_w
         if not covered:
             keep[n] = i
             n += 1
+            if wlen == 16:
+                for p in range(15):
+                    win_e[p] = win_e[p + 1]
+                    win_g[p] = win_g[p + 1]
+                    win_lo[p] = win_lo[p + 1]
+                wlen = 15
+            win_e[wlen] = cur_e
+            win_g[wlen] = cur_g
+            win_lo[wlen] = lo_i
+            wlen += 1
     return keep[:n]
-
-
-@jit(inline="always")
-def _shape_gap(shape, u, v, c, f):
-    a, b = shape[u], shape[v]
-    if a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3]:
-        return 0.0
-    x, y = _shape_value(a, c, f), _shape_value(b, c, f)
-    return x - y - 1.e-6 * (abs(x) + abs(y))
-
-
-@jit(inline="always")
-def _covers_shape(eff, great, u, v, bounds, threshold, cost):
-    # Relax the required power using the extractor's padded peak and zero Great cost.
-    # B Δeff - cost Δgreat is bilinear at this floor. A nonnegative slope keeps it
-    # nonnegative at higher B, even as child prices range from zero to cost.
-    c0, c1, f0, f1 = bounds
-    peak = _shape_value(eff[v], c1, f1)
-    lo = max(0.0, (threshold - 2.0) / max(1.0, peak * 1.00002) - 0.1)
-    for c in (c0, c1):
-        for f in (f0, f1):
-            gain = _shape_gap(eff, u, v, c, f)
-            if gain < 0.0 or lo * gain + cost * _shape_gap(great, v, u, c, f) < 0.0:
-                return False
-    return True
 
 
 def _remap_wpt(v_wpt: np.ndarray, alive: np.ndarray) -> None:
