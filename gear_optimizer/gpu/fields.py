@@ -36,7 +36,7 @@ MAX_SWAP_CENTERS = 16
 FG_MAX_BATCH = 4096
 FG_CELL_LANES = 32
 FG_SURF_CHUNK = 16
-FG_MAX_WORK = 131072
+FG_MAX_WORK = 262144
 
 # A row's reference (kernels._build_reference, scoring.reference_bound): `base` is its surface's base value without
 # (CM, FM) gems, `scale` what it reaches at most over its value at the corners of those multipliers (low or high combo,

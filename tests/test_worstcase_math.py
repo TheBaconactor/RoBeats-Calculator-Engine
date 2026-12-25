@@ -424,6 +424,58 @@ def test_gpu_bulk_fg_dedup_matches_single_eval_and_cleans_owner(tmp_path) -> Non
     assert int(owner_np.min()) == fields.MAX_GENOMES and int(owner_np.max()) == fields.MAX_GENOMES
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("selected_color", ["Rush", "Flow"])
+def test_gpu_fg_tight_reference_box_and_early_skip_match_cpu_exact(tmp_path, selected_color) -> None:
+    """GPU `fg_score_kernel` global early-skip and tightened feasible-box `GemReference` must match CPU exact
+    `score_fg_base_components` bit-for-bit across `floor = -1, 0, exact, exact+1, exact+500k` and both monotone
+    (`selected_color == primary`) and non-monotone (`w_ov == 0`) color weights."""
+    from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
+    from gear_optimizer.gpu.fg_scoring import eval_fg_batch
+    from gear_optimizer.solver.base_stats import unpack_totals
+    from gear_optimizer.solver.fg_scoring import score_fg_base_components
+    from gear_optimizer.solver.gem_search import GemMemo
+    from tests.fg_cache_support import ensure_cache, load_scoring_bundle
+    from tests.test_exact_bnb import _all_legal_genomes, _cpu_eval_factory, _synthetic_inputs
+
+    inputs, _gr, _ms = _synthetic_inputs("Rush", "Chill", seed=2027, mode="precise", n_minis=4, burst_chart=True)
+    with temporary_frontier_cache_scope(tmp_path):
+        ensure_cache(inputs.timed_song, inputs.curves)
+        bundle = load_scoring_bundle(inputs.timed_song, inputs.curves)
+
+    all_g = _all_legal_genomes(inputs)[:12]
+    _res, stats = _cpu_eval_factory(inputs)(all_g, 0, None)
+    # Force low pre-gem FM on half the rows so `fever_lo = 1.0` vs tightened `fever_lo` is heavily exercised.
+    stats = stats.copy()
+    stats[::2, 2] = 0
+    stats[1::2, 1] = 20
+
+    cpu_exact = score_fg_base_components(
+        base_components=stats, song=inputs.timed_song, curves=inputs.curves,
+        selected_color=selected_color, scoring_bundle=bundle, memo=GemMemo(),
+    )
+    keys = list(unpack_totals(stats))
+    exact_scores = np.array([int(cpu_exact[k].inner_row[0]) if k in cpu_exact else 0 for k in keys], dtype=np.int64)
+
+    for floors in (
+        np.full(len(stats), -1, dtype=np.int64),
+        np.zeros(len(stats), dtype=np.int64),
+        exact_scores,
+        exact_scores + 1,
+        exact_scores + 500_000,
+    ):
+        want = score_fg_base_components(
+            base_components=stats, song=inputs.timed_song, curves=inputs.curves,
+            selected_color=selected_color, scoring_bundle=bundle, floors=floors, memo=GemMemo(),
+        )
+        got = eval_fg_batch(
+            stats, inputs.timed_song, selected_color, bundle, floors=floors, abort_requested=lambda: False,
+        )
+        assert set(got.keys()) == set(want.keys())
+        for k, w in want.items():
+            assert got[k] == w
+
+
 def test_trace_materialization_cache_memoizes_unplayable_failures(monkeypatch) -> None:
     """Repeated UnplayableTrace failures for the same (raw_key / trace_key) must short-circuit without re-running
     reconstruction or physical replay validation."""
