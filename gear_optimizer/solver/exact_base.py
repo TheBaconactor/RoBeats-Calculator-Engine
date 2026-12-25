@@ -127,5 +127,7 @@ def solve_base_exact(
         _walk_pieces((space, (orig_ids, mini_sig), prices, pieces, False), stream_chunk, eval_fresh)
     if signed is None:
         signed = _reduce_dual_space(space, orig_ids, signed=True)
-    dual = DualState(space, orig_ids, signed, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs)
+    dual = DualState(
+        space, orig_ids, signed, gear_rank, mini_sig, min_s, max_s, max_pre_pp, init_vals, init_prcs, (all_g, all_r, all_s),
+    )
     return ExactBaseSolve(sel, dual, n_eval)

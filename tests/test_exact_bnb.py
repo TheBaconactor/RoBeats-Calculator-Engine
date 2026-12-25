@@ -680,6 +680,8 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path, monke
 
     # A single swap fills a one-place board. With no eligible Base center, the
     # large-pool search must still sample timing pairs before proving the board.
+    from dataclasses import replace
+
     from gear_optimizer.solver import exact_fg as search
 
     sampled = []
@@ -691,9 +693,10 @@ def test_fg_eligibility_finds_winner_below_ineligible_base_top_k(tmp_path, monke
         return seeds
 
     monkeypatch.setattr(search, "timing_seeds", record_seeds)
+    dual = replace(exact_base.dual, seed_pool=tuple(a[:0] for a in exact_base.dual.seed_pool))
     board = solve_fg_exact(
         inputs, exact_base.selection, (bundle, payload), limit=1, stream_chunk=1,
-        context=_reference_context(exact_base.dual, pincer, cpu_fg_pincer_extractor(curves), evaluate, cpu_fg),
+        context=_reference_context(dual, pincer, cpu_fg_pincer_extractor(curves), evaluate, cpu_fg),
     )
     assert sampled
     _assert_ranked_leaderboard_matches(_collect_exact_fg_eligible(exact_base, board, gear_rank, mini_sig), bf_elig, 1)

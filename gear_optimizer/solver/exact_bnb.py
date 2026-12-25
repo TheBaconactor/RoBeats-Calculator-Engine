@@ -65,6 +65,7 @@ class DualState:
     max_pre_pp: int
     init_values: np.ndarray
     init_prices: np.ndarray
+    seed_pool: tuple[np.ndarray, np.ndarray, np.ndarray]
 
     @property
     def pool_size(self) -> int:

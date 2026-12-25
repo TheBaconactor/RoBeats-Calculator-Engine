@@ -47,7 +47,7 @@ def _filter_fg_dual(dual: DualState, u_mm: np.ndarray, box: tuple[int, int, int,
     k_starts = np.r_[0, counts.cumsum()]
     space = k_items, k_starts, gems6, fixed6
     return DualState(space, k_orig, _reduce_dual_space(space, k_orig, signed=True), dual.gear_rank, dual.mini_sig,
-                     *stat_bounds(space), dual.init_values, dual.init_prices)
+                     *stat_bounds(space), dual.init_values, dual.init_prices, dual.seed_pool)
 
 
 @jit(nopython=True, cache=True)

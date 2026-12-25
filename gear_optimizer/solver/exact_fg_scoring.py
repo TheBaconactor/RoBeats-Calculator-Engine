@@ -19,6 +19,10 @@ from .search_contracts import FG_MAX_BATCH, SLACK_UNIT
 from .search_inputs import SearchInputs
 
 
+# This candidate set affects observable FG rankings when extraction returns no proof surfaces.
+_BASE_SEED_LIMIT = 1024
+
+
 @jit(nopython=True, cache=True)
 def _one_swap_batch(centers, starts, item_ids):
     """Generate all valid 1-swap neighbors of `centers` with sorted mini triples."""
@@ -227,15 +231,25 @@ def _prepare_fg_seed_state(
     evaluate_fg: FgBatchEvaluator,
     limit: int,
 ) -> tuple[set[bytes], tuple[dict, dict, set, dict, list[float]]]:
-    """Start with the exact Base page. Its strict eligibility floors also certify every miss."""
-    stats, scores = selection.base_stats, selection.scores
-    required = scores.astype(np.int64) + 1
-    all_fg = evaluate_fg(stats, required)
-    base_keys = effective_keys(selection.genomes, dual.gear_rank, dual.mini_sig)
-    base_eff = set(base_keys)
-    stat_keys = list(unpack_totals(stats))
+    """Evaluate the Base page and the distinct polished candidates outside it, each at its own Base + 1."""
+    tables = dual.gear_rank, dual.mini_sig
+    keys = effective_keys(selection.genomes, *tables)
+    base_eff = set(keys)
+    scored = base_eff.copy()
+    genomes, results, stats = dual.seed_pool
+    if len(genomes) > _BASE_SEED_LIMIT:
+        top = np.argpartition(-results[:, 0], _BASE_SEED_LIMIT)[:_BASE_SEED_LIMIT]
+        genomes, results, stats = genomes[top], results[top], stats[top]
+    indices, extras = _fresh_eff_with_keys(genomes, *tables, scored)
+    batch = (
+        np.vstack((selection.genomes, genomes[indices])),
+        np.vstack((selection.results, results[indices])),
+        np.vstack((selection.base_stats, stats[indices])),
+    )
+    required = batch[1][:, 0].astype(np.int64) + 1
+    all_fg = evaluate_fg(batch[2], required)
+    stat_keys = list(unpack_totals(batch[2]))
     checked = {key: score for key, score in zip(stat_keys, required.tolist(), strict=True) if key not in all_fg}
-    state = ({}, all_fg, base_eff.copy(), checked, [0.0])
-    batch = selection.genomes, selection.results, stats
-    _record_fg_winners(batch, zip(base_keys, stat_keys, strict=True), state, 0, limit)
+    state = ({}, all_fg, scored, checked, [0.0])
+    _record_fg_winners(batch, zip(keys + extras, stat_keys, strict=True), state, 0, limit)
     return base_eff, state
