@@ -1071,3 +1071,60 @@ def test_projection_step_up_cm_trade_and_cell_own_witnesses_sound() -> None:
     # including `f_pre = 69` (`mask == 0`) loadouts that old unconstrained witnesses missed.
     assert len(kept) < len(all_rows) // 2
     assert not possible(gate, 6, np.array([85, 68, 0, 60, 69]), 0.0, 0.8)
+
+
+def test_projection_tight_float_bounds_preserve_boundary_fg_winner_and_prune_near_equal_base() -> None:
+    """Tight float64 Base (`1 - 1e-11`) and float32 FG (`1 + 2e-6 + 1e-4*cm*fm`) bounds plus zero-margin
+    score-floor `lo` must keep exact boundary FG winners while pruning near-equal `beta ≈ phi` non-winners."""
+    from types import SimpleNamespace
+
+    from gear_optimizer.solver.projection import build, possible
+
+    curves = stat_curves()
+    cm, fm, pp = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], curves.f64["Perfect Points"])
+    # Single loadout with exact stat line (PP=85, CM=78, FM=0, FT=60, FF=0) where Base at (63, 72)
+    # exceeds FG at (60, 69) by ~0.6% (`beta - phi` small — previously inflated 8x by 2e-5 guards).
+    items = np.zeros((9, 6), dtype=np.int64)
+    starts = np.array([0, 1, 2, 3, 4, 5, 6, 9], dtype=np.int64)
+    fixed = np.array([85, 78, 0, 60, 0, 1500], dtype=np.int64)
+    gems = np.diag([2, 2, 3, 3, 3, 0]).astype(np.int64)
+    gems[:, 5] = [0, 0, 0, 3, 6, 12]
+    price = np.array([[0.8, 6.0, 4.0, 3.0, 2.0]], dtype=np.float64)
+    dual = SimpleNamespace(space=(items, starts, gems, fixed), init_prices=price, min_s=fixed[:5])
+
+    counts = np.zeros((1, 161, 161), np.int32)
+    offsets = np.zeros((1, 161, 161), np.int32)
+    counts[0, 60, 69] = 1
+    offsets[0, 60, 69] = 0
+    counts[0, 63, 72] = 1
+    offsets[0, 63, 72] = 1
+    p = SimpleNamespace(
+        grid_frontier_offset=offsets,
+        grid_frontier_count=counts,
+        grid_frontier_head_coeffs_pool=np.zeros((1, 2, 4), np.int32),
+        grid_frontier_body_fever_pool=np.array([[446, 451]], dtype=np.int32),
+        grid_frontier_body_normal_pool=np.array([[73, 68]], dtype=np.int32),
+        grid_head_len=np.array([0], dtype=np.int32),
+        grid_count_body_fever=np.array([451], dtype=np.int32),
+        grid_count_body_normal=np.array([73], dtype=np.int32),
+    )
+    cells = np.array([[60, 69, 0, 0, 78, 69, 78, 75]], np.int32)
+    # 1) Case where Base (63, 72) strictly beats FG (60, 69) at every FM in [69..75].
+    eff_lose = np.array([[447.5, 71.5, 0.0, 0.0]], dtype=np.float32)
+    region_lose = eff_lose, np.zeros_like(eff_lose), np.array([[60, 60, 69, 69]], np.int32), cells
+    power_72 = float(pp[85] + 1500 + 90 * 12 - 24 * 12 - 23 * 6)
+    base_72 = 451 * np.floor((power_72 - 15) * cm[78] * fm[72]) + 68 * np.floor((power_72 - 15) * cm[78])
+    fg_72 = 447.5 * power_72 * cm[78] * fm[72] + 71.5 * power_72 * cm[78]
+    assert base_72 > fg_72
+    gate_lose = build(region_lose, dual, p, curves, float(fg_72 - 20_000.0))
+    assert gate_lose[0].size > 0
+    assert not possible(gate_lose, 6, fixed[:5], 0.0, 0.8)
+
+    # 2) Boundary case where FG strictly beats Base by a slim margin and hits the exact floor: must survive.
+    eff_win = np.array([[453.0, 66.0, 0.0, 0.0]], dtype=np.float32)
+    region_win = eff_win, np.zeros_like(eff_win), np.array([[60, 60, 69, 69]], np.int32), cells
+    fg_win = 453 * np.floor(power_72 * cm[78] * fm[72]) + 66 * np.floor(power_72 * cm[78])
+    assert fg_win > base_72
+    gate_win = build(region_win, dual, p, curves, float(fg_win))
+    assert gate_win[0].size > 0
+    assert possible(gate_win, 6, fixed[:5], 0.0, 0.8)

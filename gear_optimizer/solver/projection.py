@@ -17,6 +17,10 @@ from .lagrangian_dual import gem_price_caps, points_conjugate, priced_items
 
 L = MAX_STAT + 1
 _PAIRS = ((1, 2), (1, 3), (1, 4), (3, 4))
+# Exact float64 Base shapes have <= 1e-13 relative error; float32 FG eff shapes have <= 5e-7 relative + 1e-5*cm*fm error.
+_BASE_LO = 1.0 - 1.0e-11
+_EFF_HI_REL = 1.0 + 2.0e-6
+_EFF_HI_ABS = 1.0e-4
 
 
 @jit()
@@ -134,7 +138,7 @@ def _options(cells, shapes, curves, price, power, min_y, min_t, min_f):
                     y0, t0, f0 = _witness(shapes, curves, price[1:], (c, r, rt, rf), power[i], pts)
                     if max(0, y0 - min_y) + max(0, t0 - t_lo) + max(0, f0 - f_lo) > 3 * GEM_BUDGET:
                         continue
-                    beta = _shape_value(shapes[t0, f0], cm[c], fm[y0]) * 0.99998
+                    beta = _shape_value(shapes[t0, f0], cm[c], fm[y0]) * _BASE_LO
                     cost = price[1] * c + price[2] * y0 + price[3] * t0 + price[4] * f0
                     table[c, rt, rf, r, i] = (float(y0), float(t0), float(f0), beta, cost)
     return table
@@ -202,7 +206,7 @@ def _collect_step_ups(
             if dominated:
                 continue
             for j in range(4):
-                su_shapes[n_su, j] = sh[j] * 0.99998
+                su_shapes[n_su, j] = sh[j] * _BASE_LO
             su_dt[n_su] = 2.0 * s * p1 + dk
             su_dk[n_su] = dk
             su_s[n_su] = s
@@ -356,8 +360,8 @@ def _inverse_worker(
         )
         for c in range(c_lo, c_hi + 1):
             cmc_u = cm[c]
-            bs_f_arr[c] = (bs[0] * cmc_u + bs[2]) * 0.99998
-            bs_n_arr[c] = (bs[1] * cmc_u + bs[3]) * 0.99998
+            bs_f_arr[c] = (bs[0] * cmc_u + bs[2]) * _BASE_LO
+            bs_n_arr[c] = (bs[1] * cmc_u + bs[3]) * _BASE_LO
             for ry in range(3):
                 ff_hi[c, ry] = 1e18
                 ff_lo[c, ry] = 1e18
@@ -391,11 +395,11 @@ def _inverse_worker(
                 if y < MAX_STAT and y < min_y:
                     continue
                 fmy = fm[y]
-                phi = _shape_value(eff[u], cmx, fmy) * 1.00002
-                penalty = _shape_value(great[u], cmx, fmy) * cost * 0.99998
+                phi = _shape_value(eff[u], cmx, fmy) * _EFF_HI_REL + _EFF_HI_ABS * cmx * fmy
+                penalty = max(0.0, _shape_value(great[u], cmx, fmy) * 0.99998 - _EFF_HI_ABS * cmx * fmy) * cost
                 spend = x * p1 + y * p2 + t * p3 + f * p4
-                lo = max(0.0, (floor + penalty - margin) / phi - 0.1)
-                hi = ceiling - spend + 0.1
+                lo = max(0.0, (floor + penalty - 1.0) / phi - 1.0e-4)
+                hi = ceiling - spend + 1.0e-4
                 if hi < lo:
                     continue
                 pen_m = penalty - margin
@@ -428,7 +432,7 @@ def _inverse_worker(
                             + max(0, ff_c - eff_min_f) // 3
                         )
                         if km1 >= 0:
-                            b1 = _shape_value(base[tt_c, ff_c], cmx, fm[yy_c]) * 0.99998
+                            b1 = _shape_value(base[tt_c, ff_c], cmx, fm[yy_c]) * _BASE_LO
                             if b1 > 0.0:
                                 d1 = (y - yy_c) * p2 + (t - tt_c) * p3 + (f - ff_c) * p4
                                 if km1 >= k_full:
@@ -450,7 +454,7 @@ def _inverse_worker(
                                 + max(0, ff_c - eff_min_f) // 3
                             )
                             if km2 >= 0:
-                                b2 = _shape_value(base[tt_c, ff_c], cmx, fmy) * 0.99998
+                                b2 = _shape_value(base[tt_c, ff_c], cmx, fmy) * _BASE_LO
                                 if b2 > 0.0:
                                     d2 = (t - tt_c) * p3 + (f - ff_c) * p4
                                     if km2 >= k_full:
@@ -467,7 +471,7 @@ def _inverse_worker(
                             # 3) Same-timing FM step-up witness (x, yy_c, t, f): strictly larger k_max.
                             km3 = GEM_BUDGET - (max(0, yy_c - min_y) // 3 + gt_t + gf_f)
                             if km3 >= 0:
-                                b3 = _shape_value(bs, cmx, fm[yy_c]) * 0.99998
+                                b3 = _shape_value(bs, cmx, fm[yy_c]) * _BASE_LO
                                 if b3 > 0.0:
                                     d3 = (y - yy_c) * p2
                                     if km3 >= k_full:
@@ -522,7 +526,7 @@ def _inverse_worker(
                             max(0, tt_c - eff_min_t) // 3 + max(0, ff_c - eff_min_f) // 3
                         )
                         if km_tf >= 0:
-                            b160 = _shape_value(base[tt_c, ff_c], cmx, fm[MAX_STAT]) * 0.99998
+                            b160 = _shape_value(base[tt_c, ff_c], cmx, fm[MAX_STAT]) * _BASE_LO
                             if b160 > 0.0:
                                 d160 = (t - tt_c) * p3 + (f - ff_c) * p4
                                 l0, h0 = _clip(0.0, 1e18, phi, b160, d160, pen_m)
@@ -655,7 +659,7 @@ def _inverse_worker(
                                     and max(0, pre - min_y) + max(0, int(tt) - eff_min_t) + max(0, int(ff) - eff_min_f)
                                     <= 3 * GEM_BUDGET
                                 ):
-                                    alt = _shape_value(base[int(tt), int(ff)], cmc, fm[pre]) * 0.99998
+                                    alt = _shape_value(base[int(tt), int(ff)], cmc, fm[pre]) * _BASE_LO
                                     lower, upper = _clip(
                                         lower, upper, phi, alt, spend - bc + (yy - pre) * p2, pen_m
                                     )
@@ -694,7 +698,7 @@ def _inverse_worker(
                         for ry in range(3):
                             ey = (ry - MAX_STAT) % 3
                             spend_ry = spend + ey * p2
-                            hi_ry = ceiling - spend_ry + 0.1
+                            hi_ry = ceiling - spend_ry + 1.0e-4
                             lo_ry = lo
                             if n_wx160 > 0:
                                 gy_ry = max(0, MAX_STAT + ey - min_y) // 3
@@ -735,7 +739,7 @@ def _inverse_worker(
                                             and max(0, cy - min_y) + max(0, int(tt) - eff_min_t) + max(0, int(ff) - eff_min_f)
                                             <= 3 * GEM_BUDGET
                                         ):
-                                            alt = _shape_value(base[int(tt), int(ff)], cmc, fm[cy]) * 0.99998
+                                            alt = _shape_value(base[int(tt), int(ff)], cmc, fm[cy]) * _BASE_LO
                                             lower, upper = _clip(
                                                 lower, upper, phi, alt, spend_ry - bc + (yy - cy) * p2, pen_m
                                             )
@@ -748,7 +752,7 @@ def _inverse_worker(
                                             and max(0, MAX_STAT + ey - min_sy) + max(0, int(tt) - eff_min_t) + max(0, int(ff) - eff_min_f)
                                             <= 3 * GEM_BUDGET
                                         ):
-                                            alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * 0.99998
+                                            alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * _BASE_LO
                                             delta160 = (
                                                 (x - c) * p1 + (t - tt) * p3 + (f - ff) * p4
                                             )
@@ -805,7 +809,7 @@ def _inverse_worker(
                                 beta > 0
                                 and max(0, int(tt) - eff_min_t) + max(0, int(ff) - eff_min_f) <= 3 * GEM_BUDGET
                             ):
-                                alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * 0.99998
+                                alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * _BASE_LO
                                 delta160 = (x - c) * p1 + (t - tt) * p3 + (f - ff) * p4
                                 lower, upper = _clip(lo_top, hi_top, phi, alt160, delta160, pen_m)
                             if lower <= upper:
