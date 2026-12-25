@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 import numpy as np
 
@@ -12,7 +13,53 @@ from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER, STAT
 
 from .exact_bnb import _FG_SEED_CHUNK, _SUB_BINS
 from .lagrangian_dual import EMPTY_MINIS, price_stats, rank_mini, row_worth
-from .projection import EMPTY, possible
+from .projection import EMPTY, ProjectionGate, possible
+
+
+class PieceTables(NamedTuple):
+    gear_short: np.ndarray
+    gear_oid: np.ndarray
+    mini_w: np.ndarray
+    mini_top3: np.ndarray
+    suf1: np.ndarray
+    suf2: np.ndarray
+    mini_sig: np.ndarray
+    mini_oid: np.ndarray
+
+
+class StatTables(NamedTuple):
+    gear_st: np.ndarray
+    mini_st: np.ndarray
+    suf_min: np.ndarray
+    suffix_ff: np.ndarray
+    msuf1: np.ndarray
+    msuf2: np.ndarray
+
+
+class PieceContext(NamedTuple):
+    prices: np.ndarray
+    slacks: np.ndarray
+    caps: np.ndarray
+    pre: np.ndarray
+    primary: int
+    is_fg: bool
+    timing: np.ndarray
+    gate: ProjectionGate
+
+
+class SubboxContext(NamedTuple):
+    slacks: np.ndarray
+    caps: np.ndarray
+    minima: np.ndarray
+    pre_min: np.ndarray
+
+
+class DfsState(NamedTuple):
+    cursor: np.ndarray
+    pos: np.ndarray
+    chosen: np.ndarray
+    used: np.ndarray
+    stats: np.ndarray
 
 
 @jit(nopython=True, cache=True)
@@ -149,8 +196,8 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
 
     return (
         starts,
-        (gear_short, gear_oid, mini_w, mini_top3, suf1, suf2, mini_sig, mini_oid),
-        (gear_st, mini_st, suf_min, suffix_ff, msuf1, msuf2),
+        PieceTables(gear_short, gear_oid, mini_w, mini_top3, suf1, suf2, mini_sig, mini_oid),
+        StatTables(gear_st, mini_st, suf_min, suffix_ff, msuf1, msuf2),
     )
 
 
@@ -354,7 +401,7 @@ _prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dfs")
 
 def _walk_pieces(
     pieces: tuple, chunk_size: int, on_chunk: Callable[[np.ndarray], float] | None = None,
-    *, raw_limit: int | None = None, gate: tuple = EMPTY,
+    *, raw_limit: int | None = None, gate: ProjectionGate = EMPTY,
 ) -> tuple[np.ndarray, bool]:
     """Return unconsumed rows and whether the search finished. A consumer drains every completed chunk."""
     space, (orig_ids, mini_sig), tot_prices, vor_pieces, is_fg = pieces
@@ -399,16 +446,18 @@ def _walk_pieces(
         compact, tables, stat_tables = prepared
         stats = np.zeros((10, 5), np.int32)
         stats[0] = fixed6[:5]
-        state = (np.zeros(1, np.int64), np.zeros(9, np.int64), np.zeros(9, np.int64),
-                 np.zeros((10, len(tot_prices))), stats)
+        state = DfsState(
+            np.zeros(1, np.int64), np.zeros(9, np.int64), np.zeros(9, np.int64),
+            np.zeros((10, len(tot_prices))), stats,
+        )
         m_bsl = b_sl[active] - slack_drop
-        sub = b_cp[active], b_mn[active], b_pmn[active]
+        sub_cp, sub_mn, sub_pmn = b_cp[active], b_mn[active], b_pmn[active]
 
         def advance(out, slacks, sub_slacks):
             return _dfs_piece_chunk(
                 compact, tables, stat_tables,
-                (pos_prices, slacks, v_cp[m], v_pmn[m], m, is_fg, timing, gate),
-                (sub_slacks, *sub), state, out, probe_left,
+                PieceContext(pos_prices, slacks, v_cp[m], v_pmn[m], m, is_fg, timing, gate),
+                SubboxContext(sub_slacks, sub_cp, sub_mn, sub_pmn), state, out, probe_left,
             )
 
         pending = None

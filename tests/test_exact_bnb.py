@@ -1093,7 +1093,7 @@ def test_piece_timing_bounds_match_distinct_mini_and_gear_completions(ft_penalty
 def test_fg_scoring_switches_evaluation_order_at_the_board_floor(monkeypatch):
     from types import SimpleNamespace
 
-    from gear_optimizer.solver.exact_fg_scoring import _genomes_base_stats7, _score_and_record_fg
+    from gear_optimizer.solver.exact_fg_scoring import FgSearchState, _genomes_base_stats7, _score_and_record_fg
 
     inputs, gear_rank, mini_sig = _synthetic_inputs(
         "Rush",
@@ -1127,7 +1127,7 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor(monkeypatch):
                     found[key] = SimpleNamespace(inner_row=(fg[key],))
             return found
 
-        state = ({}, {}, set(), {}, [0.0])
+        state = FgSearchState()
         _score_and_record_fg(
             genomes,
             _reference_context(None, None, None, evaluate_batch, evaluate_fg),
@@ -1137,14 +1137,14 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor(monkeypatch):
             1,
             inputs,
         )
-        assert len(state[2]) == len(genomes)
-        assert len(state[0]) == 1
-        score, key, genome, result, b_st = next(iter(state[0].values()))
+        assert len(state.scored_eff) == len(genomes)
+        assert len(state.elig) == 1
+        score, key, genome, result, b_st = next(iter(state.elig.values()))
         assert key == keys[0]
         if streamed:
-            assert state[3] == {}
+            assert state.checked_floor == {}
         else:
-            assert state[3][keys[1]] == (120 if board_floor else 111)
+            assert state.checked_floor[keys[1]] == (120 if board_floor else 111)
         return calls, (score, key, genome, result.tobytes(), b_st.tobytes())
 
     calls_early, early_board = run(0)

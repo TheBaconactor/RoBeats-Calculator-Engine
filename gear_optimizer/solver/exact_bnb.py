@@ -91,6 +91,33 @@ class ExactFgSolve:
 
 
 @dataclass(frozen=True, slots=True)
+class SearchBackend:
+    """Typed bundle of GPU/search operations shared across local and remote worker backends."""
+
+    seed_and_polish: SeedPolishEvaluator
+    evaluate_batch: BatchEvaluator
+    voronoi_scan: VoronoiScanner
+    pincer_scan: PincerScanner
+    extract_fg: FgPincerExtractor
+    evaluate_fg: FgBatchEvaluator
+    evaluate_bulk: FusedEvaluator
+
+    @property
+    def base_callbacks(self) -> ExactCallbacks:
+        return ExactCallbacks(seed_and_polish=self.seed_and_polish, voronoi_scan=self.voronoi_scan)
+
+    def fg_context(self, dual: DualState) -> FgSearchContext:
+        return FgSearchContext(
+            dual=dual,
+            pincer_scan=self.pincer_scan,
+            extract_fg=self.extract_fg,
+            evaluate_batch=self.evaluate_batch,
+            evaluate_fg=self.evaluate_fg,
+            evaluate_bulk=self.evaluate_bulk,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class FgSearchContext:
     dual: DualState
     pincer_scan: PincerScanner

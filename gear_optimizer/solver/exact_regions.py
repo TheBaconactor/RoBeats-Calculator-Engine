@@ -26,7 +26,7 @@ from .exact_cuts import _add_pincer_cuts, active_cuts
 from .exact_dfs import _timing_grid, _walk_pieces
 from .exact_dual import _eval_10p_caps_batch, _reduce_dual_space, stat_bounds
 from .gem_search import _shape_value
-from .projection import EMPTY
+from .projection import EMPTY, ProjectionGate
 from .search_contracts import PincerScanResult, next_surface_id
 
 
@@ -125,7 +125,7 @@ def _pincer_pieces(vor_out: PincerScanResult) -> tuple:
 
 def _stream_fg_pieces(
     pieces: tuple[tuple, tuple[np.ndarray, np.ndarray], np.ndarray, tuple, bool],
-    chunk_size: int, threshold: Callable[[], float], evaluate: Callable[[np.ndarray], None], max_phi: float, gate: tuple = EMPTY,
+    chunk_size: int, threshold: Callable[[], float], evaluate: Callable[[np.ndarray], None], max_phi: float, gate: ProjectionGate = EMPTY,
 ) -> None:
     """Reduce remaining slack only by the rise above the active slab and board floor."""
     def score_chunk(rows: np.ndarray) -> float:
@@ -357,6 +357,7 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
         assert bounds is not None
         pieces = dual.space, (dual.orig_ids, dual.mini_sig), lams + mus, bounds, True
         if stream:
+            assert p_out is not None and p_out.subboxes is not None
             gate = project((sh_e, sh_g, u_mm, p_out.subboxes[-1]), dual)
             _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_phi(sh_e, cur_box, curves), gate)
             return True

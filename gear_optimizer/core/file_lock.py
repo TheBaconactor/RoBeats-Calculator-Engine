@@ -42,7 +42,7 @@ def exclusive_file_lock(lock_path: Path, *, timeout_sec: float | None = None) ->
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (fcntl.LOCK_NB if deadline is not None else 0))
                     break
                 except BlockingIOError:
-                    if time.monotonic() >= deadline:
+                    if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError(f"Timed out acquiring file lock for {lock_path}") from None
                     time.sleep(0.01)
         locked = True

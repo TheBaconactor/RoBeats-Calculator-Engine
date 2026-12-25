@@ -31,6 +31,9 @@ def _report_affinity(_):
 
 
 if __name__ == "__main__":
+    if sys.platform != "win32":
+        print(f"Skipping Windows affinity check on {sys.platform}")
+        raise SystemExit(0)
     from gear_optimizer.core.cpu_affinity import (
         frontier_prebuild_cpu_count,
         frontier_prebuild_logical_cpu_indices,

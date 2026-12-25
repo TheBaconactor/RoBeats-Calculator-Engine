@@ -22,10 +22,14 @@ logger = logging.getLogger(__name__)
 
 def _windows_logical_cpu_efficiency_classes() -> list[tuple[int, int]] | None:
     """(logical_processor_index, EfficiencyClass) from Windows CpuSet information."""
+    if sys.platform != "win32":
+        return None
     import ctypes
     from ctypes import wintypes
 
     k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.GetCurrentProcess.argtypes = []
     get_info = k.GetSystemCpuSetInformation
     get_info.restype = wintypes.BOOL
     get_info.argtypes = [
@@ -80,6 +84,8 @@ def _apply_affinity_mask(mask: int) -> None:
     """Confine this process to `mask` and let it boost: set the hard affinity mask, lift priority out
     of background, and clear EcoQoS execution-speed throttling so the masked cores (incl. E-cores) run
     at full clock. The single home for the kernel32 affinity/priority/throttle sequence."""
+    if sys.platform != "win32":
+        return
     import ctypes
     from ctypes import wintypes
 
@@ -172,6 +178,7 @@ def usable_core_count() -> int:
 
         k = ctypes.WinDLL("kernel32", use_last_error=True)
         k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.GetCurrentProcess.argtypes = []
         k.GetProcessAffinityMask.restype = wintypes.BOOL
         k.GetProcessAffinityMask.argtypes = [
             wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t),

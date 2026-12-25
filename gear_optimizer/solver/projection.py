@@ -4,6 +4,8 @@ A legal Base witness only gives a necessary condition. Surviving loadouts still
 go through exact scoring with their original gear identities and tie order.
 """
 
+from typing import NamedTuple
+
 import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
@@ -84,7 +86,15 @@ def _witness(shapes, curves, prices, key, power, pts):
     return y0, t0, f0
 
 
-EMPTY = (np.empty((0,) * 4), np.empty((0,) * 6), np.empty((0,) * 6), np.empty(0), 0.0)
+class ProjectionGate(NamedTuple):
+    limits: np.ndarray
+    options: np.ndarray
+    spans: np.ndarray
+    points: np.ndarray
+    intercept: float
+
+
+EMPTY = ProjectionGate(np.empty((0,) * 4), np.empty((0,) * 6), np.empty((0,) * 6), np.empty(0), 0.0)
 
 
 @jit()
@@ -310,4 +320,4 @@ def build(region, dual, p, curves, tk):
         (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"]),
         (tk, float(margin), float(cost), float(top)), price,
     )
-    return propagate(need, items, starts, w, top), opts, spans, points, top - conjugate
+    return ProjectionGate(propagate(need, items, starts, w, top), opts, spans, points, top - conjugate)

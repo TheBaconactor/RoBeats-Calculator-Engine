@@ -18,7 +18,7 @@ from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_fronti
 from gear_optimizer.frontier.timeline_producer import GRID_SIZE
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_keys
-from gear_optimizer.solver.search_contracts import FgExtractRequest, PincerDual, PincerScanRequest, PincerScanResult
+from gear_optimizer.solver.search_contracts import Box, FgExtractRequest, PincerDual, PincerScanRequest, PincerScanResult
 from gear_optimizer.solver.search_inputs import SearchInputs
 
 from . import (
@@ -76,7 +76,7 @@ def _prepare_eval_device(inputs: SearchInputs, payload: Any, slot: int) -> None:
     device.upload_shortlist(inputs.ftff_shortlist, token=inputs.shortlist_token, slot=slot)
 
 
-def _resident_args(slot: int, color_flags: dict[str, int]) -> tuple:
+def _resident_args(slot: int, color_flags: dict[str, int]) -> tuple[Any, Any, Any, Any, Any, Any]:
     return (gpu_color_flags(color_flags), device.items_buffer(slot), *device.shortlist_buffers(slot),
             *device.timeline_buffers(slot))
 
@@ -311,7 +311,8 @@ def voronoi_scan(
         if not fused:
             voronoi_kernels.read_voronoi_kernel(ti.Vector([n_j, do_sub_i]), *outputs)
         subs = (_decode_voronoi_slacks(b_sl), b_cp, b_mn) if do_sub else None
-        return _decode_voronoi_slacks(sl_i), wpt, cp, tuple(map(int, bx)), subs
+        out_box: Box = (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3]))
+        return _decode_voronoi_slacks(sl_i), wpt, cp, out_box, subs
 
     return device.with_vulkan_retry(run)
 
@@ -387,7 +388,7 @@ def voronoi_pincer_scan(
         spans_arg = mm_dev
         if track_rows_i:
             spans_arg = device.ensure_pincer_spans_buffer(st, n_u, n_cm_coarse)
-            if host_spans:
+            if host_spans and row_spans is not None:
                 pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, _as_c_i32(row_spans), spans_arg)
                 st.pincer_spans_id = 0
             elif (request.gpu_spans_mode == 1 or st.pincer_spans_id != request.surface_id
@@ -462,6 +463,7 @@ def voronoi_pincer_scan(
                 ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing)]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing
             )
             if do_compact:
+                assert alive is not None
                 alive_idx = np.flatnonzero(alive).astype(np.int32)
                 count = len(alive_idx)
                 lo = (int(bx[0]) - min_cm) // stride_i if use_gpu_spans else 0
@@ -475,9 +477,9 @@ def voronoi_pincer_scan(
                     )
                 bx[4:] = count, move, shift, width
 
-        if host_spans:
+        if host_spans and row_spans is not None:
             pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, spans_arg, row_spans)
-        narrower = tuple(map(int, bx[:4]))
+        narrower: Box = (int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3]))
         alive_bool = alive != 0 if want_alive else None
         if do_compact:
             count, move, shift, width = map(int, bx[4:])

@@ -19,8 +19,8 @@ def run_exact_search(song: Any, executor: Any, limit: int = LOADOUTS_PER_SONG_LI
     overlapping FG bundle loading with the fused GPU seed+polish pass."""
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
     from gear_optimizer.pipeline.fg import fg_turn, prepare_fg_static
-    from gear_optimizer.solver.exact_bnb import ExactCallbacks
     from gear_optimizer.solver.exact_base import solve_base_exact
+    from gear_optimizer.solver.exact_bnb import SearchBackend
 
     inputs = song.gpu_inputs
     fg = song.runtime.fg
@@ -32,15 +32,7 @@ def run_exact_search(song: Any, executor: Any, limit: int = LOADOUTS_PER_SONG_LI
 
     if hasattr(executor, "make_search_backend"):
         # Decoupled remote GPU slot proxy: runs on a pure CPU worker without importing Taichi.
-        (
-            seed_and_polish,
-            evaluate_batch,
-            scan_voronoi,
-            scan_pincer,
-            extract_fg_pincer,
-            evaluate_fg,
-            evaluate_bulk,
-        ) = executor.make_search_backend(song, payload)
+        backend: SearchBackend = executor.make_search_backend(song, payload)
     else:
         from gear_optimizer.gpu import exact_search, fg_extract, fg_scoring
 
@@ -71,22 +63,29 @@ def run_exact_search(song: Any, executor: Any, limit: int = LOADOUTS_PER_SONG_LI
                 fg.fg_response_scoring_bundle, floors=floors,
             )
 
+        backend = SearchBackend(
+            seed_and_polish=seed_and_polish,
+            evaluate_batch=evaluate_batch,
+            voronoi_scan=scan_voronoi,
+            pincer_scan=scan_pincer,
+            extract_fg=extract_fg_pincer,
+            evaluate_fg=evaluate_fg,
+            evaluate_bulk=evaluate_bulk,
+        )
+
     exact = solve_base_exact(
         inputs,
         payload,
         (inputs.fg_gear_name_rank, inputs.fg_mini_sig_id),
-        evaluate_batch,
+        backend.evaluate_batch,
         limit=LOADOUTS_PER_SONG_LIMIT,
         on_submitted=load_fg if fg.fg_response_scoring_bundle is None else None,
-        callbacks=ExactCallbacks(seed_and_polish=seed_and_polish, voronoi_scan=scan_voronoi),
+        callbacks=backend.base_callbacks,
     )
     load_fg()
 
     def search_fg(limit: int):
-        return fg_turn(
-            song, exact, payload=payload, limit=limit,
-            pincer_scan=scan_pincer, extract_fg=extract_fg_pincer, evaluate_batch=evaluate_batch, evaluate_fg=evaluate_fg, evaluate_bulk=evaluate_bulk,
-        )
+        return fg_turn(song, exact, payload=payload, backend=backend, limit=limit)
 
     return search_fg(limit), search_fg
 

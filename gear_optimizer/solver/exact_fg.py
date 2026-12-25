@@ -75,7 +75,7 @@ def solve_fg_exact(
     gear_rank, mini_sig = dual.gear_rank, dual.mini_sig
     eff_tables = gear_rank, mini_sig
     base_eff, fg_state = _prepare_fg_seed_state(selection, dual, context.evaluate_fg, limit)
-    elig, all_fg, scored_eff, _checked_floor, tk_box = fg_state
+    elig, all_fg, scored_eff = fg_state.elig, fg_state.all_fg, fg_state.scored_eff
 
     total_notes = timed.fg_inputs.total_notes
     notes = (min(total_notes, 100), max(0, total_notes - 100))
@@ -85,7 +85,7 @@ def solve_fg_exact(
     points = curves.f64["Perfect Points"]
 
     def extract_at(thresh, d_pair, surface_id):
-        c_pp = great_cost(points[fg_dual.min_s[0]])
+        c_pp = great_cost(float(points[int(fg_dual.min_s[0])]))
         return context.extract_fg(FgExtractRequest(
             bundle, timed.timeline_key, payload, inputs.ftff_shortlist, notes, cmfm_box, ftff_box, d_pair, thresh, c_pp,
             shortlist_token=inputs.shortlist_token, surface_id=surface_id,
@@ -106,9 +106,10 @@ def solve_fg_exact(
     if len(elig) < limit:
         cached_zero_sid = next_surface_id()
         cached_zero = extract_at(0.0, (dual.init_values, dual.init_prices), cached_zero_sid)
-        fg_dual = _filter_fg_dual(dual, cached_zero[2], cached_zero[3])
-        if fg_dual is None:
-            return _rank_fg(all_fg, elig, base_eff, limit, ceil(tk_box[0]))
+        filtered = _filter_fg_dual(dual, cached_zero[2], cached_zero[3])
+        if filtered is None:
+            return _rank_fg(all_fg, elig, base_eff, limit, ceil(fg_state.tk))
+        fg_dual = filtered
 
         # Without an eligible Base center, swaps can fill the board at a low
         # score. Still seed across timing pairs before starting the proof.
@@ -130,7 +131,7 @@ def solve_fg_exact(
 
     def eff_tk() -> float:
         nonlocal proof_floor
-        proof_floor = max(slab_t, tk_box[0])
+        proof_floor = max(slab_t, fg_state.tk)
         return proof_floor
 
     def project(region, pool):
@@ -141,11 +142,11 @@ def solve_fg_exact(
         keep_idx, keep_ek = _fresh_eff_with_keys(genomes, gear_rank, mini_sig, scored_eff)
         if not keep_idx:
             return
-        floor_i = int(tk_box[0] + 0.5) if len(elig) >= limit else 0
+        floor_i = int(fg_state.tk + 0.5) if len(elig) >= limit else 0
         _score_and_record_fg(genomes[keep_idx], context, eff_tables, fg_state, floor_i, limit, inputs, keep_ek)
 
-    slabs = [tk_box[0]]
-    if len(elig) < limit and large_pool:
+    slabs = [fg_state.tk]
+    if len(elig) < limit and large_pool and cached_zero is not None:
         nn = np.all(base_lams >= 0, axis=1)
         seed_ref = _fg_dual_ceiling_jit(cached_zero[0], cached_zero[2], cached_zero[3], base_lams[nn],
                                        base_ve[nn, GEM_BUDGET], curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
@@ -154,7 +155,7 @@ def solve_fg_exact(
         slabs = [seed_ref * f for f in (0.92, 0.80, 0.65, 0.45, 0.20) if seed_ref > 0.0] + [0.0]
     ext_pair = np.ascontiguousarray(base_ve[:, GEM_BUDGET]), base_lams
     for slab_t in slabs:
-        if len(elig) >= limit and tk_box[0] >= slab_t and slab_t > 0.0 and len(slabs) > 1:
+        if len(elig) >= limit and fg_state.tk >= slab_t and slab_t > 0.0 and len(slabs) > 1:
             break
         t_start = eff_tk()
         if t_start == 0.0 and cached_zero is not None:
@@ -167,20 +168,24 @@ def solve_fg_exact(
             if pool is None:
                 continue
             costs, pincer = (base_costs, base_pincer) if pool is fg_dual else _init_pincer_dual(pool, points)
+            cost_e, cost_f, w_ov_m_ff, w_ov_m_ft = costs
 
             def run_pincer(surf, d4, bx, flags, bounds, gpu_state):
                 sub, stride = flags
                 sid, next_sid, mode = gpu_state
+                lams, mus, elem_caps, free_caps = d4
+                c_pp, min_ft, min_ff = bounds
                 return context.pincer_scan(PincerScanRequest(
-                    timed.timeline_key, payload, surf, PincerDual(*d4, *costs[:2]), bx,
-                    eff_tk(), bounds[0], margin, *bounds[1:], *costs[2:],
+                    timed.timeline_key, payload, surf,
+                    PincerDual(lams, mus, elem_caps, free_caps, cost_e, cost_f),
+                    bx, eff_tk(), c_pp, margin, min_ft, min_ff, w_ov_m_ff, w_ov_m_ft,
                     do_sub=sub, want_alive=True, stride=stride, do_timing=sub and stride == 1,
                     surface_id=sid, next_surface_id=next_sid, gpu_spans_mode=mode,
                 ))
 
             ops = run_pincer, eff_tk, eval_fg_fresh, project
             _solve_fg_region(region, pool, pincer, curves, ops, stream_chunk, 0, reg_sid)
-        if len(elig) >= limit and tk_box[0] >= slab_t:
+        if len(elig) >= limit and fg_state.tk >= slab_t:
             break
 
     return _rank_fg(all_fg, elig, base_eff, limit, ceil(proof_floor))

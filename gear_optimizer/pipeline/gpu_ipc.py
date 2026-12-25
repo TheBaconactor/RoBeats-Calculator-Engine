@@ -28,6 +28,7 @@ from gear_optimizer.frontier.timeline_producer import GRID_SIZE
 from gear_optimizer.gpu import batches
 from gear_optimizer.gpu.executor import GpuFatalError, is_fatal_gpu_error
 from gear_optimizer.rules import GEM_BUDGET
+from gear_optimizer.solver.exact_bnb import SearchBackend
 from gear_optimizer.solver.search_contracts import FgExtractRequest, PincerScanRequest, PincerScanResult
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,9 @@ class _RehydrateNeeded(Exception):
 
 def _encode(value: Any, shm: SharedMemory) -> tuple[bytes, list[tuple[int, int]]]:
     """Protocol 5 keeps array shapes and types in the message. Only bulk data uses the arena."""
+    buf = shm.buf
+    if buf is None:
+        raise RuntimeError("SharedMemory arena is closed")
     spans = []
     offset = 0
 
@@ -58,7 +62,7 @@ def _encode(value: Any, shm: SharedMemory) -> tuple[bytes, list[tuple[int, int]]
         end = offset + len(data)
         if len(data) < 1024 or end > shm.size:
             return True
-        shm.buf[offset:end] = data
+        buf[offset:end] = data
         spans.append((offset, end))
         offset = (end + 63) & ~63
         return False
@@ -69,8 +73,11 @@ def _encode(value: Any, shm: SharedMemory) -> tuple[bytes, list[tuple[int, int]]
 def _decode(message, shm: SharedMemory, *, copy: bool):
     # Requests borrow the worker arena until dispatch returns. Replies must
     # survive subsequent calls, which overwrite that same arena.
+    buf = shm.buf
+    if buf is None:
+        raise RuntimeError("SharedMemory arena is closed")
     data, spans = message
-    buffers = (shm.buf[start:end] for start, end in spans)
+    buffers = (buf[start:end] for start, end in spans)
     return pickle.loads(data, buffers=map(bytearray, buffers) if copy else buffers)
 
 
@@ -311,19 +318,33 @@ def serve_gpu_process(
                     raise ValueError(f"Unknown GPU upload: {kind!r}")
 
             if op == "seed_and_polish":
-                result = exact_search.eval_seed_and_polish_resident(slot, *args, abort_fn)
+                color_flags, slot_count, centers, waves = args
+                result = exact_search.eval_seed_and_polish_resident(
+                    slot, color_flags, slot_count, centers, waves, abort_fn,
+                )
             elif op == "eval_genomes":
-                result = exact_search.eval_genomes_resident(slot, *args, abort_fn)
+                color_flags, genomes, min_floor = args
+                result = exact_search.eval_genomes_resident(slot, color_flags, genomes, min_floor, abort_fn)
             elif op == "voronoi_scan":
-                result = exact_search.voronoi_scan(*args, abort_fn)
+                surfaces, relief, vertices, box, params = args
+                result = exact_search.voronoi_scan(surfaces, relief, vertices, box, params, abort_fn)
             elif op == "extract_fg":
-                result = fg_extract.extract_fg_pincer_gpu(*args, abort_fn, slot=slot)
+                (request,) = args
+                result = fg_extract.extract_fg_pincer_gpu(request, abort_fn, slot=slot)
             elif op == "pincer_scan":
-                result = exact_search.voronoi_pincer_scan(args[0], abort_fn, slot=slot, timing_posts=args[1])
+                request, posts = args
+                result = exact_search.voronoi_pincer_scan(request, abort_fn, slot=slot, timing_posts=posts)
             elif op == "eval_base_then_fg_raw":
-                result = exact_search.eval_base_then_fg_raw(slot, *args, abort_fn)
+                color_flags, single_color, genomes, min_floor = args
+                result = exact_search.eval_base_then_fg_raw(
+                    slot, color_flags, single_color, genomes, min_floor, abort_fn,
+                )
             elif op == "eval_fg_raw":
-                result = fg_scoring.eval_fg_raw(*args, None, budget=GEM_BUDGET, slot=slot, abort_requested=abort_fn)
+                uniq_stats, uniq_floors, flags_dict, single_color, head_len, body_total = args
+                result = fg_scoring.eval_fg_raw(
+                    uniq_stats, uniq_floors, flags_dict, single_color, head_len, body_total, None,
+                    budget=GEM_BUDGET, slot=slot, abort_requested=abort_fn,
+                )
             else:
                 raise ValueError(f"Unknown GPU server op: {op!r}")
             return ("ok", _encode(result, shm))
@@ -474,7 +495,7 @@ class _SlotGpuProxy:
         )
         return _decode(result, self._pool._shm, copy=True)
 
-    def make_search_backend(self, song: Any, payload: Any) -> tuple:
+    def make_search_backend(self, song: Any, payload: Any) -> SearchBackend:
         inputs = song.gpu_inputs
         fg = song.runtime.fg
         key = inputs.timed_song.timeline_key
@@ -579,4 +600,12 @@ class _SlotGpuProxy:
             rows = call("eval_fg_raw", stats, required, flags, single, head, body, need_fg=True)
             return batches.fg_winners(fg.fg_response_scoring_bundle, rows, stats, required)
 
-        return seed_and_polish, evaluate_batch, scan_voronoi, scan_pincer, extract_fg_pincer, evaluate_fg, evaluate_bulk
+        return SearchBackend(
+            seed_and_polish=seed_and_polish,
+            evaluate_batch=evaluate_batch,
+            voronoi_scan=scan_voronoi,
+            pincer_scan=scan_pincer,
+            extract_fg=extract_fg_pincer,
+            evaluate_fg=evaluate_fg,
+            evaluate_bulk=evaluate_bulk,
+        )

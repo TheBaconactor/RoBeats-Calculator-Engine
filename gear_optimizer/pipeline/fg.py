@@ -23,13 +23,9 @@ from gear_optimizer.pipeline.results import SolvedLoadout, SongSolve, solved_fg
 from gear_optimizer.pipeline.song import NativeSong
 from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
 from gear_optimizer.solver.exact_bnb import (
-    BatchEvaluator,
     ExactBaseSolve,
     ExactFgSolve,
-    FgBatchEvaluator,
-    FgPincerExtractor,
-    PincerScanner,
-    FgSearchContext, FusedEvaluator,
+    SearchBackend,
 )
 from gear_optimizer.solver.exact_fg import solve_fg_exact
 from gear_optimizer.solver.loadout_selection import LoadoutSelection
@@ -75,11 +71,7 @@ def fg_turn(
     base: ExactBaseSolve,
     *,
     payload: Any,
-    pincer_scan: PincerScanner,
-    extract_fg: FgPincerExtractor,
-    evaluate_batch: BatchEvaluator,
-    evaluate_fg: FgBatchEvaluator,
-    evaluate_bulk: FusedEvaluator,
+    backend: SearchBackend,
     limit: int,
 ) -> FgCandidates:
     """Search FG against the selection and priced space from the same Base solve."""
@@ -91,7 +83,7 @@ def fg_turn(
     fg_exact = solve_fg_exact(
         song.gpu_inputs, selection, (bundle, payload),
         limit=limit,
-        context=FgSearchContext(base.dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg, evaluate_bulk),
+        context=backend.fg_context(base.dual),
     )
     return _merge_fg(selection, fg_exact)
 
