@@ -8,7 +8,11 @@ from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.rules import MAX_STAT
 from gear_optimizer.solver.scoring.exact_rescore import score_force_greats_response_surface_exact
 from gear_optimizer.domain.frontier_types import FgResponseFrontierSolveResult
-from gear_optimizer.trace.reconstruct import FgTraceEdgeOptionsCache, reconstruct_force_greats_response_trace
+from gear_optimizer.trace.reconstruct import (
+    FgTraceEdgeOptionsCache,
+    UnplayableTrace,
+    reconstruct_force_greats_response_trace,
+)
 
 
 from .physical_replay import SongReplayGeometry, build_song_replay_geometry, validate_force_greats_physical_replay
@@ -20,6 +24,8 @@ class FgTraceMaterializationCache:
 
     traces: dict[Any, list[dict[str, Any]]] = field(default_factory=dict)
     raw_traces: dict[Any, list[dict[str, Any]]] = field(default_factory=dict)
+    failed_raw: dict[Any, str] = field(default_factory=dict)
+    failed_traces: dict[Any, str] = field(default_factory=dict)
     edge_options: FgTraceEdgeOptionsCache = field(default_factory=FgTraceEdgeOptionsCache)
     geometry: tuple[tuple[Any, Any, Any], SongReplayGeometry] | None = None
 
@@ -59,20 +65,30 @@ def materialize_force_payload_from_response_frontier(
         bool(song_inputs.use_forced_great_timing),
     )
     trace_key = (raw_key, fever_fill_denominator, perfect_time)
+    failed_msg = trace_cache.failed_traces.get(trace_key)
+    if failed_msg is not None:
+        raise UnplayableTrace(failed_msg)
     base_trace = trace_cache.traces.get(trace_key)
     if base_trace is None:
+        raw_failed = trace_cache.failed_raw.get(raw_key)
+        if raw_failed is not None:
+            raise UnplayableTrace(raw_failed)
         raw_trace = trace_cache.raw_traces.get(raw_key)
         if raw_trace is None:
-            raw_trace = list(
-                reconstruct_force_greats_response_trace(
-                    inputs=song_inputs,
-                    non_fever_base=result.non_fever_base,
-                    target_surface=surface,
-                    raw_fever_fill=result.raw_fever_fill,
-                    real_fever_time=result.real_fever_time,
-                    edge_options_cache=trace_cache.edge_options,
+            try:
+                raw_trace = list(
+                    reconstruct_force_greats_response_trace(
+                        inputs=song_inputs,
+                        non_fever_base=result.non_fever_base,
+                        target_surface=surface,
+                        raw_fever_fill=result.raw_fever_fill,
+                        real_fever_time=result.real_fever_time,
+                        edge_options_cache=trace_cache.edge_options,
+                    )
                 )
-            )
+            except UnplayableTrace as exc:
+                trace_cache.failed_raw[raw_key] = str(exc)
+                raise
             trace_cache.raw_traces[raw_key] = raw_trace
         geom_key = (song_inputs.timestamps, song.chart.note_types, song_inputs.lanes)
         if trace_cache.geometry is not None and all(a is b for a, b in zip(trace_cache.geometry[0], geom_key, strict=True)):
@@ -80,18 +96,22 @@ def materialize_force_payload_from_response_frontier(
         else:
             geom = build_song_replay_geometry(song_inputs.timestamps, song.chart.note_types, song_inputs.lanes)
             trace_cache.geometry = (geom_key, geom)
-        validate_force_greats_physical_replay(
-            frontier_trace=raw_trace,
-            surface=surface,
-            timestamps=song_inputs.timestamps,
-            note_types=song.chart.note_types,
-            lanes=song_inputs.lanes,
-            fever_fill_denominator=fever_fill_denominator,
-            real_fever_time=result.real_fever_time,
-            timing_mode=song.mode,
-            perfect_time=perfect_time,
-            geometry=geom,
-        )
+        try:
+            validate_force_greats_physical_replay(
+                frontier_trace=raw_trace,
+                surface=surface,
+                timestamps=song_inputs.timestamps,
+                note_types=song.chart.note_types,
+                lanes=song_inputs.lanes,
+                fever_fill_denominator=fever_fill_denominator,
+                real_fever_time=result.real_fever_time,
+                timing_mode=song.mode,
+                perfect_time=perfect_time,
+                geometry=geom,
+            )
+        except UnplayableTrace as exc:
+            trace_cache.failed_traces[trace_key] = str(exc)
+            raise
         base_trace = raw_trace
         trace_cache.traces[trace_key] = base_trace
     final_score = int(score_force_greats_response_surface_exact(result.stats, song, curves, surface))

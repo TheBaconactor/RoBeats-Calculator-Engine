@@ -14,7 +14,13 @@ from gear_optimizer.domain.leaderboard import LOADOUTS_PER_SONG_LIMIT
 from gear_optimizer.pipeline.results import SongSolve
 
 
-def run_exact_search(song: Any, executor: Any, limit: int = LOADOUTS_PER_SONG_LIMIT) -> tuple:
+def run_exact_search(
+    song: Any,
+    executor: Any,
+    limit: int = LOADOUTS_PER_SONG_LIMIT,
+    *,
+    prior_fg_state: Any = None,
+) -> tuple:
     """Solve a prepared song's Base and FG boards via capless GPU Exact Voronoi + Pincer Branch-and-Cut,
     overlapping FG bundle loading with the fused GPU seed+polish pass."""
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
@@ -84,8 +90,18 @@ def run_exact_search(song: Any, executor: Any, limit: int = LOADOUTS_PER_SONG_LI
     )
     load_fg()
 
+    last_fg_state = prior_fg_state
+
     def search_fg(limit: int):
-        return fg_turn(song, exact, payload=payload, backend=backend, limit=limit)
+        nonlocal last_fg_state
+        if last_fg_state is None:
+            result = fg_turn(song, exact, payload=payload, backend=backend, limit=limit)
+        else:
+            result = fg_turn(song, exact, payload=payload, backend=backend, limit=limit, prior_state=last_fg_state)
+        state = getattr(result, "search_state", None)
+        if state is not None:
+            last_fg_state = state
+        return result
 
     return search_fg(limit), search_fg
 
@@ -93,16 +109,17 @@ def run_exact_search(song: Any, executor: Any, limit: int = LOADOUTS_PER_SONG_LI
 def finish_song(song: Any, search_result: Any) -> SongSolve:
     """Materialize the FG board, expanding the exact search if it omitted possible refill rows."""
     from gear_optimizer.frontier.fg_cache import release_fg_response_song_memory
-    from gear_optimizer.pipeline.fg import finish_fg
+    from gear_optimizer.pipeline.fg import FgReplayCache, finish_fg
     from gear_optimizer.trace.materialize import FgTraceMaterializationCache
 
     trace_cache = FgTraceMaterializationCache()
+    replay_cache = FgReplayCache()
     candidates, search_fg = search_result
     limit = LOADOUTS_PER_SONG_LIMIT
     fg = song.runtime.fg
     try:
         while True:
-            solved = finish_fg(song, candidates, trace_cache)
+            solved = finish_fg(song, candidates, trace_cache, replay_cache)
             if not candidates.unsearched_score or (
                 len(solved.fg) == LOADOUTS_PER_SONG_LIMIT and solved.fg[-1][1].score >= candidates.unsearched_score
             ):
@@ -121,9 +138,18 @@ def solve_queued_song(task: SongTask, gpu_client) -> SongSolve:
 
     song = prepare_native_song(task, cache_shortlist=False)
 
+    last_fg_state = None
+
     def search(limit: int):
+        nonlocal last_fg_state
         with gpu_client.lease_slot() as proxy:
-            page, _ = run_exact_search(song, proxy, limit)
+            if last_fg_state is None:
+                page, _ = run_exact_search(song, proxy, limit)
+            else:
+                page, _ = run_exact_search(song, proxy, limit, prior_fg_state=last_fg_state)
+            state = getattr(page, "search_state", None)
+            if state is not None:
+                last_fg_state = state
             return page
 
     return finish_song(song, (search(LOADOUTS_PER_SONG_LIMIT), search))

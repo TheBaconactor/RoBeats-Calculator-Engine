@@ -25,9 +25,12 @@ from .exact_dual import (
     _precompute_pincer_costs,
 )
 from .exact_fg_scoring import (
+    FgSearchState,
     _fresh_eff_with_keys,
     _prepare_fg_seed_state,
     _rank_fg,
+    _record_fg_winners,
+    _refresh_tk,
     _score_and_record_fg,
     _seed_fg_eligible,
 )
@@ -67,6 +70,7 @@ def solve_fg_exact(
     limit: int,
     context: FgSearchContext,
     stream_chunk: int = _FG_STREAM_CHUNK,
+    prior_state: FgSearchState | None = None,
 ) -> ExactFgSolve:
     """Find provably optimal `#1..#limit` eligible Force Greats loadouts (`FG > Base`) via GPU Pincer BnC."""
     bundle, payload = frontiers
@@ -74,7 +78,29 @@ def solve_fg_exact(
     timed, curves = inputs.timed_song, inputs.curves
     gear_rank, mini_sig = dual.gear_rank, dual.mini_sig
     eff_tables = gear_rank, mini_sig
-    base_eff, fg_state = _prepare_fg_seed_state(selection, dual, context.evaluate_fg, limit)
+    if prior_state is not None and (prior_state.all_fg or prior_state.elig):
+        from .base_stats import unpack_totals
+        from .loadout_selection import effective_keys
+
+        base_keys = effective_keys(selection.genomes, gear_rank, mini_sig)
+        base_eff = set(base_keys)
+        fg_state = FgSearchState(
+            elig=dict(prior_state.elig),
+            all_fg=dict(prior_state.all_fg),
+            scored_eff=base_eff | set(prior_state.elig.keys()),
+            checked_floor=dict(prior_state.checked_floor),
+        )
+        _refresh_tk(fg_state, limit)
+        # Re-record Base selection from cached `all_fg` in case Pass 1's tighter cutoff skipped rows below tk.
+        _record_fg_winners(
+            (selection.genomes, selection.results, selection.base_stats),
+            zip(base_keys, unpack_totals(selection.base_stats), strict=True),
+            fg_state,
+            int(fg_state.tk + 0.5),
+            limit,
+        )
+    else:
+        base_eff, fg_state = _prepare_fg_seed_state(selection, dual, context.evaluate_fg, limit)
     elig, all_fg, scored_eff = fg_state.elig, fg_state.all_fg, fg_state.scored_eff
 
     total_notes = timed.fg_inputs.total_notes
@@ -108,7 +134,7 @@ def solve_fg_exact(
         cached_zero = extract_at(0.0, (dual.init_values, dual.init_prices), cached_zero_sid)
         filtered = _filter_fg_dual(dual, cached_zero[2], cached_zero[3])
         if filtered is None:
-            return _rank_fg(all_fg, elig, base_eff, limit, ceil(fg_state.tk))
+            return _rank_fg(all_fg, elig, base_eff, limit, ceil(fg_state.tk), fg_state)
         fg_dual = filtered
 
         # Without an eligible Base center, swaps can fill the board at a low
@@ -118,7 +144,13 @@ def solve_fg_exact(
         if large_pool:
             before = len(elig)
             seeds = timing_seeds(fg_dual.signed.space, fg_dual.signed.orig_ids, dual.init_prices[0])
-            _score_and_record_fg(seeds, context, eff_tables, fg_state, 0, limit, inputs)
+            # Partition into ~4096-row strided waves so wave 0 samples every (FT, FF) worth band and sets `tk`
+            # immediately for waves 1+, with zero extra GPU batch splits (FG_MAX_BATCH = 4096).
+            n_waves = max(1, (len(seeds) + 4095) // 4096)
+            for wave in range(n_waves):
+                chunk = np.ascontiguousarray(seeds[wave::n_waves])
+                floor_i = int(fg_state.tk + 0.5) if len(elig) >= limit else 0
+                _score_and_record_fg(chunk, context, eff_tables, fg_state, floor_i, limit, inputs)
             if len(elig) > before:
                 expand_neighbors()
 
@@ -188,4 +220,10 @@ def solve_fg_exact(
         if len(elig) >= limit and fg_state.tk >= slab_t:
             break
 
-    return _rank_fg(all_fg, elig, base_eff, limit, ceil(proof_floor))
+    if prior_state is not None:
+        prior_state.elig.update(fg_state.elig)
+        prior_state.all_fg.update(fg_state.all_fg)
+        for key, fl in fg_state.checked_floor.items():
+            if fl < prior_state.checked_floor.get(key, 1 << 60):
+                prior_state.checked_floor[key] = fl
+    return _rank_fg(all_fg, elig, base_eff, limit, ceil(proof_floor), fg_state)

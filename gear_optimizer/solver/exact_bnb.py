@@ -88,6 +88,7 @@ class ExactFgSolve:
     outside_loadouts: tuple[np.ndarray, np.ndarray, np.ndarray]
     unsearched_score: int = 0
     refill: Callable[[], ExactFgSolve] | None = None
+    search_state: Any = None
 
 
 @dataclass(frozen=True, slots=True)

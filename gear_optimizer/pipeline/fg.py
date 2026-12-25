@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from heapq import heapify, heappop, heappush
 from typing import Any, NamedTuple
 from gear_optimizer.gamedata import Gear
@@ -28,6 +29,8 @@ from gear_optimizer.solver.exact_bnb import (
     SearchBackend,
 )
 from gear_optimizer.solver.exact_fg import solve_fg_exact
+from gear_optimizer.solver.exact_fg_scoring import FgSearchState
+from gear_optimizer.solver.gem_search import GemMemo
 from gear_optimizer.solver.loadout_selection import LoadoutSelection
 from gear_optimizer.trace.materialize import (
     FgTraceMaterializationCache,
@@ -59,11 +62,21 @@ def prepare_fg_static(song: NativeSong) -> FgResponseFrontierScoringBundle:
     return fg.fg_response_scoring_bundle
 
 
+@dataclass(slots=True)
+class FgReplayCache:
+    """Song-scoped cache of surface-filtered bundles, CPU gem memos, and retry rows shared across replay & refills."""
+
+    bundles: dict[frozenset[Any], Any] = field(default_factory=dict)
+    memos: dict[frozenset[Any], GemMemo] = field(default_factory=dict)
+    rows: dict[tuple[tuple[int, ...], frozenset[Any]], Any] = field(default_factory=dict)
+
+
 class FgCandidates(NamedTuple):
     selection: LoadoutSelection
     rows: dict
     unsearched_score: int
     refill: Callable[[], FgCandidates] | None = None
+    search_state: FgSearchState | None = None
 
 
 def fg_turn(
@@ -73,6 +86,7 @@ def fg_turn(
     payload: Any,
     backend: SearchBackend,
     limit: int,
+    prior_state: FgSearchState | None = None,
 ) -> FgCandidates:
     """Search FG against the selection and priced space from the same Base solve."""
     selection = base.selection
@@ -84,6 +98,7 @@ def fg_turn(
         song.gpu_inputs, selection, (bundle, payload),
         limit=limit,
         context=backend.fg_context(base.dual),
+        prior_state=prior_state,
     )
     return _merge_fg(selection, fg_exact)
 
@@ -91,7 +106,7 @@ def fg_turn(
 def _merge_fg(selection: LoadoutSelection, fg_exact: ExactFgSolve) -> FgCandidates:
     new_genomes, results, keys = fg_exact.outside_loadouts
     if new_genomes.shape[0] == 0:
-        return FgCandidates(selection, fg_exact.fg_rows, fg_exact.unsearched_score)
+        return FgCandidates(selection, fg_exact.fg_rows, fg_exact.unsearched_score, search_state=fg_exact.search_state)
     scores = np.ascontiguousarray(results[:, 0], dtype=np.int32)
     top = int(np.argmax(scores))
     merged = LoadoutSelection(
@@ -103,7 +118,9 @@ def _merge_fg(selection: LoadoutSelection, fg_exact: ExactFgSolve) -> FgCandidat
         merged = merged._replace(best_score=int(scores[top]), best_genome=new_genomes[top], best_results=results[top])
     refill = fg_exact.refill
     return FgCandidates(
-        merged, fg_exact.fg_rows, fg_exact.unsearched_score, (lambda: _merge_fg(selection, refill())) if refill else None,
+        merged, fg_exact.fg_rows, fg_exact.unsearched_score,
+        (lambda: _merge_fg(selection, refill())) if refill else None,
+        fg_exact.search_state,
     )
 
 
@@ -173,7 +190,12 @@ def best_fg_results(jobs, materialize, next_best, song_name: str) -> list[tuple[
     return sorted(results, key=lambda item: item[1].score, reverse=True)
 
 
-def finish_fg(song: NativeSong, candidates: FgCandidates, trace_cache: FgTraceMaterializationCache) -> SongSolve:
+def finish_fg(
+    song: NativeSong,
+    candidates: FgCandidates,
+    trace_cache: FgTraceMaterializationCache,
+    replay_cache: FgReplayCache | None = None,
+) -> SongSolve:
     """The song's SongSolve from its search result: the selected surface, each loadout's FG solve (loadouts with equal
     pre-gem stats share one) and the FG results best_fg_results keeps."""
     gpu_inputs, fg = song.gpu_inputs, song.runtime.fg
@@ -220,16 +242,32 @@ def finish_fg(song: NativeSong, candidates: FgCandidates, trace_cache: FgTraceMa
         )
         return solved_fg(payload_fg, default_element=selected)
 
-    without: dict[int, Any] = {}
+    rcache = replay_cache if replay_cache is not None else FgReplayCache()
+    excluded_by_index: dict[int, frozenset[Any]] = {}
 
     def next_best(index: int, result: Any) -> Any:
         stats = base_stats[index]
-        previous = without[index] if index in without else prepare_fg_static(song)
-        bundle = without[index] = bundle_without_surface(previous, result.surface)
+        prev_excl = excluded_by_index.get(index, frozenset())
+        excl = excluded_by_index[index] = prev_excl | {result.surface}
+        bundle = rcache.bundles.get(excl)
+        if bundle is None:
+            parent = rcache.bundles.get(prev_excl) if prev_excl else None
+            if parent is None:
+                parent = prepare_fg_static(song)
+            bundle = rcache.bundles[excl] = bundle_without_surface(parent, result.surface)
         totals = loadout_totals(stats, song_inputs.primary_color, song_inputs.secondary_color)
-        rows = score_fg_base_components(base_components=np.asarray([totals], dtype=np.int32), song=timed, curves=curves,
-                                        selected_color=selected, scoring_bundle=bundle)
-        score_row = rows.get(totals)
+        row_key = (totals, excl)
+        if row_key in rcache.rows:
+            score_row = rcache.rows[row_key]
+        else:
+            memo = rcache.memos.get(excl)
+            if memo is None:
+                memo = rcache.memos[excl] = GemMemo()
+            rows = score_fg_base_components(
+                base_components=np.asarray([totals], dtype=np.int32), song=timed, curves=curves,
+                selected_color=selected, scoring_bundle=bundle, memo=memo,
+            )
+            score_row = rcache.rows[row_key] = rows.get(totals)
         if score_row is None or int(score_row.inner_row[0]) <= loadouts[index].score:
             return None
         return fg_solve_result(score_row=score_row, base_stats=stats, selected_color=selected, scoring_bundle=bundle)

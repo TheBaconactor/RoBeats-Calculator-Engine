@@ -210,7 +210,14 @@ def _seed_fg_eligible(
             break
 
 
-def _rank_fg(all_fg: dict, elig: dict, base_eff: set[bytes], limit: int, proof_floor: int) -> ExactFgSolve:
+def _rank_fg(
+    all_fg: dict,
+    elig: dict,
+    base_eff: set[bytes],
+    limit: int,
+    proof_floor: int,
+    search_state: FgSearchState | None = None,
+) -> ExactFgSolve:
     """A page includes ties. A second page is reusable only if the proof covers its entire cutoff."""
     outside = [v for ek, v in elig.items() if ek not in base_eff]
     ranks = np.fromiter(map(itemgetter(0), outside), dtype=np.int64, count=len(outside))
@@ -227,7 +234,7 @@ def _rank_fg(all_fg: dict, elig: dict, base_eff: set[bytes], limit: int, proof_f
 
         packed = column(2, 9), column(3, 7), column(4, 7)
         bound = max(proof_floor, score if len(kept) < len(outside) else 0)
-        return ExactFgSolve(all_fg, packed, bound, refill)
+        return ExactFgSolve(all_fg, packed, bound, refill, search_state)
 
     return page(cutoff, (lambda: page(lower)) if proof_floor <= lower < cutoff else None)
 

@@ -422,3 +422,237 @@ def test_gpu_bulk_fg_dedup_matches_single_eval_and_cleans_owner(tmp_path) -> Non
     # Verify device owner table was fully restored to MAX_GENOMES.
     owner_np = fields.ga_eval_cache_owner.to_numpy()[0]
     assert int(owner_np.min()) == fields.MAX_GENOMES and int(owner_np.max()) == fields.MAX_GENOMES
+
+
+def test_trace_materialization_cache_memoizes_unplayable_failures(monkeypatch) -> None:
+    """Repeated UnplayableTrace failures for the same (raw_key / trace_key) must short-circuit without re-running
+    reconstruction or physical replay validation."""
+    from gear_optimizer.trace import materialize as mat_mod
+    from gear_optimizer.trace.reconstruct import UnplayableTrace
+
+    reconstruct_calls = 0
+    validate_calls = 0
+
+    def fake_reconstruct(**_kw):
+        nonlocal reconstruct_calls
+        reconstruct_calls += 1
+        if fail_raw:
+            raise UnplayableTrace("raw infeasible")
+        return [{"note": 0}]
+
+    def fake_validate(**_kw):
+        nonlocal validate_calls
+        validate_calls += 1
+        raise UnplayableTrace("replay infeasible")
+
+    monkeypatch.setattr(mat_mod, "reconstruct_force_greats_response_trace", fake_reconstruct)
+    monkeypatch.setattr(mat_mod, "validate_force_greats_physical_replay", fake_validate)
+    monkeypatch.setattr(mat_mod, "build_song_replay_geometry", lambda *_a: "geom")
+
+    surface = (0, 0, 0)
+    result = SimpleNamespace(
+        surface=surface, non_fever_base=10, raw_fever_fill=1.0, real_fever_time=2.0,
+        stats={"Fever Fill Rate": 50},
+    )
+    song_inputs = SimpleNamespace(
+        timestamps=np.zeros(4, dtype=np.float32), lanes=np.zeros(4, dtype=np.int32),
+        use_forced_great_timing=True, total_notes=4, long_notes=0,
+    )
+    song = SimpleNamespace(
+        mode="precise", fg_inputs=song_inputs, chart=SimpleNamespace(note_types=np.zeros(4, dtype=np.int16)),
+    )
+    curves = SimpleNamespace(f64={"Fever Fill Rate": np.ones(MAX_STAT + 1, dtype=np.float64)})
+
+    cache = mat_mod.FgTraceMaterializationCache()
+    fail_raw = True
+    for _ in range(3):
+        with pytest.raises(UnplayableTrace, match="raw infeasible"):
+            mat_mod.materialize_force_payload_from_response_frontier(
+                base_stats={}, paired_base_score=100, selected_element="Rush",
+                result=result, song=song, curves=curves, trace_cache=cache, perfect_time=0,
+            )
+    assert reconstruct_calls == 1 and validate_calls == 0
+
+    cache2 = mat_mod.FgTraceMaterializationCache()
+    fail_raw = False
+    for _ in range(3):
+        with pytest.raises(UnplayableTrace, match="replay infeasible"):
+            mat_mod.materialize_force_payload_from_response_frontier(
+                base_stats={}, paired_base_score=100, selected_element="Rush",
+                result=result, song=song, curves=curves, trace_cache=cache2, perfect_time=0,
+            )
+    assert reconstruct_calls == 2 and validate_calls == 1
+
+
+def test_fg_replay_cache_shares_filtered_bundle_memo_and_retry_rows(monkeypatch) -> None:
+    """FgReplayCache must build each excluded-surface bundle once and reuse GemMemo + retry rows across loadouts."""
+    from gear_optimizer.pipeline import fg as fg_mod
+    from gear_optimizer.solver.base_stats import loadout_totals
+    from gear_optimizer.solver.loadout_selection import LoadoutSelection
+    from gear_optimizer.stats import empty_stats
+    from gear_optimizer.trace.reconstruct import UnplayableTrace
+
+    st = empty_stats()
+    st["Perfect Points"] = 42
+    totals = loadout_totals(st, "Rush", "Chill")
+    s_bad, s_ok = ("bad",), ("ok",)
+    fg_rows = {totals: SimpleNamespace(inner_row=(120_000, 0, 0, 0, 0, 0, 0), surface=s_bad)}
+    dummy_sel = LoadoutSelection(
+        100_000, np.zeros(9, dtype=np.int32), np.zeros(7, dtype=np.int32),
+        np.array([100_000, 100_000], dtype=np.int32),
+        np.zeros((2, 9), dtype=np.int32), np.zeros((2, 7), dtype=np.int32),
+        np.asarray([totals, totals], dtype=np.int32),
+    )
+    candidates = fg_mod.FgCandidates(dummy_sel, fg_rows, 0)
+    surface_rows = [
+        ((0,) * 9, 100_000, (100_000, 0, 0, 0, 0, 0, 0), ("H",) * 6 + ("M",) * 3, dict(st)),
+        ((0,) * 9, 100_000, (100_000, 0, 0, 0, 0, 0, 0), ("H",) * 6 + ("M",) * 3, dict(st)),
+    ]
+    timed = SimpleNamespace(
+        chart=SimpleNamespace(name="Song"),
+        fg_inputs=SimpleNamespace(primary_color="Rush", secondary_color="Chill"),
+    )
+    gpu_inputs = SimpleNamespace(
+        timed_song=timed, curves="curves", meta_primary_color="Rush",
+        registry=SimpleNamespace(id_to_item={}),
+    )
+    song = SimpleNamespace(
+        gpu_inputs=gpu_inputs, config=SimpleNamespace(db_key="Song"),
+        runtime=SimpleNamespace(fg=SimpleNamespace(fg_response_scoring_bundle=SimpleNamespace(tag="orig"))),
+    )
+
+    bundle_calls, score_calls, memos_seen = [], [], []
+    monkeypatch.setattr(fg_mod, "_selected_surface", lambda *_a: surface_rows)
+    monkeypatch.setattr(fg_mod, "fg_solve_result", lambda *, score_row, **_kw: SimpleNamespace(
+        best_score=int(score_row.inner_row[0]), surface=score_row.surface,
+    ))
+
+    def fake_without(parent, surf):
+        bundle_calls.append((parent, surf))
+        return SimpleNamespace(tag=f"without-{surf[0]}")
+
+    def fake_score(*, base_components, scoring_bundle, memo=None, **_kw):
+        score_calls.append(scoring_bundle.tag)
+        memos_seen.append(memo)
+        return {tuple(int(x) for x in base_components[0]): SimpleNamespace(inner_row=(110_000, 0, 0, 0, 0, 0, 0), surface=s_ok)}
+
+    def fake_materialize(*, result, **_kw):
+        if result.surface is s_bad:
+            raise UnplayableTrace("unplayable")
+        return SimpleNamespace(score=result.best_score)
+
+    monkeypatch.setattr(fg_mod, "bundle_without_surface", fake_without)
+    monkeypatch.setattr(fg_mod, "score_fg_base_components", fake_score)
+    monkeypatch.setattr(fg_mod, "materialize_force_payload_from_response_frontier", fake_materialize)
+    monkeypatch.setattr(fg_mod, "solved_fg", lambda payload, **_kw: payload)
+
+    trace_cache = fg_mod.FgTraceMaterializationCache()
+    replay_cache = fg_mod.FgReplayCache()
+    solved1 = fg_mod.finish_fg(song, candidates, trace_cache, replay_cache)
+    solved2 = fg_mod.finish_fg(song, candidates, trace_cache, replay_cache)
+
+    assert len(bundle_calls) == 1
+    assert len(score_calls) == 1
+    assert memos_seen[0] is not None
+    assert [fg.score for _i, fg in solved1.fg] == [110_000, 110_000]
+    assert [fg.score for _i, fg in solved2.fg] == [110_000, 110_000]
+
+
+def test_timing_seeds_are_ordered_by_descending_priced_worth() -> None:
+    from gear_optimizer.solver.exact_regions import timing_seeds
+
+    items = np.array(
+        [
+            [0, 0, 0, 0, 0, 10],    # slot 0, ft=0, worth=10
+            [0, 0, 0, 5, 0, 100],   # slot 0, ft=5, worth=100
+            [0, 0, 0, 10, 0, 50],   # slot 0, ft=10, worth=50
+            [0, 0, 0, 0, 0, 0],     # slot 1
+            [0, 0, 0, 0, 0, 0],     # slot 2
+            [0, 0, 0, 0, 0, 0],     # slot 3
+            [0, 0, 0, 0, 0, 0],     # slot 4
+            [0, 0, 0, 0, 0, 0],     # slot 5
+            [0, 0, 0, 0, 0, 1],     # mini 0
+            [0, 0, 0, 0, 0, 1],     # mini 1
+            [0, 0, 0, 0, 0, 1],     # mini 2
+        ],
+        dtype=np.int64,
+    )
+    starts = np.array([0, 3, 4, 5, 6, 7, 8, 11], dtype=np.int64)
+    ids = np.arange(10, 10 + len(items), dtype=np.int32)
+    space = (items, starts, np.zeros((6, 6), dtype=np.int64), np.zeros(6, dtype=np.int64))
+    seeds = timing_seeds(space, ids, np.zeros(5, dtype=np.float64))
+    # First seed must pick slot0 id=11 (worth 100), second id=12 (worth 50), third id=10 (worth 10).
+    assert seeds[:, 0].tolist() == [11, 12, 10]
+
+
+def test_solve_fg_exact_prior_state_refill_matches_fresh_search(tmp_path) -> None:
+    """Refilling `solve_fg_exact` with `prior_state` must match a fresh wider search bit-for-bit
+    while avoiding redundant `evaluate_fg` re-scoring of the initial Base selection."""
+    from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+    from gear_optimizer.solver.exact_base import solve_base_exact
+    from gear_optimizer.solver.exact_bnb import ExactCallbacks
+    from gear_optimizer.solver.exact_fg import solve_fg_exact
+    from gear_optimizer.solver.fg_scoring import score_fg_base_components
+    from gear_optimizer.solver.gem_search import GemMemo
+    from tests.exact_bnb_support import (
+        cpu_fg_pincer_extractor,
+        cpu_seed_and_polish,
+        cpu_voronoi_pincer_scanner,
+        cpu_voronoi_scanner,
+    )
+    from tests.fg_cache_support import ensure_cache, load_scoring_bundle
+    from tests.test_exact_bnb import (
+        _assert_ranked_leaderboard_matches,
+        _collect_exact_fg_eligible,
+        _cpu_eval_factory,
+        _reference_context,
+        _synthetic_inputs,
+    )
+
+    inputs, gear_rank, mini_sig = _synthetic_inputs("Rush", "Chill", seed=42, mode="precise", n_minis=5, burst_chart=True)
+    payload = build_timeline_payload(inputs.timed_song, inputs.curves)
+    evaluate = _cpu_eval_factory(inputs)
+    with temporary_frontier_cache_scope(tmp_path):
+        ensure_cache(inputs.timed_song, inputs.curves)
+        bundle = load_scoring_bundle(inputs.timed_song, inputs.curves)
+
+    callbacks = ExactCallbacks(
+        seed_and_polish=cpu_seed_and_polish(inputs, evaluate, gear_rank, mini_sig, 8),
+        voronoi_scan=cpu_voronoi_scanner(inputs.curves),
+    )
+    exact_base = solve_base_exact(inputs, payload, (gear_rank, mini_sig), evaluate, limit=8, callbacks=callbacks)
+
+    eval_fg_calls = 0
+    memo = GemMemo()
+
+    def cpu_fg(bc, fl):
+        nonlocal eval_fg_calls
+        eval_fg_calls += 1
+        return score_fg_base_components(
+            base_components=bc, song=inputs.timed_song, curves=inputs.curves,
+            selected_color="Rush", scoring_bundle=bundle, floors=fl, memo=memo,
+        )
+
+    ctx = _reference_context(
+        exact_base.dual,
+        cpu_voronoi_pincer_scanner(inputs.curves, payload),
+        cpu_fg_pincer_extractor(inputs.curves),
+        evaluate,
+        cpu_fg,
+    )
+
+    pass1 = solve_fg_exact(inputs, exact_base.selection, (bundle, payload), limit=3, context=ctx)
+    assert pass1.search_state is not None
+    calls_before_refill = eval_fg_calls
+    pass2 = solve_fg_exact(
+        inputs, exact_base.selection, (bundle, payload), limit=10, context=ctx, prior_state=pass1.search_state,
+    )
+    fresh = solve_fg_exact(inputs, exact_base.selection, (bundle, payload), limit=10, context=ctx)
+
+    _assert_ranked_leaderboard_matches(
+        _collect_exact_fg_eligible(exact_base, pass2, gear_rank, mini_sig),
+        _collect_exact_fg_eligible(exact_base, fresh, gear_rank, mini_sig),
+        limit=10,
+    )
+    assert eval_fg_calls >= calls_before_refill

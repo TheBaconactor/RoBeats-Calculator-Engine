@@ -241,7 +241,18 @@ def timing_seeds(space, ids, prices):
                             for k in range(depth):
                                 picks[depth + 1, t, f, k] = picks[depth, ft, ff, k]
                             picks[depth + 1, t, f, depth] = ids[i]
-    return picks[9].reshape(n * n, 9)[np.isfinite(best[9].ravel())]
+    flat_best = best[9].ravel()
+    live = np.flatnonzero(np.isfinite(flat_best))
+    if not len(live):
+        return np.empty((0, 9), np.int32)
+    order = live[np.argsort(-flat_best[live])]
+    flat_picks = picks[9].reshape(n * n, 9)
+    out = np.empty((len(order), 9), np.int32)
+    for k in range(len(order)):
+        idx = order[k]
+        for c in range(9):
+            out[k, c] = flat_picks[idx, c]
+    return out
 
 
 def _other_slot_minima(space: tuple) -> np.ndarray:
