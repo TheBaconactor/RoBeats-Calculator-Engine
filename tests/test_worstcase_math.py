@@ -949,3 +949,117 @@ def test_pincer_4corner_bilinear_tile_dominance_sound() -> None:
         assert coarse.box[2] <= exact.box[2] and coarse.box[3] >= exact.box[3]
         # Effectiveness: coarse 4-corner screening must actually prune dominated surfaces.
         assert not coarse.alive.all()
+
+
+def test_projection_step_up_cm_trade_and_cell_own_witnesses_sound() -> None:
+    """Zero-net-gem CM-trade Step-Up, spare-gem cm=x Step-Up, region `(t_lo, f_lo)` options, and
+    hoisted cell-own `(c, w_cy)/(c, w_up)` witnesses must preserve every brute-force FG winner
+    while pruning `mask == 0` loadouts dominated by a Step-Up Base cell."""
+    from itertools import product
+    from types import SimpleNamespace
+
+    from gear_optimizer.solver.exact_bnb import _SUB_BINS
+    from gear_optimizer.solver.exact_dfs import _walk_pieces
+    from gear_optimizer.solver.projection import build, possible
+
+    curves = stat_curves()
+    cm, fm, pp = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], curves.f64["Perfect Points"])
+    # Gear spanning CM (k = 0..10), FM (below and above witness cy), FT, and FF (including f_pre = 69 > witness ff).
+    choices = [
+        [[0, c, 0, 0, 0, 620 - 2 * c] for c in range(52, 73, 4)],
+        [[0, 0, y, 0, 0, 0] for y in (0, 30, 69, 90)],
+        [[0, 0, 0, t, 0, 0] for t in (0, 30, 60)],
+        [[0, 0, 0, 0, f, 0] for f in (0, 36, 69)],
+        [[0] * 6],
+        [[0] * 6],
+        [[0] * 6] * 3,
+    ]
+    items = np.array(sum(choices, []), dtype=np.int64)
+    starts = np.cumsum([0] + [len(ch) for ch in choices])
+    fixed = np.array([85, 0, 0, 0, 0, 420], dtype=np.int64)
+    gems = np.diag([2, 2, 3, 3, 3, 0]).astype(np.int64)
+    gems[:, 5] = [0, 0, 0, 3, 6, 12]
+    price = np.array([[0.8, 6.0, 4.0, 3.0, 2.0]], dtype=np.float64)
+    space = items, starts, gems, fixed
+    dual = SimpleNamespace(space=space, init_prices=price, min_s=fixed[:5])
+
+    # Three Base cells: cheaper (45, 54) that attracts unconstrained witnesses, target (60, 69),
+    # and strictly stronger +1 FT Step-Up cell (63, 69).
+    counts = np.zeros((1, 161, 161), np.int32)
+    offsets = np.zeros((1, 161, 161), np.int32)
+    counts[0, 45, 54] = 1
+    offsets[0, 45, 54] = 0
+    counts[0, 60, 69] = 1
+    offsets[0, 60, 69] = 1
+    counts[0, 63, 69] = 1
+    offsets[0, 63, 69] = 2
+    p = SimpleNamespace(
+        grid_frontier_offset=offsets,
+        grid_frontier_count=counts,
+        grid_frontier_head_coeffs_pool=np.zeros((1, 3, 4), np.int32),
+        grid_frontier_body_fever_pool=np.array([[40, 40, 44]], dtype=np.int32),
+        grid_frontier_body_normal_pool=np.array([[60, 60, 56]], dtype=np.int32),
+        grid_head_len=np.array([0], dtype=np.int32),
+        grid_count_body_fever=np.array([44], dtype=np.int32),
+        grid_count_body_normal=np.array([60], dtype=np.int32),
+    )
+    cells = np.array([[60, 69, 0, 0, 72, 69, 72, 90]], np.int32)
+    eff = np.array([[41.0, 59.0, 0.0, 0.0]], dtype=np.float64)
+    region = eff, np.zeros_like(eff), np.array([[60, 60, 69, 69]], np.int32), cells
+    base_cells = ((45, 54, 40, 60), (60, 69, 40, 60), (63, 69, 44, 56))
+
+    eligible: dict[tuple[int, ...], float] = {}
+    all_rows = []
+    for picks in product(*(range(a, b) for a, b in zip(starts[:6], starts[1:7], strict=True))):
+        row = picks + tuple(range(starts[6], starts[7]))
+        all_rows.append(row)
+        a, c, y, t, f, e = items[list(row)].sum(axis=0) + fixed
+        if c > 72 or y > 90 or t > 60 or f > 69:
+            continue
+        best_base = -1.0
+        for bt, bf, b_fev, b_norm in base_cells:
+            if t > bt or f > bf:
+                continue
+            nt, nf = (bt - t) // 3, (bf - f) // 3
+            rem = 90 - nt - nf
+            if rem < 0:
+                continue
+            pwr = e + pp[a] + 3 * nt + 6 * nf
+            xg, yg = np.ogrid[: rem + 1, : rem + 1]
+            unit = (pwr + 12 * (rem - xg - yg)) * cm[np.minimum(160, c + 2 * xg)]
+            sc = b_norm * np.floor(unit) + b_fev * np.floor(unit * fm[np.minimum(160, y + 3 * yg)])
+            best_base = max(best_base, float(sc[xg + yg <= rem].max()))
+        nt_fg, nf_fg = (60 - t) // 3, (69 - f) // 3
+        rem_fg = 90 - nt_fg - nf_fg
+        best_fg = -1.0
+        for y_dst in range(max(69, y), 91):
+            if (y_dst - y) % 3 != 0:
+                continue
+            spare = rem_fg - (72 - c) // 2 - (y_dst - y) // 3
+            if spare < 0:
+                continue
+            fg_unit = (e + pp[a] + 3 * nt_fg + 6 * nf_fg + 12 * spare) * cm[72]
+            best_fg = max(best_fg, float(59 * np.floor(fg_unit) + 41 * np.floor(fg_unit * fm[y_dst])))
+        if best_fg > best_base:
+            eligible[row] = best_fg
+
+    gate = build(region, dual, p, curves, 1.0)
+    assert gate[0].size > 0
+    ids = np.arange(len(items), dtype=np.int32)
+    slacks = np.full((_SUB_BINS, 1), -1e18)
+    slacks[0, 0] = 1e6
+    caps = np.full((_SUB_BINS, 5), 160, np.int32)
+    pre = np.zeros((_SUB_BINS, 2), np.int32)
+    pieces = (
+        slacks[:1], caps[:1], pre[:1], slacks, caps,
+        np.zeros((_SUB_BINS, 4), np.int32), pre, np.empty((0, 0, 5), np.int16),
+    )
+    rows, done = _walk_pieces((space, (ids, ids), price, pieces, True), 10000, gate=gate)
+    assert done
+    kept = set(map(tuple, rows.tolist()))
+    # Soundness: every brute-force FG winner must survive projection.
+    assert set(eligible.keys()) <= kept
+    # Tightness: Step-Up (63, 69) dominates every loadout in this instance, pruning the majority of rows
+    # including `f_pre = 69` (`mask == 0`) loadouts that old unconstrained witnesses missed.
+    assert len(kept) < len(all_rows) // 2
+    assert not possible(gate, 6, np.array([85, 68, 0, 60, 69]), 0.0, 0.8)

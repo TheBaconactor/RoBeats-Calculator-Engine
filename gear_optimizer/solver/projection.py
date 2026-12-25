@@ -32,16 +32,18 @@ def _base_shapes(base):
 
 
 @jit()
-def _frontier(shapes, curves, prices, rt, rf):
+def _frontier(shapes, curves, prices, rt, rf, t_lo=0, f_lo=0):
     """Thin the witness search in ascending price order so every retained point is strictly Pareto-undominated."""
     cm, fm = curves
     edges = ((cm.min(), fm.min()), (cm.min(), fm.max()), (cm.max(), fm.min()), (cm.max(), fm.max()))
     cap = (MAX_STAT // 3 + 1) ** 2
     raw = np.empty((cap, 2), np.int64)
     costs = np.empty(cap, np.float64)
+    t_start = rt if t_lo <= rt else t_lo + ((rt - t_lo) % 3)
+    f_start = rf if f_lo <= rf else f_lo + ((rf - f_lo) % 3)
     total = 0
-    for t in range(rt, MAX_STAT, 3):
-        for f in range(rf, MAX_STAT, 3):
+    for t in range(t_start, MAX_STAT, 3):
+        for f in range(f_start, MAX_STAT, 3):
             raw[total, 0], raw[total, 1] = t, f
             costs[total] = prices[3] * t + prices[4] * f
             total += 1
@@ -70,6 +72,8 @@ def _witness(shapes, curves, prices, key, power, pts):
     combo, fever = curves
     x, ry, rt, rf = key
     t0, f0, y0 = rt, rf, ry + (MAX_STAT // 6) * 3
+    if len(pts) > 0:
+        t0, f0 = pts[0, 0], pts[0, 1]
     power -= prices[0] * x
     for step in range(2):
         old_t, old_f, best = t0, f0, -1e18
@@ -115,19 +119,20 @@ def _options(cells, shapes, curves, price, power, min_y, min_t, min_f):
     cm, fm = curves
     table = np.zeros((L, 3, 3, 3, 2, 5))
     ready = np.zeros((3, 3), np.bool_)
+    t_lo = max(min_t, int(cells[:, 2].min()))
+    f_lo = max(min_f, int(cells[:, 3].min()))
     max_cm = cells[:, 6].max()
     for t, f in cells[:, :2]:
         rt, rf = t % 3, f % 3
         if ready[rt, rf]:
             continue
         ready[rt, rf] = True
-        pts = _frontier(shapes, curves, price, rt, rf)
+        pts = _frontier(shapes, curves, price, rt, rf, t_lo, f_lo)
         for c in range(max_cm + 1):
             for r in range(3):
                 for i in range(2):
                     y0, t0, f0 = _witness(shapes, curves, price[1:], (c, r, rt, rf), power[i], pts)
-                    # This destination must fit from the pool's minimum pre-fever stats.
-                    if max(0, y0 - min_y) + max(0, t0 - min_t) + max(0, f0 - min_f) > 3 * GEM_BUDGET:
+                    if max(0, y0 - min_y) + max(0, t0 - t_lo) + max(0, f0 - f_lo) > 3 * GEM_BUDGET:
                         continue
                     beta = _shape_value(shapes[t0, f0], cm[c], fm[y0]) * 0.99998
                     cost = price[1] * c + price[2] * y0 + price[3] * t0 + price[4] * f0
@@ -147,6 +152,152 @@ def _clip(lo, hi, phi, beta, delta, penalty):
     return lo, hi
 
 
+_STEP_UP_MAX = 6
+_STEP_UP_CAP = (_STEP_UP_MAX * (_STEP_UP_MAX + 3)) // 2  # 27
+
+
+@jit()
+def _collect_step_ups(
+    base, bs, t, f, cm, fm, c_lo, x1, y0, y1, p1, p3, p4,
+    su_shapes, su_dt, su_dk, su_s, step_off, su_c4,
+):
+    """Collect 4-corner-undominated Base Step-Up cells `(t + 3a, f + 3b)` for `1 <= a + b <= _STEP_UP_MAX`."""
+    cm0, cm1 = cm[c_lo], cm[x1]
+    fm0, fm1 = fm[y0], fm[y1]
+    b00 = _shape_value(bs, cm0, fm0)
+    b01 = _shape_value(bs, cm0, fm1)
+    b10 = _shape_value(bs, cm1, fm0)
+    b11 = _shape_value(bs, cm1, fm1)
+    n_su = 0
+    step_off[0] = 0
+    for s in range(1, _STEP_UP_MAX + 1):
+        step_off[s] = n_su
+        for a in range(s + 1):
+            b = s - a
+            t2 = t + 3 * a
+            f2 = f + 3 * b
+            if t2 >= MAX_STAT or f2 >= MAX_STAT:
+                continue
+            sh = base[t2, f2]
+            v11 = _shape_value(sh, cm1, fm1)
+            if v11 <= 0.0:
+                continue
+            v00 = _shape_value(sh, cm0, fm0)
+            v01 = _shape_value(sh, cm0, fm1)
+            v10 = _shape_value(sh, cm1, fm0)
+            if v00 <= b00 and v01 <= b01 and v10 <= b10 and v11 <= b11:
+                continue
+            dk = -3.0 * a * p3 - 3.0 * b * p4
+            dominated = False
+            for q in range(step_off[s], n_su):
+                if (
+                    su_dk[q] >= dk
+                    and su_c4[q, 0] >= v00
+                    and su_c4[q, 1] >= v01
+                    and su_c4[q, 2] >= v10
+                    and su_c4[q, 3] >= v11
+                ):
+                    dominated = True
+                    break
+            if dominated:
+                continue
+            for j in range(4):
+                su_shapes[n_su, j] = sh[j] * 0.99998
+            su_dt[n_su] = 2.0 * s * p1 + dk
+            su_dk[n_su] = dk
+            su_s[n_su] = s
+            su_c4[n_su, 0] = v00
+            su_c4[n_su, 1] = v01
+            su_c4[n_su, 2] = v10
+            su_c4[n_su, 3] = v11
+            n_su += 1
+    step_off[_STEP_UP_MAX + 1] = n_su
+    return n_su
+
+
+@jit()
+def _precompute_cell_cm_witnesses(
+    table, rt, rf, c_lo, c_hi, bs_f_arr, bs_n_arr, cm, fm,
+    su_shapes, su_dk, su_s, n_su,
+    min_y, gt_t, gf_f, p1, p2, t, f, p3, p4, p_lo_est, ceiling,
+    w_cy_arr, w_up_arr, down_b, down_d, up_b, up_d,
+):
+    """Precompute O(1) best cell-own `(t + 3a, f + 3b)` witnesses at `(c, w_cy)` and `(c, w_up)` once per `(c, ry)`."""
+    for c in range(c_lo, c_hi + 1):
+        cmc = cm[c]
+        bs_f = bs_f_arr[c]
+        bs_n = bs_n_arr[c]
+        base_cost = c * p1 + t * p3 + f * p4
+        for ry in range(3):
+            witness = table[c, rt, rf, ry]
+            w_cy = MAX_STAT
+            w_up = -1
+            for i in range(2):
+                yy, _, _, beta, _ = witness[i]
+                if beta > 0.0:
+                    iyy = int(yy)
+                    if iyy < w_cy:
+                        w_cy = iyy
+                    if iyy > w_up:
+                        w_up = iyy
+            w_cy_arr[c, ry] = w_cy
+            w_up_arr[c, ry] = w_up
+            down_b[c, ry, 0] = 0.0
+            down_b[c, ry, 1] = 0.0
+            up_b[c, ry, 0] = 0.0
+            up_b[c, ry, 1] = 0.0
+            if w_cy < MAX_STAT:
+                rem = GEM_BUDGET - (max(0, w_cy - min_y) // 3 + gt_t + gf_f)
+                if rem >= 0:
+                    fm_v = fm[w_cy]
+                    p_hi = max(p_lo_est, ceiling - (base_cost + w_cy * p2))
+                    b0 = bs_f * fm_v + bs_n
+                    best0 = b0 * p_lo_est
+                    best1 = b0 * p_hi
+                    bb0, dd0 = b0, 0.0
+                    bb1, dd1 = b0, 0.0
+                    for m in range(n_su):
+                        if su_s[m] <= rem:
+                            bm = (su_shapes[m, 0] * cmc + su_shapes[m, 2]) * fm_v + (
+                                su_shapes[m, 1] * cmc + su_shapes[m, 3]
+                            )
+                            dk = su_dk[m]
+                            v0 = bm * (p_lo_est + dk)
+                            if v0 > best0:
+                                best0, bb0, dd0 = v0, bm, dk
+                            v1 = bm * (p_hi + dk)
+                            if v1 > best1:
+                                best1, bb1, dd1 = v1, bm, dk
+                    down_b[c, ry, 0], down_d[c, ry, 0] = bb0, dd0
+                    if bb1 != bb0 or dd1 != dd0:
+                        down_b[c, ry, 1], down_d[c, ry, 1] = bb1, dd1
+            if w_up >= 0:
+                rem = GEM_BUDGET - (max(0, w_up - min_y) // 3 + gt_t + gf_f)
+                if rem >= 0:
+                    fm_v = fm[w_up]
+                    p_hi = max(p_lo_est, ceiling - (base_cost + w_up * p2))
+                    b0 = bs_f * fm_v + bs_n
+                    best0 = b0 * p_lo_est
+                    best1 = b0 * p_hi
+                    bb0, dd0 = b0, 0.0
+                    bb1, dd1 = b0, 0.0
+                    for m in range(n_su):
+                        if su_s[m] <= rem:
+                            bm = (su_shapes[m, 0] * cmc + su_shapes[m, 2]) * fm_v + (
+                                su_shapes[m, 1] * cmc + su_shapes[m, 3]
+                            )
+                            dk = su_dk[m]
+                            v0 = bm * (p_lo_est + dk)
+                            if v0 > best0:
+                                best0, bb0, dd0 = v0, bm, dk
+                            v1 = bm * (p_hi + dk)
+                            if v1 > best1:
+                                best1, bb1, dd1 = v1, bm, dk
+                    up_b[c, ry, 0], up_d[c, ry, 0] = bb0, dd0
+                    if bb1 != bb0 or dd1 != dd0:
+                        up_b[c, ry, 1], up_d[c, ry, 1] = bb1, dd1
+
+
 @jit()
 def _inverse_worker(
     u_start, u_step, eff, great, cells, base, cm, fm, rule, price, min_s, table, need, spans,
@@ -161,18 +312,48 @@ def _inverse_worker(
     fm_hi = np.empty((L, L), np.float64)
     bs_f_arr = np.empty(L, np.float64)
     bs_n_arr = np.empty(L, np.float64)
+    w_cy_arr = np.empty((L, 3), np.int64)
+    w_up_arr = np.empty((L, 3), np.int64)
+    down_b = np.empty((L, 3, 2), np.float64)
+    down_d = np.empty((L, 3, 2), np.float64)
+    up_b = np.empty((L, 3, 2), np.float64)
+    up_d = np.empty((L, 3, 2), np.float64)
     p1 = price[1]
     p2 = price[2]
+    p3 = price[3]
+    p4 = price[4]
     step_p2 = 3.0 * p2
     nonneg_p = p1 >= 0.0 and p2 >= 0.0
+    wx_lo = np.empty(6 + _STEP_UP_CAP, np.float64)
+    wx_hi = np.empty(6 + _STEP_UP_CAP, np.float64)
+    wx_km = np.empty(6 + _STEP_UP_CAP, np.int64)
+    wx160_lo = np.empty(2 + _STEP_UP_CAP, np.float64)
+    wx160_hi = np.empty(2 + _STEP_UP_CAP, np.float64)
+    wx160_km = np.empty(2 + _STEP_UP_CAP, np.int64)
+    su_shapes = np.empty((_STEP_UP_CAP, 4), np.float64)
+    su_dt = np.empty(_STEP_UP_CAP, np.float64)
+    su_dk = np.empty(_STEP_UP_CAP, np.float64)
+    su_s = np.empty(_STEP_UP_CAP, np.int64)
+    step_off = np.empty(_STEP_UP_MAX + 2, np.int64)
+    su_c4 = np.empty((_STEP_UP_CAP, 4), np.float64)
     n_cells = len(cells)
     for u in range(u_start, n_cells, u_step):
         t, f, mint, minf, x0, y0, x1, y1 = cells[u]
+        eff_min_t = max(min_t, mint)
+        eff_min_f = max(min_f, minf)
         bs = base[t, f]
         rt, rf = t % 3, f % 3
         c_lo = min_cm
         c_hi = x1
         y_int_hi = min(y1, MAX_STAT - 1)
+        n_su = (
+            _collect_step_ups(
+                base, bs, t, f, cm, fm, c_lo, x1, y0, y1, p1, p3, p4,
+                su_shapes, su_dt, su_dk, su_s, step_off, su_c4,
+            )
+            if x1 >= c_lo
+            else 0
+        )
         for c in range(c_lo, c_hi + 1):
             cmc_u = cm[c]
             bs_f_arr[c] = (bs[0] * cmc_u + bs[2]) * 0.99998
@@ -191,17 +372,183 @@ def _inverse_worker(
                 fm_hi[c, MAX_STAT - 2] = 1e18
                 fm_hi[c, MAX_STAT - 1] = 1e18
                 fm_hi[c, MAX_STAT] = 1e18
+        gt_t_u = max(0, t - eff_min_t) // 3
+        gf_f_u = max(0, f - eff_min_f) // 3
+        if c_hi >= c_lo:
+            p_lo_est = max(100.0, floor / max(1.0, _shape_value(eff[u], cm[x1], fm[y1])))
+            _precompute_cell_cm_witnesses(
+                table, rt, rf, c_lo, c_hi, bs_f_arr, bs_n_arr, cm, fm,
+                su_shapes, su_dk, su_s, n_su,
+                min_y, gt_t_u, gf_f_u, p1, p2, t, f, p3, p4, p_lo_est, ceiling,
+                w_cy_arr, w_up_arr, down_b, down_d, up_b, up_d,
+            )
         threshold_tf = 1e18
-        for x in range(x0, x1 + 1):
+        x_start = max(x0, c_lo)
+        for x in range(x_start, x1 + 1):
+            cmx = cm[x]
+            k_full = (x - c_lo) // 2
             for y in range(y0, y1 + 1):
-                phi = _shape_value(eff[u], cm[x], fm[y]) * 1.00002
-                penalty = _shape_value(great[u], cm[x], fm[y]) * cost * 0.99998
-                spend = x * p1 + y * p2 + t * price[3] + f * price[4]
+                if y < MAX_STAT and y < min_y:
+                    continue
+                fmy = fm[y]
+                phi = _shape_value(eff[u], cmx, fmy) * 1.00002
+                penalty = _shape_value(great[u], cmx, fmy) * cost * 0.99998
+                spend = x * p1 + y * p2 + t * p3 + f * p4
                 lo = max(0.0, (floor + penalty - margin) / phi - 0.1)
                 hi = ceiling - spend + 0.1
                 if hi < lo:
                     continue
                 pen_m = penalty - margin
+                n_wx = 0
+                n_wx160 = 0
+                if y < MAX_STAT:
+                    ry_y = y % 3
+                    wx = table[x, rt, rf, ry_y]
+                    gy_y = max(0, y - min_y) // 3
+                    gt_t = max(0, t - eff_min_t) // 3
+                    gf_f = max(0, f - eff_min_f) // 3
+                    for wi in range(2):
+                        wy, wt, wf, wbeta, _ = wx[wi]
+                        if wbeta <= 0.0:
+                            continue
+                        iy = int(wy)
+                        it = int(wt)
+                        iff = int(wf)
+                        yy_c = iy if iy > y else y
+                        tt_c = it if it > t else t
+                        ff_c = iff if iff > f else f
+                        up_y = yy_c > y
+                        up_tf = tt_c > t or ff_c > f
+                        if not (up_y or up_tf):
+                            continue
+                        # 1) Full clamped cm=x Base witness (x, yy_c, tt_c, ff_c).
+                        km1 = GEM_BUDGET - (
+                            max(0, yy_c - min_y) // 3
+                            + max(0, tt_c - eff_min_t) // 3
+                            + max(0, ff_c - eff_min_f) // 3
+                        )
+                        if km1 >= 0:
+                            b1 = _shape_value(base[tt_c, ff_c], cmx, fm[yy_c]) * 0.99998
+                            if b1 > 0.0:
+                                d1 = (y - yy_c) * p2 + (t - tt_c) * p3 + (f - ff_c) * p4
+                                if km1 >= k_full:
+                                    lo, hi = _clip(lo, hi, phi, b1, d1, pen_m)
+                                    if hi < lo:
+                                        break
+                                else:
+                                    l1, h1 = _clip(lo, hi, phi, b1, d1, pen_m)
+                                    if l1 > lo or h1 < hi:
+                                        wx_lo[n_wx] = l1
+                                        wx_hi[n_wx] = h1
+                                        wx_km[n_wx] = km1
+                                        n_wx += 1
+                        if up_y and up_tf:
+                            # 2) Same-FM witness (x, y, tt_c, ff_c): strictly larger k_max.
+                            km2 = GEM_BUDGET - (
+                                gy_y
+                                + max(0, tt_c - eff_min_t) // 3
+                                + max(0, ff_c - eff_min_f) // 3
+                            )
+                            if km2 >= 0:
+                                b2 = _shape_value(base[tt_c, ff_c], cmx, fmy) * 0.99998
+                                if b2 > 0.0:
+                                    d2 = (t - tt_c) * p3 + (f - ff_c) * p4
+                                    if km2 >= k_full:
+                                        lo, hi = _clip(lo, hi, phi, b2, d2, pen_m)
+                                        if hi < lo:
+                                            break
+                                    else:
+                                        l2, h2 = _clip(lo, hi, phi, b2, d2, pen_m)
+                                        if l2 > lo or h2 < hi:
+                                            wx_lo[n_wx] = l2
+                                            wx_hi[n_wx] = h2
+                                            wx_km[n_wx] = km2
+                                            n_wx += 1
+                            # 3) Same-timing FM step-up witness (x, yy_c, t, f): strictly larger k_max.
+                            km3 = GEM_BUDGET - (max(0, yy_c - min_y) // 3 + gt_t + gf_f)
+                            if km3 >= 0:
+                                b3 = _shape_value(bs, cmx, fm[yy_c]) * 0.99998
+                                if b3 > 0.0:
+                                    d3 = (y - yy_c) * p2
+                                    if km3 >= k_full:
+                                        lo, hi = _clip(lo, hi, phi, b3, d3, pen_m)
+                                        if hi < lo:
+                                            break
+                                    else:
+                                        l3, h3 = _clip(lo, hi, phi, b3, d3, pen_m)
+                                        if l3 > lo or h3 < hi:
+                                            wx_lo[n_wx] = l3
+                                            wx_hi[n_wx] = h3
+                                            wx_km[n_wx] = km3
+                                            n_wx += 1
+                    if hi < lo:
+                        continue
+                    if n_su > 0:
+                        spare_base = GEM_BUDGET - (gy_y + gt_t + gf_f)
+                        for m_su in range(n_su):
+                            km_su = spare_base - su_s[m_su]
+                            if km_su < 0:
+                                continue
+                            b_su = (
+                                (su_shapes[m_su, 0] * cmx + su_shapes[m_su, 2]) * fmy
+                                + (su_shapes[m_su, 1] * cmx + su_shapes[m_su, 3])
+                            )
+                            if km_su >= k_full:
+                                lo, hi = _clip(lo, hi, phi, b_su, su_dk[m_su], pen_m)
+                                if hi < lo:
+                                    break
+                            else:
+                                ls, hs = _clip(lo, hi, phi, b_su, su_dk[m_su], pen_m)
+                                if ls > lo or hs < hi:
+                                    wx_lo[n_wx] = ls
+                                    wx_hi[n_wx] = hs
+                                    wx_km[n_wx] = km_su
+                                    n_wx += 1
+                        if hi < lo:
+                            continue
+                else:
+                    wx = table[x, rt, rf, MAX_STAT % 3]
+                    for wi in range(2):
+                        _, wt, wf, wbeta, _ = wx[wi]
+                        if wbeta <= 0.0:
+                            continue
+                        it = int(wt)
+                        iff = int(wf)
+                        tt_c = it if it > t else t
+                        ff_c = iff if iff > f else f
+                        if tt_c == t and ff_c == f:
+                            continue
+                        km_tf = GEM_BUDGET - (
+                            max(0, tt_c - eff_min_t) // 3 + max(0, ff_c - eff_min_f) // 3
+                        )
+                        if km_tf >= 0:
+                            b160 = _shape_value(base[tt_c, ff_c], cmx, fm[MAX_STAT]) * 0.99998
+                            if b160 > 0.0:
+                                d160 = (t - tt_c) * p3 + (f - ff_c) * p4
+                                l0, h0 = _clip(0.0, 1e18, phi, b160, d160, pen_m)
+                                if l0 > 0.0 or h0 < 1e18:
+                                    wx160_lo[n_wx160] = l0
+                                    wx160_hi[n_wx160] = h0
+                                    wx160_km[n_wx160] = km_tf
+                                    n_wx160 += 1
+                    if n_su > 0:
+                        spare_tf = GEM_BUDGET - (
+                            max(0, t - eff_min_t) // 3 + max(0, f - eff_min_f) // 3
+                        )
+                        for m_su in range(n_su):
+                            km_tf = spare_tf - su_s[m_su]
+                            if km_tf < 0:
+                                continue
+                            b160 = (
+                                (su_shapes[m_su, 0] * cmx + su_shapes[m_su, 2]) * fmy
+                                + (su_shapes[m_su, 1] * cmx + su_shapes[m_su, 3])
+                            )
+                            l0, h0 = _clip(0.0, 1e18, phi, b160, su_dk[m_su], pen_m)
+                            if l0 > 0.0 or h0 < 1e18:
+                                wx160_lo[n_wx160] = l0
+                                wx160_hi[n_wx160] = h0
+                                wx160_km[n_wx160] = km_tf
+                                n_wx160 += 1
                 for c in range(x, c_lo - 1, -2):
                     k = (x - c) // 2
                     cmc = cm[c]
@@ -215,7 +562,7 @@ def _inverse_worker(
                         and phi > beta_hi
                         and beta_hi * (lo + d0) + pen_m <= lo * phi * (1.0 - 1e-12) - 1e-12
                     ):
-                        lo, hi = _clip(lo, hi, phi, bs_f * fm[y] + bs_n, d0, pen_m)
+                        lo, hi = _clip(lo, hi, phi, bs_f * fmy + bs_n, d0, pen_m)
                         if hi < lo:
                             break
                         if j_max > 0:
@@ -234,34 +581,78 @@ def _inverse_worker(
                                         break
                                 if hi < lo:
                                     break
-                    s_lo = spend + lo
-                    threshold_tf = min(threshold_tf, s_lo)
+                    if n_su > 0 and 1 <= k <= _STEP_UP_MAX:
+                        for m_su in range(step_off[k], step_off[k + 1]):
+                            b_su = (
+                                (su_shapes[m_su, 0] * cmc + su_shapes[m_su, 2]) * fmy
+                                + (su_shapes[m_su, 1] * cmc + su_shapes[m_su, 3])
+                            )
+                            lo, hi = _clip(lo, hi, phi, b_su, su_dt[m_su], pen_m)
+                            if hi < lo:
+                                break
+                        if hi < lo:
+                            break
                     if y < MAX_STAT:
+                        lo_u, hi_u = lo, hi
+                        for m_wx in range(n_wx):
+                            if k <= wx_km[m_wx]:
+                                if wx_lo[m_wx] > lo_u:
+                                    lo_u = wx_lo[m_wx]
+                                if wx_hi[m_wx] < hi_u:
+                                    hi_u = wx_hi[m_wx]
+                        if hi_u < lo_u:
+                            continue
                         ry = y % 3
                         witness = table[c, rt, rf, ry]
-                        cy = y
-                        for i in range(2):
-                            yy, _, _, beta, _ = witness[i]
-                            if beta > 0 and int(yy) < cy:
-                                cy = int(yy)
-                        if s_lo < ff_hi[c, ry]:
-                            ff_hi[c, ry] = s_lo
+                        w_cy = w_cy_arr[c, ry]
+                        w_up = w_up_arr[c, ry]
+                        cy = w_cy if w_cy < y else y
+                        # O(1) hoisted cell-own FM step-up witness at (c, w_up) (valid for all y_pre <= y).
+                        if w_up > y:
+                            ub0 = up_b[c, ry, 0]
+                            if ub0 > 0.0:
+                                d_up = d0 + (y - w_up) * p2
+                                lo_u, hi_u = _clip(lo_u, hi_u, phi, ub0, d_up + up_d[c, ry, 0], pen_m)
+                                if hi_u < lo_u:
+                                    continue
+                                ub1 = up_b[c, ry, 1]
+                                if ub1 > 0.0:
+                                    lo_u, hi_u = _clip(lo_u, hi_u, phi, ub1, d_up + up_d[c, ry, 1], pen_m)
+                                    if hi_u < lo_u:
+                                        continue
                         escape[0] = escape[1] = 1e18
+                        lo_any = 1e18
                         for raised in range(1 + (y > cy)):
                             pre = y if raised else cy
+                            lo_r, hi_r = lo_u, hi_u
+                            if pre < y:
+                                db0 = down_b[c, ry, 0]
+                                if db0 > 0.0:
+                                    d_pre = d0 + (y - pre) * p2
+                                    lo_r, hi_r = _clip(lo_r, hi_r, phi, db0, d_pre + down_d[c, ry, 0], pen_m)
+                                    if hi_r < lo_r:
+                                        continue
+                                    db1 = down_b[c, ry, 1]
+                                    if db1 > 0.0:
+                                        lo_r, hi_r = _clip(lo_r, hi_r, phi, db1, d_pre + down_d[c, ry, 1], pen_m)
+                                        if hi_r < lo_r:
+                                            continue
+                            if lo_r < lo_any:
+                                lo_any = lo_r
+                            s_lo_r = spend + lo_r
                             window = spans[c, rt, rf, ry + 3 * raised]
-                            window[0, 0] = min(window[0, 0], s_lo)
-                            window[0, 1] = max(window[0, 1], spend + hi)
-                            low, high = lo, hi
+                            window[0, 0] = min(window[0, 0], s_lo_r)
+                            window[0, 1] = max(window[0, 1], spend + hi_r)
+                            low, high = lo_r, hi_r
                             for i in range(2):
                                 yy, tt, ff, beta, bc = witness[i]
-                                lower, upper = lo, hi
+                                lower, upper = lo_r, hi_r
                                 if beta > 0 and yy >= pre:
-                                    lower, upper = _clip(lo, hi, phi, beta, spend - bc, pen_m)
+                                    lower, upper = _clip(lo_r, hi_r, phi, beta, spend - bc, pen_m)
                                 if (
                                     beta > 0
                                     and yy != pre
-                                    and max(0, pre - min_y) + max(0, int(tt) - min_t) + max(0, int(ff) - min_f)
+                                    and max(0, pre - min_y) + max(0, int(tt) - eff_min_t) + max(0, int(ff) - eff_min_f)
                                     <= 3 * GEM_BUDGET
                                 ):
                                     alt = _shape_value(base[int(tt), int(ff)], cmc, fm[pre]) * 0.99998
@@ -282,24 +673,38 @@ def _inverse_worker(
                                         fm_hi[c, y] = s_low
                                 elif s_low < ff_lo[c, ry]:
                                     ff_lo[c, ry] = s_low
-                        v0 = s_lo
-                        v1 = spend + max(lo, escape[0])
-                        v2 = spend + max(lo, escape[1])
-                        v3 = spend + max(lo, max(escape[0], escape[1]))
-                        if v0 < ft_acc[c, ry, 0]:
-                            ft_acc[c, ry, 0] = v0
-                        if v1 < ft_acc[c, ry, 1]:
-                            ft_acc[c, ry, 1] = v1
-                        if v2 < ft_acc[c, ry, 2]:
-                            ft_acc[c, ry, 2] = v2
-                        if v3 < ft_acc[c, ry, 3]:
-                            ft_acc[c, ry, 3] = v3
+                        if lo_any < 1e18:
+                            s_lo_any = spend + lo_any
+                            threshold_tf = min(threshold_tf, s_lo_any)
+                            if s_lo_any < ff_hi[c, ry]:
+                                ff_hi[c, ry] = s_lo_any
+                            v0 = s_lo_any
+                            v1 = spend + max(lo_any, escape[0])
+                            v2 = spend + max(lo_any, escape[1])
+                            v3 = spend + max(lo_any, max(escape[0], escape[1]))
+                            if v0 < ft_acc[c, ry, 0]:
+                                ft_acc[c, ry, 0] = v0
+                            if v1 < ft_acc[c, ry, 1]:
+                                ft_acc[c, ry, 1] = v1
+                            if v2 < ft_acc[c, ry, 2]:
+                                ft_acc[c, ry, 2] = v2
+                            if v3 < ft_acc[c, ry, 3]:
+                                ft_acc[c, ry, 3] = v3
                     else:
                         for ry in range(3):
                             ey = (ry - MAX_STAT) % 3
                             spend_ry = spend + ey * p2
                             hi_ry = ceiling - spend_ry + 0.1
-                            if hi_ry < lo:
+                            lo_ry = lo
+                            if n_wx160 > 0:
+                                gy_ry = max(0, MAX_STAT + ey - min_y) // 3
+                                for m_wx in range(n_wx160):
+                                    if k + gy_ry <= wx160_km[m_wx]:
+                                        if wx160_lo[m_wx] > lo_ry:
+                                            lo_ry = wx160_lo[m_wx]
+                                        if wx160_hi[m_wx] < hi_ry:
+                                            hi_ry = wx160_hi[m_wx]
+                            if hi_ry < lo_ry:
                                 continue
                             y_top = MAX_STAT - 3 + ey
                             witness = table[c, rt, rf, ry]
@@ -308,7 +713,8 @@ def _inverse_worker(
                                 yy, _, _, beta, _ = witness[i]
                                 if beta > 0 and int(yy) < cy:
                                     cy = int(yy)
-                            s_lo_ry = spend_ry + lo
+                            s_lo_ry = spend_ry + lo_ry
+                            threshold_tf = min(threshold_tf, s_lo_ry)
                             if s_lo_ry < ff_hi[c, ry]:
                                 ff_hi[c, ry] = s_lo_ry
                             escape[0] = escape[1] = 1e18
@@ -316,17 +722,17 @@ def _inverse_worker(
                                 window = spans[c, rt, rf, ry + 3 * raised]
                                 window[0, 0] = min(window[0, 0], s_lo_ry)
                                 window[0, 1] = max(window[0, 1], spend_ry + hi_ry)
-                                low, high = lo, hi_ry
+                                low, high = lo_ry, hi_ry
                                 for i in range(2):
                                     yy, tt, ff, beta, bc = witness[i]
-                                    lower, upper = lo, hi_ry
+                                    lower, upper = lo_ry, hi_ry
                                     if raised == 0:
                                         if beta > 0 and yy >= cy:
-                                            lower, upper = _clip(lo, hi_ry, phi, beta, spend_ry - bc, pen_m)
+                                            lower, upper = _clip(lo_ry, hi_ry, phi, beta, spend_ry - bc, pen_m)
                                         if (
                                             beta > 0
                                             and yy != cy
-                                            and max(0, cy - min_y) + max(0, int(tt) - min_t) + max(0, int(ff) - min_f)
+                                            and max(0, cy - min_y) + max(0, int(tt) - eff_min_t) + max(0, int(ff) - eff_min_f)
                                             <= 3 * GEM_BUDGET
                                         ):
                                             alt = _shape_value(base[int(tt), int(ff)], cmc, fm[cy]) * 0.99998
@@ -335,16 +741,16 @@ def _inverse_worker(
                                             )
                                     else:
                                         if beta > 0 and yy >= y_top:
-                                            lower, upper = _clip(lo, hi_ry, phi, beta, spend_ry - bc, pen_m)
+                                            lower, upper = _clip(lo_ry, hi_ry, phi, beta, spend_ry - bc, pen_m)
                                         min_sy = max(min_y, cy + 3)
                                         if (
                                             beta > 0
-                                            and max(0, MAX_STAT + ey - min_sy) + max(0, int(tt) - min_t) + max(0, int(ff) - min_f)
+                                            and max(0, MAX_STAT + ey - min_sy) + max(0, int(tt) - eff_min_t) + max(0, int(ff) - eff_min_f)
                                             <= 3 * GEM_BUDGET
                                         ):
                                             alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * 0.99998
                                             delta160 = (
-                                                (x - c) * p1 + (t - tt) * price[3] + (f - ff) * price[4]
+                                                (x - c) * p1 + (t - tt) * p3 + (f - ff) * p4
                                             )
                                             lower, upper = _clip(lower, upper, phi, alt160, delta160, pen_m)
                                     if lower <= upper:
@@ -362,9 +768,9 @@ def _inverse_worker(
                                     elif s_low_ry < ff_lo[c, ry]:
                                         ff_lo[c, ry] = s_low_ry
                             v0 = s_lo_ry
-                            v1 = spend_ry + max(lo, escape[0])
-                            v2 = spend_ry + max(lo, escape[1])
-                            v3 = spend_ry + max(lo, max(escape[0], escape[1]))
+                            v1 = spend_ry + max(lo_ry, escape[0])
+                            v2 = spend_ry + max(lo_ry, escape[1])
+                            v3 = spend_ry + max(lo_ry, max(escape[0], escape[1]))
                             if v0 < ft_acc[c, ry, 0]:
                                 ft_acc[c, ry, 0] = v0
                             if v1 < ft_acc[c, ry, 1]:
@@ -374,23 +780,34 @@ def _inverse_worker(
                             if v3 < ft_acc[c, ry, 3]:
                                 ft_acc[c, ry, 3] = v3
 
+                        lo_top, hi_top = lo, hi
+                        for m_wx in range(n_wx160):
+                            if k <= wx160_km[m_wx]:
+                                if wx160_lo[m_wx] > lo_top:
+                                    lo_top = wx160_lo[m_wx]
+                                if wx160_hi[m_wx] < hi_top:
+                                    hi_top = wx160_hi[m_wx]
+                        if hi_top < lo_top:
+                            continue
+                        s_lo_top = spend + lo_top
+                        threshold_tf = min(threshold_tf, s_lo_top)
                         ry_ref = MAX_STAT % 3
                         witness = table[c, rt, rf, ry_ref]
                         window = spans[c, rt, rf, 6]
-                        window[0, 0] = min(window[0, 0], s_lo)
-                        window[0, 1] = max(window[0, 1], spend + hi)
-                        low, high = lo, hi
+                        window[0, 0] = min(window[0, 0], s_lo_top)
+                        window[0, 1] = max(window[0, 1], spend + hi_top)
+                        low, high = lo_top, hi_top
                         escape[0] = escape[1] = 1e18
                         for i in range(2):
                             _, tt, ff, beta, _ = witness[i]
-                            lower, upper = lo, hi
+                            lower, upper = lo_top, hi_top
                             if (
                                 beta > 0
-                                and max(0, int(tt) - min_t) + max(0, int(ff) - min_f) <= 3 * GEM_BUDGET
+                                and max(0, int(tt) - eff_min_t) + max(0, int(ff) - eff_min_f) <= 3 * GEM_BUDGET
                             ):
                                 alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * 0.99998
-                                delta160 = (x - c) * p1 + (t - tt) * price[3] + (f - ff) * price[4]
-                                lower, upper = _clip(lo, hi, phi, alt160, delta160, pen_m)
+                                delta160 = (x - c) * p1 + (t - tt) * p3 + (f - ff) * p4
+                                lower, upper = _clip(lo_top, hi_top, phi, alt160, delta160, pen_m)
                             if lower <= upper:
                                 escape[i] = min(escape[i], lower)
                                 window[i + 1, 0] = min(window[i + 1, 0], spend + lower)
@@ -402,12 +819,12 @@ def _inverse_worker(
                             window[3, 1] = max(window[3, 1], spend + high)
                             if s_low < fm_hi[c, MAX_STAT]:
                                 fm_hi[c, MAX_STAT] = s_low
-                        if s_lo < ff_hi[c, ry_ref]:
-                            ff_hi[c, ry_ref] = s_lo
-                        v0 = s_lo
-                        v1 = spend + max(lo, escape[0])
-                        v2 = spend + max(lo, escape[1])
-                        v3 = spend + max(lo, max(escape[0], escape[1]))
+                        if s_lo_top < ff_hi[c, ry_ref]:
+                            ff_hi[c, ry_ref] = s_lo_top
+                        v0 = s_lo_top
+                        v1 = spend + max(lo_top, escape[0])
+                        v2 = spend + max(lo_top, escape[1])
+                        v3 = spend + max(lo_top, max(escape[0], escape[1]))
                         if v0 < ft_acc[c, ry_ref, 0]:
                             ft_acc[c, ry_ref, 0] = v0
                         if v1 < ft_acc[c, ry_ref, 1]:
