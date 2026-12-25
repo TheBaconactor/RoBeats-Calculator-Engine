@@ -266,16 +266,13 @@ def _pool_exceeds(space: tuple, limit: int) -> bool:
 
 
 def _split_boundary_children(region):
-    """Peel a mixed clamped boundary (`== MAX_STAT`) away from the unsaturated interior (`< MAX_STAT`)
-    so the interior child unlocks signed-price Pincer cuts and inverse FG projection."""
+    """Peel a mixed clamped boundary (`== MAX_STAT`) on CM, FT, or FF away from the unsaturated interior
+    so the interior child unlocks signed-price Pincer cuts and inverse FG projection (FM == MAX_STAT is
+    handled natively by `projection.build`)."""
     eff, great, mm, box = region
     if box[0] < MAX_STAT <= box[1]:
         return (eff, great, mm, (box[0], MAX_STAT - 1, box[2], box[3])), (
             eff, great, mm, (MAX_STAT, box[1], box[2], box[3]),
-        )
-    if box[2] < MAX_STAT <= box[3]:
-        return (eff, great, mm, (box[0], box[1], box[2], MAX_STAT - 1)), (
-            eff, great, mm, (box[0], box[1], MAX_STAT, box[3]),
         )
     for col in (0, 2):
         interior = mm[:, col] < MAX_STAT
@@ -493,7 +490,7 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
             child_pincer = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out.slacks)
             return children, child_pincer, sh_e, cur_sid
 
-    if depth < _MAX_SPLIT_DEPTH + 4 and _pool_exceeds(dual.space, stream_chunk):
+    if depth < _MAX_SPLIT_DEPTH + 4 and _pool_exceeds(dual.space, max(stream_chunk, _FG_STREAM_CHUNK)):
         boundary = _split_boundary_children((sh_e, sh_g, u_mm, cur_box))
         if boundary is not None:
             child_pincer = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out.slacks)

@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from itertools import product
+from itertools import combinations, product
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER
-from gear_optimizer.solver.exact_dfs import _timing_grid
+from gear_optimizer.solver.exact_dfs import _prune_subboxes, _subbox_slack, _timing_grid, _walk_pieces
 from gear_optimizer.solver.exact_regions import _pincer_frontier, _split_boundary_children
-from gear_optimizer.solver.projection import build, possible
+from gear_optimizer.solver.projection import ProjectionGate, build, leaf_delta_bounds, mini_possible, possible, propagate, propagate_minis
 
 
 def _naive_timing_grid(cells: np.ndarray) -> np.ndarray:
@@ -175,3 +176,248 @@ def test_projection_uses_pool_min_s_in_witness_budget() -> None:
         power = pp[st[0]] + 600 + 90 * 12 - (105 - st[2]) * 4 - (105 - st[3]) * 3 - (105 - st[4]) * 2
         score = 60 * np.floor(power * cm[60]) + 40 * np.floor(power * cm[60] * fm[105])
         assert score > 0
+
+
+def test_projection_handles_clamped_fm_160_all_residues_and_overflow() -> None:
+    """Native FM == 160 projection must accept every legal FG-winning loadout across all 3 pre-gem FM residues and FM > 160."""
+    curves = stat_curves()
+    cm, fm, pp = [curves.f64[k] for k in ("Combo Multiplier", "Fever Multiplier", "Perfect Points")]
+    # Slot 0 varies FM across all 3 residues + exact 160 + overflow 165; 4 minis with duplicate stat pairs.
+    fm_deltas = [0, 1, 2, 3, 4, 5, 6, 11]  # fixed FM=154 -> pre-gem FM in [154..160, 165]
+    n_slot0 = len(fm_deltas)
+    n_items = n_slot0 + 5 + 4
+    items = np.zeros((n_items, 6), dtype=np.int64)
+    for idx, dfm in enumerate(fm_deltas):
+        items[idx, 2] = dfm
+        items[idx, 5] = 10 - idx
+    # Give minis small non-negative stats and two identical (dx, dy) pairs to exercise propagate_minis top-2.
+    m0 = n_slot0 + 5
+    items[m0 + 0] = [0, 0, 0, 0, 0, 20]
+    items[m0 + 1] = [0, 0, 0, 0, 0, 15]
+    items[m0 + 2] = [0, 0, 0, 0, 0, 10]
+    items[m0 + 3] = [0, 2, 0, 0, 0, 18]
+    starts = np.array([0, n_slot0, n_slot0 + 1, n_slot0 + 2, n_slot0 + 3, n_slot0 + 4, m0, n_items], dtype=np.int64)
+    fixed = np.array([85, 70, 154, 60, 60, 500], dtype=np.int64)
+    gems = np.diag([2, 2, 3, 3, 3, 0])
+    gems[:, 5] = [0, 0, 0, 3, 6, 12]
+    prices = np.array([[0.8, 6.0, 4.0, 3.0, 2.0]])
+    dual = SimpleNamespace(space=(items, starts, gems, fixed), init_prices=prices, min_s=fixed[:5])
+
+    counts = np.zeros((1, 161, 161), np.int32)
+    counts[0, 60, 60] = 1
+    p = SimpleNamespace(
+        grid_frontier_offset=np.zeros_like(counts),
+        grid_frontier_count=counts,
+        grid_frontier_head_coeffs_pool=np.zeros((1, 1, 4), np.int32),
+        grid_frontier_body_fever_pool=np.array([[40]]),
+        grid_frontier_body_normal_pool=np.array([[60]]),
+        grid_head_len=np.array([0]),
+        grid_count_body_fever=np.array([40]),
+        grid_count_body_normal=np.array([60]),
+    )
+    cells = np.array([[60, 60, 60, 60, 70, 154, 72, MAX_STAT]], np.int32)
+    eff = np.array([[48.0, 52.0, 0.0, 0.0]])
+    region = eff, np.zeros_like(eff), np.array([[60, 60, 60, 60]]), cells
+    gate = build(region, dual, p, curves, 1.0)
+    assert gate.limits.size > 0
+    assert gate.clamp_fm is True
+    assert gate.mini_limits.shape == (4, 2, MAX_STAT + 1, MAX_STAT + 1)
+
+    w = items[:, 5] + items[:, :5] @ prices[0]
+    best_gear = [float(w[starts[s] : starts[s + 1]].max()) for s in range(6)]
+    top3_m = float(np.sort(w[m0:])[-3:].sum())
+
+    checked = 0
+    for i0 in range(n_slot0):
+        for ms in combinations(range(m0, n_items), 3):
+            picks = [i0, n_slot0, n_slot0 + 1, n_slot0 + 2, n_slot0 + 3, n_slot0 + 4]
+            st = fixed[:5] + items[picks, :5].sum(axis=0) + items[list(ms), :5].sum(axis=0)
+            elem = int(fixed[5] + items[picks, 5].sum() + items[list(ms), 5].sum())
+            g_fm = max(0, (MAX_STAT - int(st[2]) + 2) // 3)
+            power = pp[int(st[0])] + elem + (GEM_BUDGET - g_fm) * 12
+            fg_score = 52 * np.floor(power * cm[int(st[1])]) + 48 * np.floor(power * cm[int(st[1])] * fm[MAX_STAT])
+            base_score = 60 * np.floor(power * cm[int(st[1])]) + 40 * np.floor(power * cm[int(st[1])] * fm[MAX_STAT])
+            assert fg_score > base_score
+            # Verify mini_possible at depths 1 & 2 and possible at depths 0..6.
+            m_st1 = fixed[:5] + items[ms[0], :5]
+            assert mini_possible(gate, 0, m_st1, top3_m - float(w[ms[0]]))
+            m_st2 = m_st1 + items[ms[1], :5]
+            assert mini_possible(gate, 1, m_st2, top3_m - float(w[ms[0]] + w[ms[1]]))
+            loss_m = top3_m - float(w[list(ms)].sum())
+            cur_st = fixed[:5] + items[list(ms), :5].sum(axis=0)
+            assert possible(gate, 0, cur_st, loss_m, float(prices[0, 0]))
+            loss = loss_m
+            for s, idx in enumerate(picks):
+                cur_st = cur_st + items[idx, :5]
+                loss += best_gear[s] - float(w[idx])
+                assert possible(gate, s + 1, cur_st, loss, float(prices[0, 0]))
+            d_lo, d_hi = leaf_delta_bounds(gate, cur_st, loss, float(prices[0, 0]))
+            assert d_lo <= 0.0 <= d_hi
+            checked += 1
+    assert checked == n_slot0 * 4
+
+
+def test_dfs_5stat_grouping_preserves_non_monotone_fg_upper_bound_and_chunks() -> None:
+    """5-stat DFS grouping must expand lower-element members when a gate rejects a too-strong representative,
+    and must resume identically across arbitrary chunk sizes and probe limits."""
+    # Slot 0: 3 items with identical 5-stat (elem 100, 60, 20)
+    # Slot 1: 2 items with identical 5-stat (elem 50, 10) + 1 distinct 5-stat item (elem 55)
+    # Slots 2..5: singletons; Minis: 3 singletons
+    items = np.array(
+        [
+            [10, 10, 10, 10, 10, 100],  # slot 0, group A (delta 0)
+            [10, 10, 10, 10, 10, 60],   # slot 0, group A (delta 40)
+            [10, 10, 10, 10, 10, 20],   # slot 0, group A (delta 80)
+            [10, 10, 10, 10, 10, 50],   # slot 1, group B (delta 0)
+            [10, 10, 10, 10, 10, 10],   # slot 1, group B (delta 40)
+            [12, 10, 10, 10, 10, 55],   # slot 1, group C (distinct 5-stat)
+            [10, 10, 10, 10, 10, 10],   # slot 2
+            [10, 10, 10, 10, 10, 10],   # slot 3
+            [10, 10, 10, 10, 10, 10],   # slot 4
+            [10, 10, 10, 10, 10, 10],   # slot 5
+            [5, 5, 5, 5, 5, 10],        # mini 0
+            [5, 5, 5, 5, 5, 10],        # mini 1
+            [5, 5, 5, 5, 5, 10],        # mini 2
+        ],
+        dtype=np.int64,
+    )
+    starts = np.array([0, 3, 6, 7, 8, 9, 10, 13], dtype=np.int64)
+    orig_ids = np.arange(100, 100 + len(items), dtype=np.int32)
+    mini_sig = np.arange(200, dtype=np.int64)
+    fixed = np.zeros(6, dtype=np.int64)
+    gems = np.zeros((6, 6), dtype=np.int64)
+    prices = np.array([[0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float64)
+
+    # Gate accepts power in [120, 165], with intercept = 225.
+    # For group (A, B) rep: elem = 100+50+40+30 = 220 (loss = 5 vs best slot1=55 -> power = 220 > 165 REJECTED!).
+    # Lower-element members of (A, B) have D in {40, 80, 120} -> power = 220 - D in {180, 140, 100}:
+    # ONLY D = 80 (power = 140) lands inside [120, 165]!
+    # That corresponds to (slot0=20, slot1=50) AND (slot0=60, slot1=10)!
+    L = MAX_STAT + 1
+    need = np.full((4, L, L), 1e18, dtype=np.float64)
+    need[:, :, :] = 0.0
+    w = items[:, 5].astype(np.float64)
+    top = 225.0
+    limits = propagate(need, items, starts, w, top, False)
+    mini_limits = propagate_minis(limits, items, starts, w, False)
+    options = np.zeros((L, 3, 3, 3, 2, 5), dtype=np.float64)
+    spans = np.full((L, 3, 3, 7, 4, 2), 1e18, dtype=np.float64)
+    spans[..., 1] = -1e18
+    spans[:, :, :, :, 0, 0] = 120.0
+    spans[:, :, :, :, 0, 1] = 165.0
+    points = np.zeros(L, dtype=np.float64)
+    gate = ProjectionGate(limits, options, spans, points, top, 0.0, False, mini_limits)
+
+    v_sl = np.array([[200.0]], dtype=np.float64)
+    v_cp = np.array([[MAX_STAT] * 5], dtype=np.int32)
+    v_pmn = np.array([[0, 0]], dtype=np.int32)
+    b_sl = np.full((64, 1), -1e18, dtype=np.float64)
+    b_sl[0, 0] = 200.0
+    b_cp = np.tile(v_cp[0], (64, 1))
+    b_mn = np.zeros((64, 4), dtype=np.int32)
+    b_pmn = np.zeros((64, 2), dtype=np.int32)
+    timing = np.empty((0, 0, 5), dtype=np.int16)
+    vor_pieces = (v_sl, v_cp, v_pmn, b_sl, b_cp, b_mn, b_pmn, timing)
+    pieces = ((items, starts, gems, fixed), (orig_ids, mini_sig), prices, vor_pieces, True)
+
+    # Independent brute-force ground truth:
+    expected = set()
+    for i0, i1 in product(range(0, 3), range(3, 6)):
+        elem = int(items[i0, 5] + items[i1, 5] + items[6:13, 5].sum())
+        if 120.0 <= float(elem) <= 165.0:
+            expected.add((int(orig_ids[i0]), int(orig_ids[i1]), 106, 107, 108, 109, 110, 111, 112))
+    assert expected == {
+        (101, 104, 106, 107, 108, 109, 110, 111, 112),  # 60 + 10 + 70 = 140
+        (102, 103, 106, 107, 108, 109, 110, 111, 112),  # 20 + 50 + 70 = 140
+        (102, 105, 106, 107, 108, 109, 110, 111, 112),  # 20 + 55 + 70 = 145
+    }
+
+    for chunk_size in (1, 2, 16):
+        emitted: list[tuple[int, ...]] = []
+
+        def collect(rows: np.ndarray) -> float:
+            emitted.extend(tuple(int(x) for x in r) for r in rows)
+            return 0.0
+
+        rem, done = _walk_pieces(pieces, chunk_size, collect, gate=gate)
+        assert done and len(rem) == 0
+        assert set(emitted) == expected and len(emitted) == len(expected)
+
+    # Probe cap mid-expansion must stop after exactly raw_limit=1 candidate.
+    probed, done = _walk_pieces(pieces, 16, raw_limit=1, gate=gate)
+    assert not done and len(probed) == 1
+    assert tuple(int(x) for x in probed[0]) in expected
+
+
+def test_prune_subboxes_and_subbox_slack_match_bruteforce() -> None:
+    rng = np.random.default_rng(42)
+    n_sb, n_j = 40, 6
+    prices = rng.uniform(0.0, 5.0, size=(n_j, 5))
+    sub_sl = rng.uniform(20.0, 120.0, size=(n_sb, n_j))
+    sub_cp = rng.integers(80, MAX_STAT + 1, size=(n_sb, 5), dtype=np.int32)
+    sub_mn = rng.integers(0, 60, size=(n_sb, 4), dtype=np.int32)
+    sub_pmn = rng.integers(0, 40, size=(n_sb, 2), dtype=np.int32)
+    # Inject explicit strictly dominated copies.
+    for k in range(10):
+        sub_sl[30 + k] = sub_sl[k] - 5.0
+        sub_cp[30 + k] = np.maximum(0, sub_cp[k] - 3)
+        sub_mn[30 + k] = sub_mn[k] + 3
+        sub_pmn[30 + k] = sub_pmn[k] + 2
+    owner = rng.integers(0, n_j, size=n_sb, dtype=np.int64)
+    keep = _prune_subboxes(sub_sl, sub_cp, sub_mn, sub_pmn, owner, 0)
+    assert len(keep) <= 30
+
+    p_sl, p_cp, p_mn, p_pmn, p_ow = sub_sl[keep], sub_cp[keep], sub_mn[keep], sub_pmn[keep], owner[keep]
+    for _ in range(100):
+        st = rng.integers(0, MAX_STAT + 1, size=5, dtype=np.int32)
+        loss = rng.uniform(0.0, 80.0, size=n_j)
+        for cap_slack in (0.0, 15.0, 200.0):
+            want = _subbox_slack(st, loss, prices, 0, sub_sl, (sub_cp, sub_mn, sub_pmn), owner, True, cap_slack)
+            got = _subbox_slack(st, loss, prices, 0, p_sl, (p_cp, p_mn, p_pmn), p_ow, True, cap_slack)
+            if cap_slack == 0.0:
+                assert (want >= 0.0) == (got >= 0.0)
+            elif want < 0.0:
+                assert got < 0.0
+            else:
+                assert np.isclose(min(want, cap_slack), min(got, cap_slack), atol=1e-9)
+
+
+@pytest.mark.gpu
+def test_gpu_bulk_fg_dedup_matches_single_eval_and_cleans_owner(tmp_path) -> None:
+    """Resident bulk FG 7-stat deduplication must match exact CPU/single-row FG winners bit-for-bit
+    and leave `fields.ga_eval_cache_owner` completely reset."""
+    from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+    from gear_optimizer.gpu import fields
+    from gear_optimizer.gpu.exact_search import eval_base_then_fg
+    from gear_optimizer.gpu.fg_scoring import eval_fg_batch
+    from tests.fg_cache_support import ensure_cache, load_scoring_bundle
+    from tests.test_exact_bnb import _all_legal_genomes, _synthetic_inputs
+
+    inputs, _gear_rank, _mini_sig = _synthetic_inputs("Rush", "Chill", seed=2026, mode="precise", n_minis=4, burst_chart=True)
+    payload = build_timeline_payload(inputs.timed_song, inputs.curves)
+    with temporary_frontier_cache_scope(tmp_path):
+        ensure_cache(inputs.timed_song, inputs.curves)
+        bundle = load_scoring_bundle(inputs.timed_song, inputs.curves)
+
+    all_g = _all_legal_genomes(inputs)
+    sample = all_g[: min(16, len(all_g))]
+    # Repeat every row 4 times in shuffled order to exercise heavy within-batch 7-stat duplication.
+    rng = np.random.default_rng(7)
+    batch = np.repeat(sample, 4, axis=0)
+    rng.shuffle(batch)
+
+    base_res, base_st, fg_map = eval_base_then_fg(
+        inputs, batch, bundle, min_floor=0, abort_requested=lambda: False, payload=payload,
+    )
+    # Reference: evaluate deduplicated base_st via non-resident eval_fg_batch with exact Base score+1 floors.
+    ref_fg = eval_fg_batch(
+        base_st, inputs.timed_song, "Rush", bundle,
+        floors=(base_res[:, 0] + 1).astype(np.int32), abort_requested=lambda: False,
+    )
+    assert set(fg_map.keys()) == set(ref_fg.keys())
+    for k, want in ref_fg.items():
+        assert fg_map[k] == want
+    # Verify device owner table was fully restored to MAX_GENOMES.
+    owner_np = fields.ga_eval_cache_owner.to_numpy()[0]
+    assert int(owner_np.min()) == fields.MAX_GENOMES and int(owner_np.max()) == fields.MAX_GENOMES

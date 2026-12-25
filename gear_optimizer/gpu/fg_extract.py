@@ -14,10 +14,10 @@ from gear_optimizer.solver.search_contracts import FgExtractRequest
 
 from . import device, fields
 from .fg_upload import _F32_1D, _F32_2D, _FG_MIN_EXT_CAP, _I32_1D, _I32_2D, upload_fg_bundle
+from .pincer_bounds import _pincer_tile_v_ok
 from .runtime import register_reset_hook, ti
-from .scoring import (
-    shape_value,
-)
+from .scoring import shape_value
+from .voronoi_kernels import _fg_base_dominates
 
 _fg_ext_eff_buf = None
 _fg_ext_grt_buf = None
@@ -48,13 +48,6 @@ FgExtractSpec = ti.types.struct(
     margin=ti.f32,
     out_cap=ti.i32,
 )
-
-
-@ti.func
-def _ext_base_beats_fg(phi_hi: ti.f32, bp_lo: ti.f32, b_lo: ti.f32, b_hi: ti.f32, c_psi_s: ti.f32, margin: ti.f32) -> ti.i32:
-    dk = phi_hi - bp_lo
-    b_use = b_hi if dk > 0.0 else b_lo
-    return ti.i32(1) if (dk * b_use - c_psi_s + margin <= 0.0) else ti.i32(0)
 
 
 @ti.kernel
@@ -126,14 +119,10 @@ def extract_fg_pincer_kernel(
         if lane >= length:
             continue
         ft_f, ff_f = ti.cast(ft, ti.f32), ti.cast(ff, ti.f32)
+        box_tile = ti.Vector([spec.min_cm, spec.max_cm, spec.min_fm, spec.max_fm])
         b_cell = ti.f32(1.0e30)
         for j in range(spec.n_j):
-            if (
-                ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
-                or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
-                or ((spec.min_cm <= 0 or spec.max_cm >= MAX_STAT) and fields.vor_p1[j] < 0.0)
-                or ((spec.min_fm <= 0 or spec.max_fm >= MAX_STAT) and fields.vor_p2[j] < 0.0)
-            ):
+            if _pincer_tile_v_ok(j, box_tile, ft, ff) == 0:
                 continue
             cm_e = spec.min_cm if fields.vor_p1[j] >= 0.0 else spec.max_cm
             fm_e = spec.min_fm if fields.vor_p2[j] >= 0.0 else spec.max_fm
@@ -178,8 +167,8 @@ def extract_fg_pincer_kernel(
             if req_all > b_cell + 0.05:
                 r += 16
                 continue
-            if has_base != 0 and _ext_base_beats_fg(
-                phi_hi_box, bp_box_lo, ti.max(ti.f32(0.0), req_all), b_cell + 0.1, c_psi_box_s, spec.margin
+            if has_base != 0 and _fg_base_dominates(
+                phi_hi_box, bp_box_lo, ti.max(ti.f32(0.0), req_all), b_cell + 0.1, 0.0, c_psi_box_s, spec.margin
             ) != 0:
                 r += 16
                 continue
@@ -198,13 +187,9 @@ def extract_fg_pincer_kernel(
                 rq_cc = (spec.threshold + c_psi_cc_s) / phi_cc_hi - 0.1
                 cc_ok = ti.i32(1)
                 cc_b_hi = ti.f32(1.0e30)
+                strip_tile = ti.Vector([cc0, cc1, spec.min_fm, spec.max_fm])
                 for j in range(spec.n_j):
-                    if (
-                        ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
-                        or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
-                        or ((cc0 <= 0 or cc1 >= MAX_STAT) and fields.vor_p1[j] < 0.0)
-                        or ((spec.min_fm <= 0 or spec.max_fm >= MAX_STAT) and fields.vor_p2[j] < 0.0)
-                    ):
+                    if _pincer_tile_v_ok(j, strip_tile, ft, ff) == 0:
                         continue
                     cc_e = cc0 if fields.vor_p1[j] >= 0.0 else cc1
                     fm_e = spec.min_fm if fields.vor_p2[j] >= 0.0 else spec.max_fm
@@ -220,8 +205,8 @@ def extract_fg_pincer_kernel(
                 ba_t, bb_t = b_sh[0] * c0v + b_sh[2], b_sh[1] * c0v + b_sh[3]
                 if cc_ok != 0 and has_base != 0:
                     bp_cc_lo = (ba_t * f_lo + bb_t) * 0.99999
-                    if _ext_base_beats_fg(
-                        phi_cc_hi, bp_cc_lo, ti.max(ti.f32(0.0), rq_cc), cc_b_hi + 0.1, c_psi_cc_s, spec.margin
+                    if _fg_base_dominates(
+                        phi_cc_hi, bp_cc_lo, ti.max(ti.f32(0.0), rq_cc), cc_b_hi + 0.1, 0.0, c_psi_cc_s, spec.margin
                     ) != 0:
                         cc_ok = 0
                 if cc_ok == 0:
@@ -241,13 +226,9 @@ def extract_fg_pincer_kernel(
                     rq = (spec.threshold + c_psi_t_s) / phi_t_hi - 0.1
                     ok = ti.i32(1)
                     t_b_hi = ti.f32(1.0e30)
+                    sub_tile = ti.Vector([cc0, cc1, cf0, cf1])
                     for j in range(spec.n_j):
-                        if (
-                            ((ft <= 0 or ft >= MAX_STAT) and fields.vor_p3[j] < 0.0)
-                            or ((ff <= 0 or ff >= MAX_STAT) and fields.vor_p4[j] < 0.0)
-                            or ((cc0 <= 0 or cc1 >= MAX_STAT) and fields.vor_p1[j] < 0.0)
-                            or ((cf0 <= 0 or cf1 >= MAX_STAT) and fields.vor_p2[j] < 0.0)
-                        ):
+                        if _pincer_tile_v_ok(j, sub_tile, ft, ff) == 0:
                             continue
                         cc_e = cc0 if fields.vor_p1[j] >= 0.0 else cc1
                         cf_e = cf0 if fields.vor_p2[j] >= 0.0 else cf1
@@ -262,8 +243,8 @@ def extract_fg_pincer_kernel(
                             t_b_hi = bv_t
                     if ok != 0 and has_base != 0:
                         bp_lo = (ba_t * f0v + bb_t) * 0.99999
-                        if _ext_base_beats_fg(
-                            phi_t_hi, bp_lo, ti.max(ti.f32(0.0), rq), t_b_hi + 0.1, c_psi_t_s, spec.margin
+                        if _fg_base_dominates(
+                            phi_t_hi, bp_lo, ti.max(ti.f32(0.0), rq), t_b_hi + 0.1, 0.0, c_psi_t_s, spec.margin
                         ) != 0:
                             ok = 0
                     if ok != 0:

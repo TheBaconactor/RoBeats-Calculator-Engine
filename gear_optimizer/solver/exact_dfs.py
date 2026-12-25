@@ -13,7 +13,7 @@ from gear_optimizer.rules import GEM_BUDGET, MAX_STAT, STAT_GEM_GAIN_FEVER, STAT
 
 from .exact_bnb import _FG_SEED_CHUNK, _SUB_BINS
 from .lagrangian_dual import EMPTY_MINIS, price_stats, rank_mini, row_worth
-from .projection import EMPTY, ProjectionGate, possible
+from .projection import EMPTY, ProjectionGate, leaf_delta_bounds, mini_possible, possible
 
 
 class PieceTables(NamedTuple):
@@ -25,6 +25,16 @@ class PieceTables(NamedTuple):
     suf2: np.ndarray
     mini_sig: np.ndarray
     mini_oid: np.ndarray
+
+
+class GearGroups(NamedTuple):
+    starts: np.ndarray
+    short: np.ndarray
+    st: np.ndarray
+    mem_off: np.ndarray
+    max_delta: np.ndarray
+    mem_oid: np.ndarray
+    mem_delta: np.ndarray
 
 
 class StatTables(NamedTuple):
@@ -52,6 +62,7 @@ class SubboxContext(NamedTuple):
     caps: np.ndarray
     minima: np.ndarray
     pre_min: np.ndarray
+    owner: np.ndarray
 
 
 class DfsState(NamedTuple):
@@ -60,6 +71,9 @@ class DfsState(NamedTuple):
     chosen: np.ndarray
     used: np.ndarray
     stats: np.ndarray
+    exp_pos: np.ndarray
+    exp_d: np.ndarray
+    exp_oid: np.ndarray
 
 
 @jit(nopython=True, cache=True)
@@ -325,9 +339,123 @@ def _timing_ok(stats, grid):
     return row[0] + need_cm + need_fm <= GEM_BUDGET
 
 
+@jit(nopython=True, cache=True)
+def _group_gear_slots(compact, gear_short, gear_oid, gear_st, primary_j):
+    """Group eligible gear per slot 0..5 by identical 5-stat (PP, CM, FM, FT, FF).
+
+    Within each group, members are already sorted by ascending shortfall (descending element)
+    so the first member is the exact maximum-element representative with delta = 0.0.
+    """
+    n_gear = len(gear_oid)
+    n_j = gear_short.shape[1]
+    g_starts = np.zeros(7, dtype=np.int64)
+    rep_idx = np.empty(n_gear, dtype=np.int64)
+    gid_of = np.empty(n_gear, dtype=np.int64)
+    g_cnt = np.zeros(n_gear, dtype=np.int64)
+    ng = 0
+    for s in range(6):
+        g_starts[s] = ng
+        s0, s1 = compact[s], compact[s + 1]
+        for i in range(s0, s1):
+            st0, st1, st2, st3, st4 = gear_st[i, 0], gear_st[i, 1], gear_st[i, 2], gear_st[i, 3], gear_st[i, 4]
+            found = -1
+            for g in range(g_starts[s], ng):
+                r = rep_idx[g]
+                if (
+                    gear_st[r, 0] == st0
+                    and gear_st[r, 1] == st1
+                    and gear_st[r, 2] == st2
+                    and gear_st[r, 3] == st3
+                    and gear_st[r, 4] == st4
+                ):
+                    found = g
+                    break
+            if found < 0:
+                found = ng
+                rep_idx[ng] = i
+                ng += 1
+            gid_of[i] = found
+            g_cnt[found] += 1
+    g_starts[6] = ng
+
+    g_short = np.empty((ng, n_j), dtype=np.float64)
+    g_st = np.empty((ng, 5), dtype=np.int32)
+    mem_off = np.zeros(ng + 1, dtype=np.int64)
+    for g in range(ng):
+        r = rep_idx[g]
+        g_short[g] = gear_short[r]
+        g_st[g] = gear_st[r]
+        mem_off[g + 1] = mem_off[g] + g_cnt[g]
+
+    write_pos = mem_off[:ng].copy()
+    mem_oid = np.empty(n_gear, dtype=np.int32)
+    mem_delta = np.empty(n_gear, dtype=np.float64)
+    max_delta = np.zeros(ng, dtype=np.float64)
+    for s in range(6):
+        s0, s1 = compact[s], compact[s + 1]
+        for i in range(s0, s1):
+            g = gid_of[i]
+            p = write_pos[g]
+            write_pos[g] = p + 1
+            mem_oid[p] = gear_oid[i]
+            d = gear_short[i, primary_j] - gear_short[rep_idx[g], primary_j]
+            if d < 0.0:
+                d = 0.0
+            mem_delta[p] = d
+            if d > max_delta[g]:
+                max_delta[g] = d
+    return GearGroups(g_starts, g_short, g_st, mem_off, max_delta, mem_oid, mem_delta)
+
+
+@jit(nopython=True, cache=True)
+def _prune_subboxes(sub_sl, sub_cp, sub_mn, sub_pmn, owner, primary):
+    """Order subboxes widest-first and drop strictly dominated subboxes (100% lossless)."""
+    n_sb = len(sub_sl)
+    if n_sb <= 1:
+        return np.arange(n_sb, dtype=np.int64)
+    n_j = sub_sl.shape[1]
+    order = np.argsort(-sub_sl[:, primary])
+    keep = np.empty(n_sb, dtype=np.int64)
+    nk = 0
+    for idx in range(n_sb):
+        b = order[idx]
+        dom = False
+        for k in range(nk):
+            a = keep[k]
+            if sub_pmn[a, 0] > sub_pmn[b, 0] or sub_pmn[a, 1] > sub_pmn[b, 1]:
+                continue
+            ok = True
+            for d in range(5):
+                if sub_cp[a, d] < sub_cp[b, d]:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for d in range(4):
+                if sub_mn[a, d] > sub_mn[b, d]:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for j in range(n_j):
+                if sub_sl[a, j] < sub_sl[b, j]:
+                    ok = False
+                    break
+            if ok:
+                dom = True
+                break
+        if not dom:
+            keep[nk] = b
+            nk += 1
+    return keep[:nk]
+
+
 @jit(inline="always")
-def _subbox_ok(stats, loss, prices, primary, limits, bounds, hard_ftff):
+def _subbox_slack(stats, loss, prices, primary, limits, bounds, owner, hard_ftff, cap_slack):
+    """Return max feasible element shortfall D >= 0 across active subboxes (capped at cap_slack), or -1.0."""
     caps, minima, floors = bounds
+    best = -1.0
+    n_j = len(loss)
     for sb in range(len(limits)):
         if stats[3] < floors[sb, 0] or stats[4] < floors[sb, 1]:
             continue
@@ -342,16 +470,83 @@ def _subbox_ok(stats, loss, prices, primary, limits, bounds, hard_ftff):
             need += (max(0, minima[sb, d - 1] - stats[d]) + gain - 1) // gain
         if need > GEM_BUDGET:
             continue
-        excess = (max(0., stats[0]-cap[0]), max(0., stats[1]-cap[1]), max(0., stats[2]-cap[2]),
-                  max(0., stats[3]-cap[3]), max(0., stats[4]-cap[4]))
-        if price_stats(excess, prices[primary], loss[primary]) > limits[sb, primary]:
+        excess = (
+            max(0.0, stats[0] - cap[0]), max(0.0, stats[1] - cap[1]), max(0.0, stats[2] - cap[2]),
+            max(0.0, stats[3] - cap[3]), max(0.0, stats[4] - cap[4]),
+        )
+        s_sb = limits[sb, primary] - price_stats(excess, prices[primary], loss[primary])
+        if s_sb < 0.0 or s_sb <= best:
             continue
-        for j in range(len(loss)):
-            if j != primary and price_stats(excess, prices[j], loss[j]) > limits[sb, j]:
-                break
+        ow = owner[sb]
+        if ow != primary:
+            s_ow = limits[sb, ow] - price_stats(excess, prices[ow], loss[ow])
+            if s_ow < s_sb:
+                s_sb = s_ow
+            if s_sb < 0.0 or s_sb <= best:
+                continue
+        for j in range(n_j):
+            if j != primary and j != ow:
+                s_j = limits[sb, j] - price_stats(excess, prices[j], loss[j])
+                if s_j < s_sb:
+                    s_sb = s_j
+                if s_sb < 0.0 or s_sb <= best:
+                    break
         else:
-            return True
-    return False
+            best = s_sb
+            if best >= cap_slack:
+                return best
+    return best
+
+
+@jit(inline="always")
+def _leaf_eval_window(
+    stats9, used9, caps, prices, lim, primary, is_fg, timing, gate,
+    sub_lim, sub_bounds, sub_owner, chosen, g_mem_off, g_max_delta, has_probe,
+):
+    """Evaluate exact `[d_lo, d_hi]` element shortfall feasibility window for a 5-stat leaf group."""
+    live = not timing.size or _timing_ok(stats9, timing)
+    if not live and not has_probe:
+        return False, False, False, 1.0, -1.0
+    ov = (
+        max(0.0, float(stats9[0] - caps[0])),
+        max(0.0, float(stats9[1] - caps[1])),
+        max(0.0, float(stats9[2] - caps[2])),
+        max(0.0, float(stats9[3] - caps[3])),
+        max(0.0, float(stats9[4] - caps[4])),
+    )
+    penalized = ov[0] > 0.0 or ov[1] > 0.0 or ov[2] > 0.0 or ov[3] > 0.0 or ov[4] > 0.0
+    piece_head = 1.0e18
+    for j in range(len(lim)):
+        val = price_stats(ov, prices[j], used9[j]) if penalized else used9[j]
+        rem = lim[j] - val
+        if rem < piece_head:
+            piece_head = rem
+    if piece_head < 0.0:
+        return False, live, False, 1.0, -1.0
+    is_singleton = True
+    max_d = 0.0
+    for s in range(6):
+        g = chosen[s]
+        if g_mem_off[g + 1] - g_mem_off[g] > 1:
+            is_singleton = False
+        max_d += g_max_delta[g]
+    if gate[0].size:
+        d_lo, d_hi_gate = leaf_delta_bounds(gate, stats9, used9[0], prices[0, 0])
+        if d_lo > d_hi_gate + 1.0e-9 or d_lo > piece_head + 1.0e-9 or d_lo > max_d + 1.0e-9:
+            return False, live, is_singleton, 1.0, -1.0
+        d_hi = min(piece_head, d_hi_gate)
+    else:
+        d_lo = 0.0
+        d_hi = piece_head
+    cap_slack = 0.0 if is_singleton else min(d_hi, max_d)
+    d_sub = _subbox_slack(stats9, used9, prices, primary, sub_lim, sub_bounds, sub_owner, is_fg, cap_slack)
+    if d_sub < 0.0 or d_sub + 1.0e-9 < d_lo:
+        return False, live, is_singleton, 1.0, -1.0
+    if d_sub < d_hi:
+        d_hi = d_sub
+    if d_lo > d_hi + 1.0e-9:
+        return False, live, is_singleton, 1.0, -1.0
+    return True, live, is_singleton, d_lo, d_hi
 
 
 @jit(inline="always")
@@ -362,21 +557,82 @@ def _sorted_minis(a, b, c):
 
 
 @jit(nopython=True, cache=True)
-def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out_genomes, probe_left):
-    """Visit minis once per FG piece, before the six gear slots. Base retains gear-first order."""
-    gear_short, gear_oid, mini_w, mini_top3, suf1, suf2, mini_sig, mini_oid = tables
-    gear_st, mini_st, suf_min, suffix_ff, msuf1, msuf2 = stat_tables
+def _dfs_piece_chunk(groups, tables, stat_tables, piece_ctx, sub_ctx, state, out_genomes, probe_left):
+    """Visit minis once per FG piece, before the six 5-stat gear groups, lazily expanding members at leaves."""
+    g_starts, g_short, g_st, g_mem_off, g_max_delta, mem_oid, mem_delta = groups
+    _gear_short, _gear_oid, mini_w, mini_top3, suf1, suf2, mini_sig, mini_oid = tables
+    _gear_st, mini_st, suf_min, suffix_ff, msuf1, msuf2 = stat_tables
     prices, slacks, caps, pre, primary, is_fg, timing, gate = piece_ctx
-    sub_sl, sub_cp, sub_mn, sub_pmn = sub_ctx
-    cursor, pos, chosen, used, stats = state
+    sub_sl, sub_cp, sub_mn, sub_pmn, sub_owner = sub_ctx
+    cursor, pos, chosen, used, stats, exp_pos, exp_d, exp_oid = state
     depth = cursor[0]
+    exp_depth = cursor[1]
     gear_start, mini_start = (3, 0) if is_fg else (0, 6)
     lim, sub_lim = slacks + 1.0e-7, sub_sl + 1.0e-7
     p_lim = lim[primary]
     n_mini = len(mini_oid)
     ov = np.empty(5, dtype=np.float64)
+    rem_max_d = np.empty(6, dtype=np.float64)
     written = 0
+    has_probe = probe_left.size > 0
+    sub_bounds = (sub_cp, sub_mn, sub_pmn)
     after_minis = suf_min[0] if is_fg else np.zeros(5, dtype=np.int32)
+
+    # Resume a paused multi-member 5-stat leaf expansion before advancing the main DFS.
+    if exp_depth >= 0:
+        leaf_ok, live, _sing, d_lo, d_hi = _leaf_eval_window(
+            stats[9], used[9], caps, prices, lim, primary, is_fg, timing, gate,
+            sub_lim, sub_bounds, sub_owner, chosen, g_mem_off, g_max_delta, has_probe,
+        )
+        if not leaf_ok:
+            exp_depth = -1
+            cursor[1] = -1
+        else:
+            acc = 0.0
+            for s in range(5, -1, -1):
+                rem_max_d[s] = acc
+                acc += g_max_delta[chosen[s]]
+            m0, m1, m2 = _sorted_minis(mini_oid[chosen[6]], mini_oid[chosen[7]], mini_oid[chosen[8]])
+            d_hi_tol = d_hi + 1.0e-9
+            d_lo_tol = d_lo - 1.0e-9
+            while exp_depth >= 0:
+                s = exp_depth
+                m = exp_pos[s]
+                m_end = g_mem_off[chosen[s] + 1]
+                if m >= m_end:
+                    exp_depth -= 1
+                    continue
+                d_next = exp_d[s] + mem_delta[m]
+                if d_next > d_hi_tol:
+                    exp_depth -= 1
+                    continue
+                exp_pos[s] = m + 1
+                if d_next + rem_max_d[s] < d_lo_tol:
+                    continue
+                exp_oid[s] = mem_oid[m]
+                if s < 5:
+                    exp_d[s + 1] = d_next
+                    exp_pos[s + 1] = g_mem_off[chosen[s + 1]]
+                    exp_depth = s + 1
+                    continue
+                if has_probe:
+                    if probe_left[0] == 0:
+                        exp_pos[5] = m
+                        cursor[0], cursor[1] = depth, 5
+                        return written, False
+                    probe_left[0] -= 1
+                    if not live:
+                        continue
+                if written >= len(out_genomes):
+                    exp_pos[5] = m
+                    cursor[0], cursor[1] = depth, 5
+                    return written, False
+                for k in range(6):
+                    out_genomes[written, k] = exp_oid[k]
+                out_genomes[written, 6], out_genomes[written, 7], out_genomes[written, 8] = m0, m1, m2
+                written += 1
+            cursor[1] = -1
+
     while depth >= 0:
         at, nd = pos[depth], depth + 1
         slot, pick = depth - gear_start, depth - mini_start
@@ -400,22 +656,28 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
             item = mini_st[at]
             remaining = msuf2[at + 1] if pick == 0 else msuf1[at + 1] if pick == 1 else after_minis
         else:
-            if at >= starts[slot + 1] or used[depth, primary] + gear_short[at, primary] > p_lim:
+            if at >= g_starts[slot + 1] or used[depth, primary] + g_short[at, primary] > p_lim:
                 depth -= 1
                 continue
             pos[depth] = at + 1
-            chosen[slot] = gear_oid[at]
-            item, remaining = gear_st[at], suf_min[slot + 1]
+            chosen[slot] = at
+            item, remaining = g_st[at], suf_min[slot + 1]
 
         for d in range(5):
             stats[nd, d] = stats[depth, d] + item[d]
-        if gate[0].size and nd >= 3:
-            loss = (
-                mini_top3[0] - mini_w[i0, 0] - mini_w[i1, 0] - mini_w[i2, 0]
-                if is_mini else used[depth, 0] + gear_short[at, 0]
-            )
-            if not possible(gate, nd - 3, stats[nd], loss, prices[0, 0]):
-                continue
+        if gate[0].size:
+            if nd < 3:
+                if gate[7].size:
+                    loss_m = (mini_top3[0] - mini_w[i0, 0]) if nd == 1 else (mini_top3[0] - mini_w[i0, 0] - mini_w[i1, 0])
+                    if not mini_possible(gate, nd - 1, stats[nd], loss_m):
+                        continue
+            elif nd < 9:
+                loss = (
+                    mini_top3[0] - mini_w[i0, 0] - mini_w[i1, 0] - mini_w[i2, 0]
+                    if is_mini else used[depth, 0] + g_short[at, 0]
+                )
+                if not possible(gate, nd - 3, stats[nd], loss, prices[0, 0]):
+                    continue
         ok, penalized = True, False
         for d in range(5):
             excess = stats[nd, d] + remaining[d] - caps[d]
@@ -443,7 +705,7 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
                     loss = loss - mini_w[i1, j] - mini_w[i2, j]
                 value = used[mini_start, j] + loss
             else:
-                value = used[depth, j] + gear_short[at, j]
+                value = used[depth, j] + g_short[at, j]
             if (value + price_stats(ov, prices[j]) if penalized else value) > lim[j]:
                 ok = False
                 break
@@ -452,32 +714,83 @@ def _dfs_piece_chunk(starts, tables, stat_tables, piece_ctx, sub_ctx, state, out
             continue
         if nd < 9:
             if gear_start <= nd < gear_start + 6:
-                pos[nd] = starts[nd - gear_start]
+                pos[nd] = g_starts[nd - gear_start]
             else:
                 pos[nd] = 0 if nd == mini_start else at + 1
             depth = nd
             continue
-        live = not timing.size or _timing_ok(stats[9], timing)
-        if not live and not probe_left.size:
-            continue
-        if not _subbox_ok(stats[9], used[9], prices, primary, sub_lim, (sub_cp, sub_mn, sub_pmn), is_fg):
-            continue
-        # Charge a probe for each raw candidate. A selective filter must not turn a probe into a full search.
-        if probe_left.size:
-            if probe_left[0] == 0:
-                return written, False
-            probe_left[0] -= 1
-            if not live:
-                continue
-        if written >= len(out_genomes):
-            cursor[0], pos[depth] = depth, at
-            return written, False
-        out_genomes[written, :6] = chosen[:6]
-        out_genomes[written, 6], out_genomes[written, 7], out_genomes[written, 8] = _sorted_minis(
-            mini_oid[chosen[6]], mini_oid[chosen[7]], mini_oid[chosen[8]]
+
+        leaf_ok, live, is_singleton, d_lo, d_hi = _leaf_eval_window(
+            stats[9], used[9], caps, prices, lim, primary, is_fg, timing, gate,
+            sub_lim, sub_bounds, sub_owner, chosen, g_mem_off, g_max_delta, has_probe,
         )
-        written += 1
-    cursor[0] = -1
+        if not leaf_ok:
+            continue
+        m0, m1, m2 = _sorted_minis(mini_oid[chosen[6]], mini_oid[chosen[7]], mini_oid[chosen[8]])
+        if is_singleton:
+            # Charge a probe for each raw candidate. A selective filter must not turn a probe into a full search.
+            if has_probe:
+                if probe_left[0] == 0:
+                    cursor[0], cursor[1], pos[depth] = depth, -1, at
+                    return written, False
+                probe_left[0] -= 1
+                if not live:
+                    continue
+            if written >= len(out_genomes):
+                cursor[0], cursor[1], pos[depth] = depth, -1, at
+                return written, False
+            for k in range(6):
+                out_genomes[written, k] = mem_oid[g_mem_off[chosen[k]]]
+            out_genomes[written, 6], out_genomes[written, 7], out_genomes[written, 8] = m0, m1, m2
+            written += 1
+            continue
+
+        acc = 0.0
+        for s in range(5, -1, -1):
+            rem_max_d[s] = acc
+            acc += g_max_delta[chosen[s]]
+        exp_depth = 0
+        exp_pos[0] = g_mem_off[chosen[0]]
+        exp_d[0] = 0.0
+        d_hi_tol = d_hi + 1.0e-9
+        d_lo_tol = d_lo - 1.0e-9
+        while exp_depth >= 0:
+            s = exp_depth
+            m = exp_pos[s]
+            m_end = g_mem_off[chosen[s] + 1]
+            if m >= m_end:
+                exp_depth -= 1
+                continue
+            d_next = exp_d[s] + mem_delta[m]
+            if d_next > d_hi_tol:
+                exp_depth -= 1
+                continue
+            exp_pos[s] = m + 1
+            if d_next + rem_max_d[s] < d_lo_tol:
+                continue
+            exp_oid[s] = mem_oid[m]
+            if s < 5:
+                exp_d[s + 1] = d_next
+                exp_pos[s + 1] = g_mem_off[chosen[s + 1]]
+                exp_depth = s + 1
+                continue
+            if has_probe:
+                if probe_left[0] == 0:
+                    exp_pos[5] = m
+                    cursor[0], cursor[1] = depth, 5
+                    return written, False
+                probe_left[0] -= 1
+                if not live:
+                    continue
+            if written >= len(out_genomes):
+                exp_pos[5] = m
+                cursor[0], cursor[1] = depth, 5
+                return written, False
+            for k in range(6):
+                out_genomes[written, k] = exp_oid[k]
+            out_genomes[written, 6], out_genomes[written, 7], out_genomes[written, 8] = m0, m1, m2
+            written += 1
+    cursor[0], cursor[1] = -1, -1
     return written, True
 
 
@@ -499,24 +812,34 @@ def _walk_pieces(
     spare = None
     slack_drop = 0.0
     order = list(range(len(v_sl)))
+    merged_primary = -1
     if gate[0].size:
-        # The projection bounds the whole region. Walk its outer envelope once,
-        # then require every price and stat constraint of one original subbox.
         live = np.flatnonzero(np.diag(v_sl) > -1e17)
         if not live.size:
             return buf[:0], True
-        bins = live[:, None] * _SUB_BINS + np.arange(_SUB_BINS)
-        active = bins[b_sl[bins, live[:, None]] > -1e17]
-        v_sl = v_sl[live].max(axis=0, keepdims=True)
-        v_cp = v_cp[live].max(axis=0, keepdims=True)
-        v_pmn = v_pmn[live].min(axis=0, keepdims=True)
-        order = [0]
+        diag_max = float(np.diag(v_sl)[live].max())
+        merged_sl = v_sl[live].max(axis=0)
+        # Merge pieces into one outer-envelope walk only when at least one dual vertex stays
+        # tight across the union (keeping primary=0 aligned with the projection gate).
+        if len(live) == 1 or float(merged_sl.min()) <= max(diag_max * 1.5, diag_max + 20.0):
+            bins = live[:, None] * _SUB_BINS + np.arange(_SUB_BINS)
+            active = bins[b_sl[bins, live[:, None]] > -1e17]
+            v_sl = merged_sl[None, :]
+            v_cp = v_cp[live].max(axis=0, keepdims=True)
+            v_pmn = v_pmn[live].min(axis=0, keepdims=True)
+            order = [0]
+            merged_primary = 0
+        else:
+            order = live.tolist()
+            if is_fg and on_chunk is not None:
+                order.append(order.pop(int(np.argmax(np.diag(v_sl)[live]))))
     elif is_fg and on_chunk is not None:
         order.append(order.pop(int(np.argmax(np.diag(v_sl)))))
     bounds = None
     pos_prices = np.ascontiguousarray(np.maximum(tot_prices, 0.0), dtype=np.float64)
     for m in order:
-        if not gate[0].size:
+        primary = merged_primary if merged_primary >= 0 else m
+        if merged_primary < 0:
             if v_sl[m, m] - slack_drop <= -1e17:
                 continue
             start = m * _SUB_BINS
@@ -526,24 +849,34 @@ def _walk_pieces(
         if bounds is None:
             bounds = _piece_bounds(items6, starts, tot_prices)
         m_sl = v_sl[m] - slack_drop
-        prepared = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, m, m_sl, (v_pmn[m, 0], is_fg))
+        prepared = _prep_piece_tables(items6, starts, orig_ids, mini_sig, bounds, primary, m_sl, (v_pmn[m, 0], is_fg))
         if prepared is None:
             continue
         compact, tables, stat_tables = prepared
+        groups = _group_gear_slots(compact, tables.gear_short, tables.gear_oid, stat_tables.gear_st, primary)
+        raw_bsl = b_sl[active] - slack_drop
+        raw_cp, raw_mn, raw_pmn = b_cp[active], b_mn[active], b_pmn[active]
+        raw_owner = np.asarray(active, dtype=np.int64) // _SUB_BINS
+        keep_sb = _prune_subboxes(raw_bsl, raw_cp, raw_mn, raw_pmn, raw_owner, primary)
+        m_bsl = np.ascontiguousarray(raw_bsl[keep_sb])
+        sub_cp = np.ascontiguousarray(raw_cp[keep_sb])
+        sub_mn = np.ascontiguousarray(raw_mn[keep_sb])
+        sub_pmn = np.ascontiguousarray(raw_pmn[keep_sb])
+        sub_owner = np.ascontiguousarray(raw_owner[keep_sb])
+
         stats = np.zeros((10, 5), np.int32)
         stats[0] = fixed6[:5]
         state = DfsState(
-            np.zeros(1, np.int64), np.zeros(9, np.int64), np.zeros(9, np.int64),
+            np.array([0, -1], np.int64), np.zeros(9, np.int64), np.zeros(9, np.int64),
             np.zeros((10, len(tot_prices))), stats,
+            np.zeros(6, np.int64), np.zeros(7, np.float64), np.zeros(6, np.int32),
         )
-        m_bsl = b_sl[active] - slack_drop
-        sub_cp, sub_mn, sub_pmn = b_cp[active], b_mn[active], b_pmn[active]
 
         def advance(out, slacks, sub_slacks):
             return _dfs_piece_chunk(
-                compact, tables, stat_tables,
-                PieceContext(pos_prices, slacks, v_cp[m], v_pmn[m], m, is_fg, timing, gate),
-                SubboxContext(sub_slacks, sub_cp, sub_mn, sub_pmn), state, out, probe_left,
+                groups, tables, stat_tables,
+                PieceContext(pos_prices, slacks, v_cp[m], v_pmn[m], primary, is_fg, timing, gate),
+                SubboxContext(sub_slacks, sub_cp, sub_mn, sub_pmn, sub_owner), state, out, probe_left,
             )
 
         pending = None

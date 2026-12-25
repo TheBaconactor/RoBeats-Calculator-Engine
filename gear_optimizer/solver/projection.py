@@ -100,9 +100,14 @@ class ProjectionGate(NamedTuple):
     spans: np.ndarray
     points: np.ndarray
     intercept: float
+    fm_price: float = 0.0
+    clamp_fm: bool = False
+    mini_limits: np.ndarray = np.empty((0, 0, 0, 0), dtype=np.float64)
 
 
-EMPTY = ProjectionGate(np.empty((0,) * 4), np.empty((0,) * 6), np.empty((0,) * 6), np.empty(0), 0.0)
+EMPTY = ProjectionGate(
+    np.empty((0,) * 4), np.empty((0,) * 6), np.empty((0,) * 6), np.empty(0), 0.0, 0.0, False, np.empty((0,) * 4),
+)
 
 
 @jit()
@@ -144,7 +149,11 @@ def _clip(lo, hi, phi, beta, delta, penalty):
 
 @jit()
 def inverse(shapes, cells, base, curves, rule, price, min_s):
-    """Intersect score inequalities in Perfect power. Union the surviving ranges over destinations."""
+    """Intersect score inequalities in Perfect power. Union the surviving ranges over destinations.
+
+    Supports interior destinations (0 <= x, y, t, f < MAX_STAT) and FM-clamped destinations (y == MAX_STAT)
+    when x, t, f < MAX_STAT and pre-gem stats are nonnegative.
+    """
     eff, great = shapes
     cm, fm = curves
     floor, margin, cost, ceiling = rule
@@ -157,7 +166,8 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                 spend = x * price[1] + y * price[2] + t * price[3] + f * price[4]
                 power = min(power, spend + floor / _shape_value(eff[u], cm[x], fm[y]))
     table = _options(cells, base, curves, price, (power, ceiling), min_y, min_t, min_f)
-    spans = np.full((L, 3, 3, 6, 4, 2), 1e18)
+    # Axis 3: 0..2 = (y <= cy, ry=0..2), 3..5 = (cy < y < MAX_STAT, ry=0..2), 6 = (pre-gem y >= MAX_STAT).
+    spans = np.full((L, 3, 3, 7, 4, 2), 1e18)
     spans[..., 1] = -1e18
     escape = np.empty(2)
     # Hoist all O(L) need-interval writes out of the inner (x, y) loop into O(1) per-(c, ry) accumulators.
@@ -170,6 +180,7 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
         rt, rf = t % 3, f % 3
         c_lo = min_cm
         c_hi = x1
+        y_int_hi = min(y1, MAX_STAT - 1)
         for c in range(c_lo, c_hi + 1):
             for ry in range(3):
                 ff_hi[c, ry] = 1e18
@@ -180,11 +191,16 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                 ft_acc[c, ry, 3] = 1e18
             for y in range(y0, y1 + 1):
                 fm_hi[c, y] = 1e18
+            # If y == MAX_STAT is active, pre-gem FM in [0..MAX_STAT-1] of any residue can clamp to MAX_STAT.
+            if y1 >= MAX_STAT:
+                fm_hi[c, MAX_STAT - 3] = 1e18
+                fm_hi[c, MAX_STAT - 2] = 1e18
+                fm_hi[c, MAX_STAT - 1] = 1e18
+                fm_hi[c, MAX_STAT] = 1e18
         # Both timing coordinates must reach the same cell, even if no Base witness fits.
         threshold_tf = 1e18
         for x in range(x0, x1 + 1):
             for y in range(y0, y1 + 1):
-                ry = y % 3
                 phi = _shape_value(eff[u], cm[x], fm[y]) * 1.00002
                 penalty = _shape_value(great[u], cm[x], fm[y]) * cost * 0.99998
                 spend = x * price[1] + y * price[2] + t * price[3] + f * price[4]
@@ -199,7 +215,8 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                     cmc = cm[c]
                     bs_f = (bs[0] * cmc + bs[2]) * 0.99998
                     bs_n = (bs[1] * cmc + bs[3]) * 0.99998
-                    for j in range(min(k, (MAX_STAT - 1 - y) // 3) + 1):
+                    j_max = min(k, (MAX_STAT - 1 - y) // 3) if y < MAX_STAT else 0
+                    for j in range(j_max + 1):
                         beta = bs_f * fm[y + 3 * j] + bs_n
                         lo, hi = _clip(lo, hi, phi, beta, 2 * k * price[1] - 3 * j * price[2], penalty - margin)
                         if hi < lo:
@@ -208,38 +225,172 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                         break
                     s_lo = spend + lo
                     threshold_tf = min(threshold_tf, s_lo)
-                    witness = table[c, rt, rf, ry]
-                    cy = y
-                    for i in range(2):
-                        yy, _, _, beta, _ = witness[i]
-                        if beta > 0 and int(yy) < cy:
-                            cy = int(yy)
-                    if s_lo < ff_hi[c, ry]:
-                        ff_hi[c, ry] = s_lo
-                    escape[0] = escape[1] = 1e18
-                    # All matching starts up to cy share one proof. Above it, targeting
-                    # y itself works for the entire remaining residue class.
-                    for raised in range(1 + (y > cy)):
-                        pre = y if raised else cy
-                        window = spans[c, rt, rf, ry + 3 * raised]
+                    if y < MAX_STAT:
+                        ry = y % 3
+                        witness = table[c, rt, rf, ry]
+                        cy = y
+                        for i in range(2):
+                            yy, _, _, beta, _ = witness[i]
+                            if beta > 0 and int(yy) < cy:
+                                cy = int(yy)
+                        if s_lo < ff_hi[c, ry]:
+                            ff_hi[c, ry] = s_lo
+                        escape[0] = escape[1] = 1e18
+                        # All matching starts up to cy share one proof. Above it, targeting
+                        # y itself works for the entire remaining residue class.
+                        for raised in range(1 + (y > cy)):
+                            pre = y if raised else cy
+                            window = spans[c, rt, rf, ry + 3 * raised]
+                            window[0, 0] = min(window[0, 0], s_lo)
+                            window[0, 1] = max(window[0, 1], spend + hi)
+                            low, high = lo, hi
+                            for i in range(2):
+                                yy, tt, ff, beta, bc = witness[i]
+                                lower, upper = lo, hi
+                                if beta > 0 and yy >= pre:
+                                    lower, upper = _clip(lo, hi, phi, beta, spend - bc, penalty - margin)
+                                if (
+                                    beta > 0
+                                    and yy != pre
+                                    and max(0, pre - min_y) + max(0, int(tt) - min_t) + max(0, int(ff) - min_f)
+                                    <= 3 * GEM_BUDGET
+                                ):
+                                    alt = _shape_value(base[int(tt), int(ff)], cmc, fm[pre]) * 0.99998
+                                    lower, upper = _clip(
+                                        lower, upper, phi, alt, spend - bc + (yy - pre) * price[2], penalty - margin
+                                    )
+                                if lower <= upper:
+                                    escape[i] = min(escape[i], lower)
+                                    window[i + 1, 0] = min(window[i + 1, 0], spend + lower)
+                                    window[i + 1, 1] = max(window[i + 1, 1], spend + upper)
+                                low, high = max(low, lower), min(high, upper)
+                            if low <= high:
+                                s_low = spend + low
+                                window[3, 0] = min(window[3, 0], s_low)
+                                window[3, 1] = max(window[3, 1], spend + high)
+                                if raised:
+                                    if s_low < fm_hi[c, y]:
+                                        fm_hi[c, y] = s_low
+                                elif s_low < ff_lo[c, ry]:
+                                    ff_lo[c, ry] = s_low
+                        # Accumulate the four witness-mask cases for FT escape in O(1).
+                        v0 = s_lo
+                        v1 = spend + max(lo, escape[0])
+                        v2 = spend + max(lo, escape[1])
+                        v3 = spend + max(lo, max(escape[0], escape[1]))
+                        if v0 < ft_acc[c, ry, 0]:
+                            ft_acc[c, ry, 0] = v0
+                        if v1 < ft_acc[c, ry, 1]:
+                            ft_acc[c, ry, 1] = v1
+                        if v2 < ft_acc[c, ry, 2]:
+                            ft_acc[c, ry, 2] = v2
+                        if v3 < ft_acc[c, ry, 3]:
+                            ft_acc[c, ry, 3] = v3
+                    else:
+                        # y == MAX_STAT (clamped FM): every pre-gem FM residue ry in 0..2 can clamp to 160
+                        # with exact gem overshoot ey = (ry - MAX_STAT) % 3, plus pre-gem FM >= MAX_STAT (col 6).
+                        for ry in range(3):
+                            ey = (ry - MAX_STAT) % 3
+                            spend_ry = spend + ey * price[2]
+                            hi_ry = ceiling - spend_ry + 0.1
+                            if hi_ry < lo:
+                                continue
+                            y_top = MAX_STAT - 3 + ey  # 157, 158, or 159 (largest pre-gem < 160 with residue ry)
+                            witness = table[c, rt, rf, ry]
+                            cy = y_top
+                            for i in range(2):
+                                yy, _, _, beta, _ = witness[i]
+                                if beta > 0 and int(yy) < cy:
+                                    cy = int(yy)
+                            s_lo_ry = spend_ry + lo
+                            if s_lo_ry < ff_hi[c, ry]:
+                                ff_hi[c, ry] = s_lo_ry
+                            escape[0] = escape[1] = 1e18
+                            # raised == 0: pre-gem FM <= cy (Base witnesses at yy <= 159 don't clamp)
+                            # raised == 1: cy < pre-gem FM <= y_top (Base keeps same g_fm to clamp at 160)
+                            for raised in range(1 + (y_top > cy)):
+                                window = spans[c, rt, rf, ry + 3 * raised]
+                                window[0, 0] = min(window[0, 0], s_lo_ry)
+                                window[0, 1] = max(window[0, 1], spend_ry + hi_ry)
+                                low, high = lo, hi_ry
+                                for i in range(2):
+                                    yy, tt, ff, beta, bc = witness[i]
+                                    lower, upper = lo, hi_ry
+                                    if raised == 0:
+                                        if beta > 0 and yy >= cy:
+                                            lower, upper = _clip(lo, hi_ry, phi, beta, spend_ry - bc, penalty - margin)
+                                        if (
+                                            beta > 0
+                                            and yy != cy
+                                            and max(0, cy - min_y) + max(0, int(tt) - min_t) + max(0, int(ff) - min_f)
+                                            <= 3 * GEM_BUDGET
+                                        ):
+                                            alt = _shape_value(base[int(tt), int(ff)], cmc, fm[cy]) * 0.99998
+                                            lower, upper = _clip(
+                                                lower, upper, phi, alt, spend_ry - bc + (yy - cy) * price[2], penalty - margin
+                                            )
+                                    else:
+                                        if beta > 0 and yy >= y_top:
+                                            lower, upper = _clip(lo, hi_ry, phi, beta, spend_ry - bc, penalty - margin)
+                                        # Base at (c, MAX_STAT, tt, ff) uses the same g_fm as FG (for s_y >= cy + 3).
+                                        min_sy = max(min_y, cy + 3)
+                                        if (
+                                            beta > 0
+                                            and max(0, MAX_STAT + ey - min_sy) + max(0, int(tt) - min_t) + max(0, int(ff) - min_f)
+                                            <= 3 * GEM_BUDGET
+                                        ):
+                                            alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * 0.99998
+                                            delta160 = (
+                                                (x - c) * price[1] + (t - tt) * price[3] + (f - ff) * price[4]
+                                            )
+                                            lower, upper = _clip(
+                                                lower, upper, phi, alt160, delta160, penalty - margin
+                                            )
+                                    if lower <= upper:
+                                        escape[i] = min(escape[i], lower)
+                                        window[i + 1, 0] = min(window[i + 1, 0], spend_ry + lower)
+                                        window[i + 1, 1] = max(window[i + 1, 1], spend_ry + upper)
+                                    low, high = max(low, lower), min(high, upper)
+                                if low <= high:
+                                    s_low_ry = spend_ry + low
+                                    window[3, 0] = min(window[3, 0], s_low_ry)
+                                    window[3, 1] = max(window[3, 1], spend_ry + high)
+                                    if raised:
+                                        if s_low_ry < fm_hi[c, y_top]:
+                                            fm_hi[c, y_top] = s_low_ry
+                                    elif s_low_ry < ff_lo[c, ry]:
+                                        ff_lo[c, ry] = s_low_ry
+                            v0 = s_lo_ry
+                            v1 = spend_ry + max(lo, escape[0])
+                            v2 = spend_ry + max(lo, escape[1])
+                            v3 = spend_ry + max(lo, max(escape[0], escape[1]))
+                            if v0 < ft_acc[c, ry, 0]:
+                                ft_acc[c, ry, 0] = v0
+                            if v1 < ft_acc[c, ry, 1]:
+                                ft_acc[c, ry, 1] = v1
+                            if v2 < ft_acc[c, ry, 2]:
+                                ft_acc[c, ry, 2] = v2
+                            if v3 < ft_acc[c, ry, 3]:
+                                ft_acc[c, ry, 3] = v3
+
+                        # Pre-gem FM >= MAX_STAT (g_fm == 0 in both FG and Base; col 6 uses ry_ref = MAX_STAT % 3 = 1).
+                        ry_ref = MAX_STAT % 3
+                        witness = table[c, rt, rf, ry_ref]
+                        window = spans[c, rt, rf, 6]
                         window[0, 0] = min(window[0, 0], s_lo)
                         window[0, 1] = max(window[0, 1], spend + hi)
                         low, high = lo, hi
+                        escape[0] = escape[1] = 1e18
                         for i in range(2):
-                            yy, tt, ff, beta, bc = witness[i]
+                            _, tt, ff, beta, _ = witness[i]
                             lower, upper = lo, hi
-                            if beta > 0 and yy >= pre:
-                                lower, upper = _clip(lo, hi, phi, beta, spend - bc, penalty - margin)
                             if (
                                 beta > 0
-                                and yy != pre
-                                and max(0, pre - min_y) + max(0, int(tt) - min_t) + max(0, int(ff) - min_f)
-                                <= 3 * GEM_BUDGET
+                                and max(0, int(tt) - min_t) + max(0, int(ff) - min_f) <= 3 * GEM_BUDGET
                             ):
-                                alt = _shape_value(base[int(tt), int(ff)], cmc, fm[pre]) * 0.99998
-                                lower, upper = _clip(
-                                    lower, upper, phi, alt, spend - bc + (yy - pre) * price[2], penalty - margin
-                                )
+                                alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * 0.99998
+                                delta160 = (x - c) * price[1] + (t - tt) * price[3] + (f - ff) * price[4]
+                                lower, upper = _clip(lo, hi, phi, alt160, delta160, penalty - margin)
                             if lower <= upper:
                                 escape[i] = min(escape[i], lower)
                                 window[i + 1, 0] = min(window[i + 1, 0], spend + lower)
@@ -249,26 +400,27 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                             s_low = spend + low
                             window[3, 0] = min(window[3, 0], s_low)
                             window[3, 1] = max(window[3, 1], spend + high)
-                            if raised:
-                                if s_low < fm_hi[c, y]:
-                                    fm_hi[c, y] = s_low
-                            elif s_low < ff_lo[c, ry]:
-                                ff_lo[c, ry] = s_low
-                    # Accumulate the four witness-mask cases for FT escape in O(1).
-                    v0 = s_lo
-                    v1 = spend + max(lo, escape[0])
-                    v2 = spend + max(lo, escape[1])
-                    v3 = spend + max(lo, max(escape[0], escape[1]))
-                    if v0 < ft_acc[c, ry, 0]:
-                        ft_acc[c, ry, 0] = v0
-                    if v1 < ft_acc[c, ry, 1]:
-                        ft_acc[c, ry, 1] = v1
-                    if v2 < ft_acc[c, ry, 2]:
-                        ft_acc[c, ry, 2] = v2
-                    if v3 < ft_acc[c, ry, 3]:
-                        ft_acc[c, ry, 3] = v3
+                            if s_low < fm_hi[c, MAX_STAT]:
+                                fm_hi[c, MAX_STAT] = s_low
+                        # Fold pre-gem FM >= MAX_STAT FT/FF escape thresholds into ry_ref (ey=0 -> spend).
+                        if s_lo < ff_hi[c, ry_ref]:
+                            ff_hi[c, ry_ref] = s_lo
+                        v0 = s_lo
+                        v1 = spend + max(lo, escape[0])
+                        v2 = spend + max(lo, escape[1])
+                        v3 = spend + max(lo, max(escape[0], escape[1]))
+                        if v0 < ft_acc[c, ry_ref, 0]:
+                            ft_acc[c, ry_ref, 0] = v0
+                        if v1 < ft_acc[c, ry_ref, 1]:
+                            ft_acc[c, ry_ref, 1] = v1
+                        if v2 < ft_acc[c, ry_ref, 2]:
+                            ft_acc[c, ry_ref, 2] = v2
+                        if v3 < ft_acc[c, ry_ref, 3]:
+                            ft_acc[c, ry_ref, 3] = v3
         # Flush hoisted interval minima once per (c, ry) in O(L^2) total per surface.
         for c in range(c_lo, c_hi + 1):
+            if y1 >= MAX_STAT and fm_hi[c, MAX_STAT] < need[0, c, MAX_STAT]:
+                need[0, c, MAX_STAT] = fm_hi[c, MAX_STAT]
             for ry in range(3):
                 witness = table[c, rt, rf, ry]
                 ct, cf, wy = t, f, MAX_STAT
@@ -289,14 +441,16 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                         if vl < need[2, c, pre]:
                             need[2, c, pre] = vl
                 # Suffix minimum along stride-3 FM coordinates above wy.
-                y_last = y1 - ((y1 - ry) % 3)
-                if y_last >= y0 and y_last > wy:
-                    cur = 1e18
-                    for stat in range(y_last, wy, -3):
-                        if stat >= y0 and fm_hi[c, stat] < cur:
-                            cur = fm_hi[c, stat]
-                        if cur < need[0, c, stat]:
-                            need[0, c, stat] = cur
+                y_scan_hi = (MAX_STAT - 3 + ((ry - MAX_STAT) % 3)) if y1 >= MAX_STAT else y_int_hi
+                y_last = y_scan_hi - ((y_scan_hi - ry) % 3)
+                if y_last >= y0 or y1 >= MAX_STAT:
+                    if y_last > wy:
+                        cur = 1e18
+                        for stat in range(y_last, wy, -3):
+                            if (stat >= y0 or stat >= MAX_STAT - 3) and fm_hi[c, stat] < cur:
+                                cur = fm_hi[c, stat]
+                            if cur < need[0, c, stat]:
+                                need[0, c, stat] = cur
                 # Flush FT escape across (max(mint - 1, ct), t].
                 if ft_acc[c, ry, 0] < 1e18:
                     t0, t1 = witness[0, 1], witness[1, 1]
@@ -312,33 +466,83 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
 
 
 @jit(inline="always")
-def possible(gate, depth, stats, loss, pp_price):
-    limits, options, spans, points, intercept = gate
+def leaf_delta_bounds(gate, stats, loss, pp_price):
+    """Return exact `(d_lo, d_hi)` element-shortfall window for a 5-stat leaf group (or `(1.0, -1.0)` if infeasible)."""
+    limits, options, spans, points, intercept, fm_price, clamp_fm, _mini = gate
     pp, c, y, t, f = stats
-    if max(c, y, t, f) > MAX_STAT:
+    if c > MAX_STAT or t > MAX_STAT or f > MAX_STAT or (not clamp_fm and y > MAX_STAT):
+        return 1.0, -1.0
+    y_idx = min(MAX_STAT, y)
+    lim_cap = min(
+        limits[3, 6, t, f],
+        max(limits[0, 6, c, y_idx], limits[1, 6, c, t], limits[2, 6, c, f]),
+    )
+    d_hi_lim = lim_cap + 1e-6 - loss
+    if d_hi_lim < 0.0:
+        return 1.0, -1.0
+    mask = 0
+    if y >= MAX_STAT:
+        ry_opt = MAX_STAT % 3
+        col = 6
+        for j in range(2):
+            _, t0, f0, be, _ = options[c, t % 3, f % 3, ry_opt, j]
+            if be > 0 and t <= t0 and f <= f0:
+                mask += 1 << j
+        power = intercept - loss + points[min(MAX_STAT, pp)] - pp_price * pp - fm_price * (y - MAX_STAT)
+    else:
+        ry = y % 3
+        col = ry
+        for j in range(2):
+            y0, t0, f0, be, _ = options[c, t % 3, f % 3, ry, j]
+            if be > 0 and y > y0:
+                col = ry + 3
+            if be > 0 and t <= t0 and f <= f0:
+                mask += 1 << j
+        power = intercept - loss + points[min(MAX_STAT, pp)] - pp_price * pp
+    lower, upper = spans[c, t % 3, f % 3, col, mask]
+    if lower > upper + 2e-5:
+        return 1.0, -1.0
+    d_lo = max(0.0, power - (upper + 1e-5))
+    d_hi = min(d_hi_lim, power - (lower - 1e-5))
+    return d_lo, d_hi
+
+
+@jit(inline="always")
+def mini_possible(gate, depth_idx, stats, loss_m):
+    """Sound projection check at FG mini depths (`depth_idx = 0` after 1 mini, `depth_idx = 1` after 2 minis)."""
+    _limits, _options, _spans, _points, _intercept, _fm_price, clamp_fm, mini_limits = gate
+    _pp, c, y, t, f = stats
+    if c > MAX_STAT or t > MAX_STAT or f > MAX_STAT or (not clamp_fm and y > MAX_STAT):
         return False
+    y_idx = min(MAX_STAT, y)
+    if loss_m > mini_limits[3, depth_idx, t, f] + 1e-6:
+        return False
+    return loss_m <= max(
+        mini_limits[0, depth_idx, c, y_idx],
+        mini_limits[1, depth_idx, c, t],
+        mini_limits[2, depth_idx, c, f],
+    ) + 1e-6
+
+
+@jit(inline="always")
+def possible(gate, depth, stats, loss, pp_price):
+    limits, _options, _spans, _points, _intercept, _fm_price, clamp_fm, _mini = gate
+    _pp, c, y, t, f = stats
+    if c > MAX_STAT or t > MAX_STAT or f > MAX_STAT or (not clamp_fm and y > MAX_STAT):
+        return False
+    y_idx = min(MAX_STAT, y)
     if loss > limits[3, depth, t, f] + 1e-6:
         return False
-    if loss > max(limits[0, depth, c, y], limits[1, depth, c, t], limits[2, depth, c, f]) + 1e-6:
+    if loss > max(limits[0, depth, c, y_idx], limits[1, depth, c, t], limits[2, depth, c, f]) + 1e-6:
         return False
     if depth < 6:
         return True
-    mask = 0
-    col = y % 3
-    for j in range(2):
-        y0, t0, f0, be, _ = options[c, t % 3, f % 3, y % 3, j]
-        if be > 0 and y > y0:
-            col = y % 3 + 3
-        if be > 0 and t <= t0 and f <= f0:
-            mask += 1 << j
-    # Undo the linear relaxation on PP once the actual loadout is known.
-    power = intercept - loss + points[min(MAX_STAT, pp)] - pp_price * pp
-    lower, upper = spans[c, t % 3, f % 3, col, mask]
-    return lower - 1e-5 <= power <= upper + 1e-5
+    d_lo, d_hi = leaf_delta_bounds(gate, stats, loss, pp_price)
+    return d_lo <= 0.0 <= d_hi
 
 
 @jit()
-def propagate(need, items, starts, w, top):
+def propagate(need, items, starts, w, top, clamp_fm=False):
     """Write each pair's suffix limits directly into its contiguous block of the final table."""
     limits = np.full((len(_PAIRS), 7, L, L), -1e18)
     for a, (first, second) in enumerate(_PAIRS):
@@ -347,7 +551,9 @@ def propagate(need, items, starts, w, top):
         live_c, live_q = np.nonzero(need[a] < 1e18)
         if not len(live_c):
             continue
-        nc, nq = live_c.max() + 1, live_q.max() + 1
+        clamp_q = clamp_fm and a == 0
+        nc = live_c.max() + 1
+        nq = L if clamp_q else live_q.max() + 1
         for s in range(5, -1, -1):
             # Equivalent moves share a successor. Keep the smallest loss in this relaxation only.
             moves = {}
@@ -358,14 +564,93 @@ def propagate(need, items, starts, w, top):
             best = w[starts[s] : starts[s + 1]].max()
             for (x, y), value in moves.items():
                 loss = best - value
-                for c in range(nc - x):
-                    for q in range(nq - y):
-                        dp[s, c, q] = max(dp[s, c, q], dp[s + 1, c + x, q + y] - loss)
+                if clamp_q:
+                    for c in range(nc - x):
+                        for q in range(L):
+                            qn = q + y
+                            if qn > MAX_STAT:
+                                qn = MAX_STAT
+                            val = dp[s + 1, c + x, qn] - loss
+                            if val > dp[s, c, q]:
+                                dp[s, c, q] = val
+                else:
+                    for c in range(nc - x):
+                        for q in range(nq - y):
+                            dp[s, c, q] = max(dp[s, c, q], dp[s + 1, c + x, q + y] - loss)
     return limits
 
 
+@jit()
+def propagate_minis(limits, items, starts, w, clamp_fm=False):
+    """Propagate depth-0 gear limits back through 1 and 2 remaining distinct minis for FG depths 1 and 2."""
+    mini_limits = np.full((len(_PAIRS), 2, L, L), -1e18)
+    m0, m1 = starts[6], starts[7]
+    for a, (first, second) in enumerate(_PAIRS):
+        base_dp = limits[a, 0]
+        live_c, live_q = np.nonzero(base_dp > -1e17)
+        if not len(live_c):
+            continue
+        clamp_q = clamp_fm and a == 0
+        nc = live_c.max() + 1
+        nq = L if clamp_q else live_q.max() + 1
+        # Keep the top-2 mini worths per distinct (dx, dy) pair (at most 2 remaining distinct minis needed).
+        top1 = {}
+        top2 = {}
+        for i in range(m0, m1):
+            key = (items[i, first], items[i, second])
+            val = w[i]
+            if key not in top1:
+                top1[key] = val
+            elif val > top1[key]:
+                top2[key] = top1[key]
+                top1[key] = val
+            elif key not in top2 or val > top2[key]:
+                top2[key] = val
+        dp1 = mini_limits[a, 0]
+        dp2 = mini_limits[a, 1]
+        for (x, y), val in top1.items():
+            if clamp_q:
+                for c in range(nc - x):
+                    for q in range(L):
+                        qn = q + y
+                        if qn > MAX_STAT:
+                            qn = MAX_STAT
+                        v1 = dp2[c + x, qn] + val
+                        if v1 > dp1[c, q]:
+                            dp1[c, q] = v1
+                        v2 = base_dp[c + x, qn] + val
+                        if v2 > dp2[c, q]:
+                            dp2[c, q] = v2
+            else:
+                for c in range(nc - x):
+                    for q in range(nq - y):
+                        v1 = dp2[c + x, q + y] + val
+                        if v1 > dp1[c, q]:
+                            dp1[c, q] = v1
+                        v2 = base_dp[c + x, q + y] + val
+                        if v2 > dp2[c, q]:
+                            dp2[c, q] = v2
+        for (x, y), val in top2.items():
+            if clamp_q:
+                for c in range(nc - x):
+                    for q in range(L):
+                        qn = q + y
+                        if qn > MAX_STAT:
+                            qn = MAX_STAT
+                        v1 = dp2[c + x, qn] + val
+                        if v1 > dp1[c, q]:
+                            dp1[c, q] = v1
+            else:
+                for c in range(nc - x):
+                    for q in range(nq - y):
+                        v1 = dp2[c + x, q + y] + val
+                        if v1 > dp1[c, q]:
+                            dp1[c, q] = v1
+    return mini_limits
+
+
 def build(region, dual, p, curves, tk):
-    """Use only interior, unsaturated cells priced at the cost of replacing element gems."""
+    """Use interior cells (plus FM == MAX_STAT when CM, FT, FF stay interior) priced at element-replacement cost."""
     eff, great, mm, cells = region
     items, starts, gems, fixed = dual.space
     price = dual.init_prices[0]
@@ -375,8 +660,16 @@ def build(region, dual, p, curves, tk):
         return EMPTY
     if not np.array_equal(price[1:], gem_price_caps(gems)[1:]) or np.any(price < 0):
         return EMPTY
-    if not np.all(cells[:, :2] >= 0) or not np.all(cells[:, 4:6] >= 0) or cells.max() >= MAX_STAT:
+    # FT, FF, and CM must stay < MAX_STAT; FM (columns 5, 7) may reach MAX_STAT.
+    if (
+        not np.all(cells[:, :2] >= 0)
+        or not np.all(cells[:, 4:6] >= 0)
+        or int(cells[:, :2].max()) >= MAX_STAT
+        or int(cells[:, 6].max()) >= MAX_STAT
+        or int(cells[:, 7].max()) > MAX_STAT
+    ):
         return EMPTY
+    clamp_fm = bool(int(cells[:, 7].max()) >= MAX_STAT)
     d = {(q[0], q[1]): q for q in cells}
     grid = np.array([d[t, f] for t, _, f, _ in mm])
     points = curves.f64["Perfect Points"]
@@ -404,4 +697,8 @@ def build(region, dual, p, curves, tk):
         (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"]),
         (tk, float(margin), float(cost), float(top)), price, min_s,
     )
-    return ProjectionGate(propagate(need, items, starts, w, top), opts, spans, points, top - conjugate)
+    limits = propagate(need, items, starts, w, top, clamp_fm)
+    return ProjectionGate(
+        limits, opts, spans, points, top - conjugate,
+        float(price[2]), clamp_fm, propagate_minis(limits, items, starts, w, clamp_fm),
+    )

@@ -9,7 +9,7 @@ from gear_optimizer.rules import ELEMENT_GEM_GAIN, STAT_GEM_ELEMENT_GAIN, STAT_G
 from . import fields
 from .base_eval_kernels import _result_row
 from .fg_upload import _I32_1D, _I32_2D, _U32_2D
-from .fields import FG_CELL_LANES, FG_MAX_WORK, FG_SURF_CHUNK
+from .fields import FG_CELL_LANES, FG_MAX_WORK, FG_SURF_CHUNK, GA_EVAL_CACHE_SIZE, MAX_GENOMES
 from .runtime import ti
 from .scoring import (
     _BOUND_REL,
@@ -393,6 +393,14 @@ def _fg_score_one_cell(
 
 
 @ti.func
+def _fg_stats_hash(st: ti.types.vector(7, ti.i32)) -> ti.i32:
+    h = ti.u32(2166136261)
+    for i in ti.static(range(7)):
+        h = (h ^ ti.cast(st[i] + 32769, ti.u32)) * ti.u32(16777619)
+    return ti.cast(h % ti.u32(GA_EVAL_CACHE_SIZE), ti.i32)
+
+
+@ti.func
 def _setup_loadouts(
     n_batch: ti.i32, spec: FgSongSpec,
     flags: GpuColorFlags,
@@ -401,7 +409,7 @@ def _setup_loadouts(
     resident: ti.i32,
     min_floor: ti.i32,
 ):
-    """Upload batch stats/floors, compute exact `(ft_cap, ff_cap)`, and build per-loadout `GemReference`."""
+    """Upload batch stats/floors, deduplicate identical 7-stat rows in resident mode, and build per-rep `GemReference`."""
     w_ov = (spec.ov_p << 1) + spec.ov_s
     ft_gain = (spec.ft_p << 1) + spec.ft_s
     ff_gain = (spec.ff_p << 1) + spec.ff_s
@@ -411,6 +419,8 @@ def _setup_loadouts(
     s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
     for _ in range(1):
         fields.fg_work_count[0] = 0
+        fields.ga_eval_dirty_count[0] = 0
+        fields.ga_rep_count[0] = 0 if resident != 0 else n_batch
     for c in range(n_batch):
         st = ti.Vector.zero(ti.i32, 7)
         fl = 0
@@ -422,8 +432,40 @@ def _setup_loadouts(
             for j in ti.static(range(7)):
                 st[j] = stats_in[c, j]
             fl = floors_in[c]
+            fields.ga_exact_eval_rep_idx[c] = c
+            fields.ga_rep_list[c] = c
         fields.fg_in_stats[c] = st
         fields.fg_in_floor[c] = fl
+        if resident != 0:
+            h = _fg_stats_hash(st)
+            prev = ti.atomic_min(fields.ga_eval_cache_owner[slot, h], c)
+            if prev == MAX_GENOMES:
+                entry = ti.atomic_add(fields.ga_eval_dirty_count[0], 1)
+                fields.ga_eval_dirty_slots[entry] = h
+    for c in range(n_batch if resident != 0 else 0):
+        st = fields.fg_in_stats[c]
+        fl = fields.fg_in_floor[c]
+        owner = fields.ga_eval_cache_owner[slot, _fg_stats_hash(st)]
+        rep = c
+        if owner < n_batch and fields.fg_in_floor[owner] == fl:
+            same = True
+            for j in ti.static(range(7)):
+                if st[j] != fields.fg_in_stats[owner][j]:
+                    same = False
+            if same:
+                rep = owner
+        fields.ga_exact_eval_rep_idx[c] = rep
+        if rep == c:
+            r_idx = ti.atomic_add(fields.ga_rep_count[0], 1)
+            fields.ga_rep_list[r_idx] = c
+    for i in range(fields.ga_eval_dirty_count[0]):
+        fields.ga_eval_cache_owner[slot, fields.ga_eval_dirty_slots[i]] = MAX_GENOMES
+    for _ in range(1):
+        fields.ga_eval_dirty_count[0] = 0
+    for r in range(fields.ga_rep_count[0]):
+        c = fields.ga_rep_list[r]
+        st = fields.fg_in_stats[c]
+        fl = fields.fg_in_floor[c]
         fields.fg_best_score[c] = ti.max(0, fl)
         fields.fg_win_tie[c] = 2147483647
         fields.fg_win_row[c] = ti.Vector([-1, 0, 0, 0, 0, 0])
@@ -444,7 +486,7 @@ def _setup_loadouts(
 
 @ti.func
 def _seed_loadouts(
-    n_batch: ti.i32, spec: FgSongSpec,
+    spec: FgSongSpec,
     flags: GpuColorFlags,
     surf_data: _I32_2D,
     pat_words: _U32_2D,
@@ -458,7 +500,8 @@ def _seed_loadouts(
     ft_d, ff_d = ft_gain - w_ov, ff_gain - w_ov
     ft_dom, ff_dom = ti.i32(1 if ft_gain < w_ov else 0), ti.i32(1 if ff_gain < w_ov else 0)
     s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
-    for c in range(n_batch):
+    for r in range(fields.ga_rep_count[0]):
+        c = fields.ga_rep_list[r]
         if fields.fg_in_floor[c] >= 0:
             continue
         st = fields.fg_in_stats[c]
@@ -496,7 +539,7 @@ def _seed_loadouts(
 
 @ti.func
 def _score_lanes(
-    n_batch: ti.i32, spec: FgSongSpec, flags: GpuColorFlags, surf_data: _I32_2D, pat_words: _U32_2D, pat_meta: _I32_2D,
+    spec: FgSongSpec, flags: GpuColorFlags, surf_data: _I32_2D, pat_words: _U32_2D, pat_meta: _I32_2D,
 ):
     """Enqueues surviving `(c, a, b, fid)` surface slices into a flat GPU work queue so dense cells spread across all CUs,
     falling back inline only if the queue fills (preserving exactness unconditionally)."""
@@ -507,9 +550,10 @@ def _score_lanes(
     ft_d, ff_d = ft_gain - w_ov, ff_gain - w_ov
     ft_dom, ff_dom = ti.i32(1 if ft_gain < w_ov else 0), ti.i32(1 if ff_gain < w_ov else 0)
     s_ae, s_fg = fields.fg_song_totals[slot, 0], fields.fg_song_totals[slot, 1]
-    for tid in range(n_batch * FG_CELL_LANES):
-        c = tid // FG_CELL_LANES
-        lane = tid - c * FG_CELL_LANES
+    for tid in range(fields.ga_rep_count[0] * FG_CELL_LANES):
+        r = tid // FG_CELL_LANES
+        lane = tid - r * FG_CELL_LANES
+        c = fields.ga_rep_list[r]
         st = fields.fg_in_stats[c]
         ft0, ff0 = st[5], st[6]
         ft_c, ff_c = fields.fg_in_caps[c][0], fields.fg_in_caps[c][1]
@@ -612,19 +656,32 @@ def _score_lanes(
 
 
 @ti.func
+def _reduce_one_fg_winner(c: ti.i32, lane_base: ti.i32) -> ti.types.vector(6, ti.i32):
+    best = fields.fg_seed[c]
+    qrow = fields.fg_win_row[c]
+    earlier_q = qrow[3] < best[3] or (qrow[3] == best[3] and qrow[4] < best[4])
+    if qrow[0] > best[0] or (qrow[0] == best[0] and earlier_q):
+        best = qrow
+    for lane in range(FG_CELL_LANES):
+        row = fields.fg_lane_winners[lane_base + lane]
+        earlier = row[3] < best[3] or (row[3] == best[3] and row[4] < best[4])
+        if row[0] > best[0] or (row[0] == best[0] and earlier):
+            best = row
+    return best
+
+
+@ti.func
 def _finish_winners(n_batch: ti.i32, out_win: _I32_2D, resident: ti.i32):
-    """Reduce across seed, queued surface-slice winner, and any inline lanes in exact (score, FT, FF) order."""
+    """Reduce across seed, queued surface-slice winner, and inline lanes in exact (score, FT, FF) order."""
+    for r in range(fields.ga_rep_count[0] if resident != 0 else 0):
+        c = fields.ga_rep_list[r]
+        fields.fg_win_row[c] = _reduce_one_fg_winner(c, r * FG_CELL_LANES)
     for c in range(n_batch):
-        best = fields.fg_seed[c]
-        qrow = fields.fg_win_row[c]
-        earlier_q = qrow[3] < best[3] or (qrow[3] == best[3] and qrow[4] < best[4])
-        if qrow[0] > best[0] or (qrow[0] == best[0] and earlier_q):
-            best = qrow
-        for lane in range(FG_CELL_LANES):
-            row = fields.fg_lane_winners[c * FG_CELL_LANES + lane]
-            earlier = row[3] < best[3] or (row[3] == best[3] and row[4] < best[4])
-            if row[0] > best[0] or (row[0] == best[0] and earlier):
-                best = row
+        best = (
+            fields.fg_win_row[fields.ga_exact_eval_rep_idx[c]]
+            if resident != 0
+            else _reduce_one_fg_winner(c, c * FG_CELL_LANES)
+        )
         pk = best[2]
         out_win[c, 0], out_win[c, 1] = best[0], best[1]
         out_win[c, 2], out_win[c, 3], out_win[c, 4] = pk & 255, (pk >> 8) & 255, (pk >> 16) & 255
@@ -643,6 +700,6 @@ def fg_score_kernel(
     resident: ti.i32, min_floor: ti.i32, out: _I32_2D,
 ):
     _setup_loadouts(out.shape[0], spec, flags, stats, floors, resident, min_floor)
-    _seed_loadouts(out.shape[0], spec, flags, surf_data, pat_words, pat_meta)
-    _score_lanes(out.shape[0], spec, flags, surf_data, pat_words, pat_meta)
+    _seed_loadouts(spec, flags, surf_data, pat_words, pat_meta)
+    _score_lanes(spec, flags, surf_data, pat_words, pat_meta)
     _finish_winners(out.shape[0], out, resident)
