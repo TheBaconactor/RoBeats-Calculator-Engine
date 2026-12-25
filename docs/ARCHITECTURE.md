@@ -56,11 +56,16 @@ flowchart TD
 ## Execution and ownership
 
 With 16 workers and 15 GiB of soft memory, automatic sizing starts
-13 CPU clients and three GPU servers. Each server owns a Taichi runtime
-on its main thread and has three resident song slots. Automatic sizing
-allows 2.5 GiB per server including its clients, capped at three servers.
-`GpuLeases` in `[IterationEngine]` overrides automatic sizing. Even a
-single-worker run keeps a separate GPU server for isolation.
+13 CPU clients and three GPU servers. On Apple Silicon (`darwin`),
+automatic worker sizing targets the physical performance core count (for
+example 4 P-cores → 3 CPU clients and one GPU server) so workers saturate
+P-cores on a single MoltenVK runtime without E-core straggler stalls, with
+macOS QoS classes and single-threaded BLAS/OpenMP pinning applied per worker.
+Each server owns a Taichi runtime on its main thread and has three resident
+song slots. Automatic sizing allows 2.5 GiB per server including its clients,
+capped at three servers. `GpuLeases` in `[IterationEngine]` overrides
+automatic sizing. Even a single-worker run keeps a separate GPU server for
+isolation.
 
 The CPU client prepares the song, runs the Base and Force Greats searches,
 replays the winners and writes the boards to SQLite. It leases a slot for
@@ -122,24 +127,30 @@ This is separate from normal GPU scoring.
 
 - `gear_optimizer/solver/lagrangian_dual.py` shares five-price bounds with reverse search.
   `gear_optimizer/solver/exact_dual.py` owns surface extraction and gem-capped duals.
-  `gear_optimizer/solver/exact_base.py` and `gear_optimizer/solver/exact_fg.py`
-  coordinate the DFS walk, region bounds and cuts. The typed requests and replies
-  live in `gear_optimizer/solver/search_contracts.py`.
+  `gear_optimizer/solver/exact_base.py`, `gear_optimizer/solver/exact_fg.py`,
+  `gear_optimizer/solver/exact_dfs.py`, and `gear_optimizer/solver/projection.py`
+  coordinate the DFS walk (grouping eligible gear per slot by 5-stat `(PP, CM, FM, FT, FF)`
+  with resumable exact leaf expansion and dominated sub-box pruning), inverse projection
+  (supporting interior cells, clamped `FM == 160` cells, and mini-depth lookahead), region
+  bounds, and cuts. The typed requests and replies live in `gear_optimizer/solver/search_contracts.py`.
 - `gear_optimizer/gpu/exact_search.py` and `gear_optimizer/gpu/fg_scoring.py` execute
-  exact Base and FG batch gem scoring, fused 3-wave 1-swap seeding/polish, Base
+  exact Base and FG batch gem scoring (with on-device within-batch 7-stat deduplication
+  on fused bulk FG passes), fused 3-wave 1-swap seeding/polish, Base
   Voronoi + 8x8 sub-box scanning, and FG point-wise Pincer scanning on the GPU;
   `gear_optimizer/gpu/device.py` holds a process's GPU state, song uploads, and
   per-song GPU Base Pincer DP witness tables.
 - `gear_optimizer/gpu/fields.py` declares the device fields; `gear_optimizer/gpu/base_eval_kernels.py` and `gear_optimizer/gpu/scoring.py` run on them.
 
-Only `gear_optimizer/gpu/` imports Taichi. Its offline cache key includes every
-kernel module, including `gear_optimizer/gpu/reverse_lines.py` and
-`gear_optimizer/gpu/reverse_loadouts.py`. The domain, frontier, solver,
+Only `gear_optimizer/gpu/` imports Taichi. Offline cache keys are split by
+profile (`solver` vs `reverse`) using AST logic fingerprinting
+(`gear_optimizer/core/logic_fingerprint.py`) over only the Taichi kernel,
+field, and struct modules for each profile, so host-only edits and
+comments do not invalidate compiled kernels. The domain, frontier, solver,
 trace and store packages stay usable without loading Taichi. Frontier versions
 are computed on demand. FG bundle builds use 256 striped file locks.
 
-On Windows, Taichi's advanced optimization pass can exceed the startup
-deadline on the Pincer kernel. The Windows default sets
+On Windows and macOS (`darwin`), Taichi's advanced optimization pass can stall
+for minutes compiling the Pincer kernel. Both platforms default to
 `TI_ADVANCED_OPTIMIZATION=0` unless the caller already specified a value.
 The service waits for Vulkan initialization before SciPy starts loading
 on the CPU threads to avoid a Windows loader deadlock.

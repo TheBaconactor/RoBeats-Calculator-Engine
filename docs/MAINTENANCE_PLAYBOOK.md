@@ -75,7 +75,13 @@ implementation plan in the maintained documentation index.
 
 ## Validation
 
-For documentation and repository metadata:
+For bytecode compilation, lint, type-checking, and repository guardrails:
+
+```bash
+python tools/dev/quality_check.py
+```
+
+For documentation and repository metadata only:
 
 ```bash
 python -m pytest tests/test_repo_guardrails.py
@@ -97,10 +103,12 @@ python -m pytest -m gpu tests/
 
 For any engine change, the proof gate runs a fixed set of official charts through
 every surface a player or the website sees and compares each output with a base
-tree's, then prices the solve's stages side by side:
+tree's, then prices the solve's stages side by side in balanced `ABBA` order
+(enforcing both cross-platform CPU execution time and instruction counts):
 
 ```bash
 python tools/verify/gate.py ab <base tree>
+python tools/verify/gate.py bench <base tree>
 ```
 
 `tools/verify/gate.py` documents its `record` and `compare` steps. Identical outputs
