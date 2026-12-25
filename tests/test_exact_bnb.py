@@ -1090,7 +1090,7 @@ def test_piece_timing_bounds_match_distinct_mini_and_gear_completions(ft_penalty
     assert ff[6, 120] == 68
 
 
-def test_fg_scoring_switches_evaluation_order_at_the_board_floor(monkeypatch):
+def test_fg_scoring_fuses_base_floors_and_skips_checked_misses(monkeypatch):
     from types import SimpleNamespace
 
     from gear_optimizer.solver.exact_fg_scoring import FgSearchState, _genomes_base_stats7, _score_and_record_fg
@@ -1128,15 +1128,8 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor(monkeypatch):
             return found
 
         state = FgSearchState()
-        _score_and_record_fg(
-            genomes,
-            _reference_context(None, None, None, evaluate_batch, evaluate_fg),
-            (gear_rank, mini_sig),
-            state,
-            board_floor,
-            1,
-            inputs,
-        )
+        ctx = _reference_context(None, None, None, evaluate_batch, evaluate_fg)
+        _score_and_record_fg(genomes, ctx, (gear_rank, mini_sig), state, board_floor, 1, inputs)
         assert len(state.scored_eff) == len(genomes)
         assert len(state.elig) == 1
         score, key, genome, result, b_st = next(iter(state.elig.values()))
@@ -1144,13 +1137,18 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor(monkeypatch):
         if streamed:
             assert state.checked_floor == {}
         else:
-            assert state.checked_floor[keys[1]] == (120 if board_floor else 111)
+            assert state.checked_floor[keys[1]] == max(board_floor, 111)
+            assert state.checked_floor[keys[2]] == max(board_floor, 141)
+            # Re-scoring the proven-below-floor misses at a >= floor must skip GPU evaluation completely.
+            calls_before = len(calls)
+            _score_and_record_fg(genomes[1:2], ctx, (gear_rank, mini_sig), state, max(board_floor, 120), 1, inputs)
+            assert len(calls) == calls_before
         return calls, (score, key, genome, result.tobytes(), b_st.tobytes())
 
     calls_early, early_board = run(0)
     calls_late, late_board = run(120)
     assert calls_early == [("base", 3), ("fg", [111, 111, 141])]
-    assert calls_late == [("fg", [120, 120, 120]), ("base", 2)]
+    assert calls_late == [("base", 3), ("fg", [120, 120, 141])]
     assert early_board == late_board
 
     monkeypatch.setattr("gear_optimizer.solver.exact_fg_scoring._FG_SEED_CHUNK", len(genomes))

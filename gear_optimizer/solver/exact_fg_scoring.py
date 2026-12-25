@@ -122,55 +122,46 @@ def _score_and_record_fg(
     inputs: SearchInputs,
     pre_eks: list[bytes] | None = None,
 ) -> None:
-    """Use Base floors for bulk scoring. Once the board is full, small batches can screen FG first."""
+    """Evaluate Base and FG in one fused pass so FG always uses the tight `max(min_fg_floor, Base + 1)` floor."""
     if genomes.shape[0] == 0:
         return
-    evaluate_batch, evaluate_fg = evaluators.evaluate_batch, evaluators.evaluate_fg
     all_fg, scored_eff, checked_floor = state.all_fg, state.scored_eff, state.checked_floor
     eks = pre_eks
     if eks is None:
         eks = effective_keys(genomes, *eff_tables)
         scored_eff.update(eks)
-    bulk = min_fg_floor <= 0 or len(genomes) >= _FG_SEED_CHUNK
-    if bulk:
-        base_res, base_stats, winners = evaluators.evaluate_bulk(genomes, min_fg_floor)
-        all_fg.update(winners)
-        # Only small batches consult the miss cache. Retaining every streamed
-        # miss would make memory grow with the exhaustive search.
-        stat_keys = unpack_totals(base_stats)
-        if len(genomes) < _FG_SEED_CHUNK:
-            stat_keys = list(stat_keys)
-            req_scores = np.maximum(min_fg_floor, base_res[:, 0].astype(np.int64) + 1).tolist()
-            for key, req in zip(stat_keys, req_scores, strict=True):
-                if key not in all_fg and req < checked_floor.get(key, 1 << 60):
-                    checked_floor[key] = req
-        cutoff = max(min_fg_floor, int(state.tk + 0.5))
-        _record_fg_winners((genomes, base_res, base_stats), zip(eks, stat_keys, strict=True), state, cutoff, limit)
-        return
 
-    base_stats = _genomes_base_stats7(genomes, inputs)
-    stat_keys = list(unpack_totals(base_stats))
-    cf_get = checked_floor.get
-    pending: dict[tuple[int, ...], int] = {}
-    for i, key in enumerate(stat_keys):
-        if key not in all_fg and key not in pending and cf_get(key, 1 << 60) > min_fg_floor:
-            pending[key] = i
-    if pending:
-        idx = list(pending.values())
-        floors = np.full(len(idx), min_fg_floor, dtype=np.int64)
-        all_fg.update(evaluate_fg(base_stats[idx], floors))
-        for key in pending:
-            if key not in all_fg:
-                checked_floor[key] = min_fg_floor
+    small = len(genomes) < _FG_SEED_CHUNK
+    if small and min_fg_floor > 0 and (checked_floor or all_fg):
+        # Skip small-batch rows already proved below `min_fg_floor` (either in `checked_floor` or cached `all_fg`).
+        base_stats_pre = _genomes_base_stats7(genomes, inputs)
+        pre_keys = list(unpack_totals(base_stats_pre))
+        cf_get = checked_floor.get
+        fg_get = all_fg.get
+        keep = [
+            i for i, key in enumerate(pre_keys)
+            if ((w := fg_get(key)) is not None and int(w.inner_row[0]) >= min_fg_floor)
+            or (w is None and cf_get(key, 1 << 60) > min_fg_floor)
+        ]
+        if not keep:
+            return
+        if len(keep) < len(genomes):
+            genomes = genomes[keep]
+            eks = [eks[i] for i in keep]
 
+    base_res, base_stats, winners = evaluators.evaluate_bulk(genomes, min_fg_floor)
+    all_fg.update(winners)
+    # Only small batches consult the miss cache. Retaining every streamed
+    # miss would make memory grow with the exhaustive search.
+    stat_keys = unpack_totals(base_stats)
+    if small:
+        stat_keys = list(stat_keys)
+        req_scores = np.maximum(min_fg_floor, base_res[:, 0].astype(np.int64) + 1).tolist()
+        for key, req in zip(stat_keys, req_scores, strict=True):
+            if key not in all_fg and req < checked_floor.get(key, 1 << 60):
+                checked_floor[key] = req
     cutoff = max(min_fg_floor, int(state.tk + 0.5))
-    get_fg = all_fg.get
-    survivors = [i for i, key in enumerate(stat_keys) if (w := get_fg(key)) is not None and w.inner_row[0] >= cutoff]
-    if survivors:
-        cand_genomes = genomes[survivors]
-        cand_base_res, cand_base_stats = evaluate_batch(cand_genomes, 0, None)
-        cand_keys = ((eks[i], stat_keys[i]) for i in survivors)
-        _record_fg_winners((cand_genomes, cand_base_res, cand_base_stats), cand_keys, state, cutoff, limit)
+    _record_fg_winners((genomes, base_res, base_stats), zip(eks, stat_keys, strict=True), state, cutoff, limit)
 
 
 def _seed_fg_eligible(
