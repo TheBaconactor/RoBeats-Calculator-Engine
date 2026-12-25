@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gc
 import hashlib
 import json
 import os
+import platform
 import shutil
 import sqlite3
 import statistics
@@ -69,6 +71,17 @@ _TIME_COLUMNS = {"last_updated", "meta_updated", "fg_updated"}
 _SOLVE_STAGES = ("prepare", "ga", "fg", "finish", "store")
 # Solve-stage instructions may rise this much before a change counts as slower: records of one tree differ by up to 0.4%.
 _INSTRUCTION_NOISE = 0.005
+# Aggregate solve-stage CPU time regression threshold (cross-platform; catches stalls/misses even when instructions are
+# unchanged or unavailable off macOS).
+_CPU_NOISE = 0.05
+_THREAD_PIN_ENV = {
+    "NUMBA_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "TI_ADVANCED_OPTIMIZATION": "0",
+}
 
 
 def digest(value: Any) -> str:
@@ -93,13 +106,62 @@ _LIBSYSTEM = ctypes.CDLL(None) if sys.platform == "darwin" else None
 
 
 def _process_counters() -> tuple[int, int]:
-    """This process's instructions retired and peak memory footprint (rusage_info_v4; zeros off macOS)."""
-    if _LIBSYSTEM is None:
-        return 0, 0
-    info = (ctypes.c_uint64 * 64)()
-    if _LIBSYSTEM.proc_pid_rusage(os.getpid(), 4, info):
-        raise OSError(ctypes.get_errno(), "proc_pid_rusage")
-    return info[31], info[30]
+    """This process's instructions retired (macOS only; 0 elsewhere) and peak memory footprint bytes (cross-platform)."""
+    if _LIBSYSTEM is not None:
+        info = (ctypes.c_uint64 * 64)()
+        if _LIBSYSTEM.proc_pid_rusage(os.getpid(), 4, info):
+            raise OSError(ctypes.get_errno(), "proc_pid_rusage")
+        return int(info[31]), int(info[30])
+    peak = 0
+    try:
+        import psutil
+
+        mem = psutil.Process().memory_info()
+        peak = int(getattr(mem, "peak_wset", 0) or mem.rss)
+    except Exception:
+        peak = 0
+    if sys.platform != "win32":
+        try:
+            import resource
+
+            ru = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            peak = max(peak, ru * 1024)
+        except Exception:
+            pass
+    return 0, peak
+
+
+def _env_provenance() -> dict[str, str]:
+    return {
+        "platform": sys.platform,
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "ti_advanced_optimization": os.environ.get("TI_ADVANCED_OPTIMIZATION", ""),
+        "numba_num_threads": os.environ.get("NUMBA_NUM_THREADS", ""),
+    }
+
+
+@contextmanager
+def _track_gc_gen2():
+    """Track generation-2 GC count and elapsed milliseconds during a timed window."""
+    stats = {"count": 0, "ms": 0.0}
+    started: list[float] = []
+
+    def callback(phase: str, info: dict[str, Any]) -> None:
+        if info.get("generation", 0) < 2:
+            return
+        if phase == "start":
+            started.append(time.perf_counter())
+        elif phase == "stop" and started:
+            stats["count"] += 1
+            stats["ms"] += (time.perf_counter() - started.pop()) * 1000.0
+
+    gc.callbacks.append(callback)
+    try:
+        yield stats
+    finally:
+        if callback in gc.callbacks:
+            gc.callbacks.remove(callback)
 
 
 class _Clock:
@@ -144,9 +206,19 @@ class _Clock:
         setattr(module, name, wrapper)
 
 
-def _save(run: Path, step: str, outputs: dict[str, str], clock: _Clock | None = None) -> None:
+def _save(
+    run: Path,
+    step: str,
+    outputs: dict[str, str],
+    clock: _Clock | None = None,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> None:
     costs = clock.costs if clock else {}
-    (run / f"{step}.json").write_text(json.dumps({"outputs": outputs, "costs": costs, "peak_mb": _process_counters()[1] / 2**20}))
+    payload: dict[str, Any] = {"outputs": outputs, "costs": costs, "peak_mb": _process_counters()[1] / 2**20}
+    if extra:
+        payload.update(extra)
+    (run / f"{step}.json").write_text(json.dumps(payload))
 
 
 def versions(run: Path) -> None:
@@ -179,18 +251,85 @@ def profile(run: Path) -> None:
         executor = start_gpu_executor()
     with clock("warmup"):  # numba's and the kernels' first load belongs to no song
         solve.solve_song(tasks[0], executor)
+    gc.collect()
     clock.priced(prepare, "prepare_native_song", "prepare")
     clock.priced(solve, "run_exact_search", "ga")
     clock.priced(fg, "fg_turn", "fg")
     clock.priced(solve, "finish_song", "finish")
     conn = schema.connect(paths.database, write=True)
-    for task in tasks:
-        solved = solve.solve_song(task, executor)
-        with clock("store"):
-            store_solve(conn, solved, gears, minis)
+    with _track_gc_gen2() as gc_stats:
+        for task in tasks:
+            solved = solve.solve_song(task, executor)
+            with clock("store"):
+                store_solve(conn, solved, gears, minis)
     conn.close()
     executor.stop()
-    _save(run, "profile", {}, clock)
+    _save(run, "profile", {}, clock, extra={"gc_gen2": gc_stats})
+
+
+def worker_bench(run: Path, passes: int = 4) -> None:
+    """Steady-state single-worker CPU benchmark: 1 full 32-solve warmup pass, then `passes` GC-controlled timed passes."""
+    from gear_optimizer import settings
+    from gear_optimizer.data.game_export import load_catalog
+    from gear_optimizer.domain.jobs import SharedRunContext
+    from gear_optimizer.gamedata import stat_curves
+    from gear_optimizer.gpu.executor import start_gpu_executor
+    from gear_optimizer.pipeline.queue import build_queue
+    from gear_optimizer.pipeline.solve import solve_song
+    from gear_optimizer.pipeline.storing import store_solve
+    from gear_optimizer.store import schema
+
+    run_settings, engine_paths = settings.read_run_settings(), settings.paths()
+    catalog = load_catalog(engine_paths.game_export)
+    gears, minis = catalog.gears, catalog.minis
+    tasks = build_queue(run_settings, SharedRunContext(curves=stat_curves(), gears=gears, minis=minis))
+    executor = start_gpu_executor()
+    pass_thread_ms: list[float] = []
+    pass_proc_ms: list[float] = []
+    pass_wall_ms: list[float] = []
+    pass_gc_ms: list[float] = []
+    pass_gc_count: list[int] = []
+    try:
+        for pass_idx in range(passes + 1):
+            db_path = run / f"bench_pass_{pass_idx}.db"
+            if db_path.exists():
+                db_path.unlink()
+            schema.ensure(db_path)
+            conn = schema.connect(db_path, write=True)
+            gc.collect()
+            with _track_gc_gen2() as gc_stats:
+                t0 = time.thread_time_ns()
+                p0 = time.process_time_ns()
+                w0 = time.perf_counter_ns()
+                for task in tasks:
+                    solved = solve_song(task, executor)
+                    store_solve(conn, solved, gears, minis)
+                w1 = time.perf_counter_ns()
+                p1 = time.process_time_ns()
+                t1 = time.thread_time_ns()
+            conn.close()
+            if pass_idx > 0:
+                pass_thread_ms.append((t1 - t0) / 1e6)
+                pass_proc_ms.append((p1 - p0) / 1e6)
+                pass_wall_ms.append((w1 - w0) / 1e6)
+                pass_gc_ms.append(gc_stats["ms"])
+                pass_gc_count.append(gc_stats["count"])
+            if pass_idx < passes:
+                db_path.unlink(missing_ok=True)
+        rows = _rows(run / f"bench_pass_{passes}.db", "rows")
+    finally:
+        executor.stop()
+    (run / "worker_bench.json").write_text(json.dumps({
+        "env": _env_provenance(),
+        "passes": passes,
+        "thread_ms": pass_thread_ms,
+        "process_ms": pass_proc_ms,
+        "wall_ms": pass_wall_ms,
+        "gc_ms": pass_gc_ms,
+        "gc_count": pass_gc_count,
+        "rows_digest": digest(rows),
+        "row_count": len(rows),
+    }))
 
 
 def _frontier_outputs(chart_path: Path, mode: str, curves: Any) -> dict[str, str]:
@@ -392,8 +531,10 @@ def _frozen_inputs(root: Path) -> Path:
 
 def _environment(inputs: Path, run: Path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ROBEATSMETA_", "METAFINDER_"))}
+    for key, default in _THREAD_PIN_ENV.items():
+        env.setdefault(key, default)
     for directory in ("home", "bin"):
-        (run / directory).mkdir()
+        (run / directory).mkdir(exist_ok=True)
     return env | {
         "HOME": str(run / "home"),
         "PYTHONPATH": str(TREE),
@@ -469,10 +610,12 @@ def record(label: str, root: Path, check_workers: int | None = None) -> None:
     commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=TREE, capture_output=True, text=True, check=True)
     (run / "record.json").write_text(json.dumps({
         "commit": commit.stdout.strip(),
+        "env": _env_provenance(),
         "cache_versions": cache_versions,
         "cli_s": cli_s,
         "check_workers": check_workers, "parallel_s": parallel_s,
         "peak_mb": steps["profile"]["peak_mb"],
+        "gc_gen2": steps["profile"].get("gc_gen2"),
         "costs": {stage: cost for result in steps.values() for stage, cost in result["costs"].items()},
         "outputs": {**rows, **steps["surfaces"]["outputs"], **steps["service"]["outputs"], **_rows(run / "service.db", "promoted")},
     }))
@@ -507,18 +650,25 @@ def _medians(records: list[dict]) -> dict[str, list[float]]:
 
 
 def _print_costs(base: dict[str, list[float]], candidate: dict[str, list[float]]) -> None:
-    print(f"{'stage':<26}{'wall s':>17}{'CPU s':>17}{'G instructions':>17}{'change':>9}")
+    print(f"{'stage':<26}{'wall s':>17}{'CPU s':>17}{'CPU chg':>9}{'G instructions':>17}{'inst chg':>10}")
     for stage in sorted(base.keys() | candidate.keys(), key=lambda s: (s not in _SOLVE_STAGES, _stage_rank(s), s)):
         a, b = base.get(stage, [0.0] * 3), candidate.get(stage, [0.0] * 3)
-        change = f"{(b[2] / a[2] - 1) * 100:+.2f}%" if a[2] else ""
-        print(f"{stage:<26}{a[0]:>8.2f}{b[0]:>9.2f}{a[1]:>8.2f}{b[1]:>9.2f}{a[2] / 1e9:>8.2f}{b[2] / 1e9:>9.2f}{change:>9}")
+        cpu_chg = f"{(b[1] / a[1] - 1) * 100:+.2f}%" if a[1] else ""
+        inst_chg = f"{(b[2] / a[2] - 1) * 100:+.2f}%" if a[2] else ""
+        print(f"{stage:<26}{a[0]:>8.2f}{b[0]:>9.2f}{a[1]:>8.2f}{b[1]:>9.2f}{cpu_chg:>9}{a[2] / 1e9:>8.2f}{b[2] / 1e9:>9.2f}{inst_chg:>10}")
 
 
 def _stage_rank(stage: str) -> int:
     return _SOLVE_STAGES.index(stage) if stage in _SOLVE_STAGES else 0
 
 
-def compare(base_label: str, candidate_label: str, root: Path) -> int:
+def compare(
+    base_label: str,
+    candidate_label: str,
+    root: Path,
+    *,
+    max_cpu_regression: float = _CPU_NOISE,
+) -> int:
     base, candidate = _records(root, base_label), _records(root, candidate_label)
     failed = False
     for name, group in ((base_label, base), (candidate_label, candidate)):
@@ -535,10 +685,22 @@ def compare(base_label: str, candidate_label: str, root: Path) -> int:
         print(f"outputs IDENTICAL: {len(base[0]['outputs']):,} ({base[0]['commit']} vs {candidate[0]['commit']})")
     if base[0]["cache_versions"] != candidate[0]["cache_versions"]:
         print("cache versions CHANGED: ratify the predecessors before pushing, or the service purges every bundle")
+    base_env, cand_env = base[0].get("env"), candidate[0].get("env")
+    if base_env and cand_env:
+        for key in ("platform", "machine", "ti_advanced_optimization"):
+            if base_env.get(key) != cand_env.get(key):
+                print(f"WARNING: environment mismatch on {key}: {base_env.get(key)!r} vs {cand_env.get(key)!r}")
     a, b = _medians(base), _medians(candidate)
     _print_costs(a, b)
-    before, after = (sum(costs[stage][2] for stage in _SOLVE_STAGES) for costs in (a, b))
     print(f"peak MB {statistics.median(r['peak_mb'] for r in base):,.0f} -> {statistics.median(r['peak_mb'] for r in candidate):,.0f}")
+    cpu_before, cpu_after = (sum(costs.get(stage, [0.0, 0.0, 0.0])[1] for stage in _SOLVE_STAGES) for costs in (a, b))
+    if cpu_before > 0.0:
+        cpu_pct = (cpu_after / cpu_before - 1) * 100
+        print(f"solve stages CPU: {cpu_before:.2f} -> {cpu_after:.2f} s ({cpu_pct:+.2f}%)")
+        if cpu_after > cpu_before * (1 + max_cpu_regression):
+            print(f"SLOWER CPU than the base (exceeded +{max_cpu_regression * 100:.1f}% threshold)")
+            failed = True
+    before, after = (sum(costs.get(stage, [0.0, 0.0, 0.0])[2] for stage in _SOLVE_STAGES) for costs in (a, b))
     if before:
         print(f"solve stages: {before / 1e9:.2f} -> {after / 1e9:.2f} G instructions ({(after / before - 1) * 100:+.2f}%)")
         if after > before * (1 + _INSTRUCTION_NOISE):
@@ -547,31 +709,128 @@ def compare(base_label: str, candidate_label: str, root: Path) -> int:
     return 1 if failed else 0
 
 
-def ab(base_tree: Path, rounds: int, root: Path) -> int:
-    """Records alternating between `base_tree` and this tree, base first, then their compare."""
+def _clear_ab_runs(root: Path, prefixes: tuple[str, ...]) -> None:
+    runs_dir = root / "runs"
+    if not runs_dir.exists():
+        return
+    for prefix in prefixes:
+        for path in runs_dir.glob(f"{prefix}-[0-9]*"):
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def ab(base_tree: Path, rounds: int, root: Path, *, max_cpu_regression: float = _CPU_NOISE) -> int:
+    """Records in balanced ABBA order between `base_tree` and this tree, clearing stale AB runs first."""
+    _clear_ab_runs(root, ("ab-base", "ab-candidate"))
     for round_ in range(1, rounds + 1):
-        subprocess.run([sys.executable, str(base_tree / "tools/verify/gate.py"), "record", f"ab-base-{round_}",
-                        "--root", str(root)], check=True)
-        record(f"ab-candidate-{round_}", root)
-    return compare("ab-base", "ab-candidate", root)
+        order = ("base", "candidate") if round_ % 2 == 1 else ("candidate", "base")
+        for side in order:
+            if side == "base":
+                subprocess.run(
+                    [sys.executable, str(base_tree / "tools/verify/gate.py"), "record", f"ab-base-{round_}",
+                     "--root", str(root)],
+                    check=True,
+                )
+            else:
+                record(f"ab-candidate-{round_}", root)
+    return compare("ab-base", "ab-candidate", root, max_cpu_regression=max_cpu_regression)
+
+
+def record_worker_bench(label: str, root: Path, passes: int = 4) -> dict[str, Any]:
+    inputs = _frozen_inputs(root)
+    run = root / "runs" / label
+    shutil.rmtree(run, ignore_errors=True)
+    run.mkdir(parents=True)
+    env = _environment(inputs, run)
+    _execute(run, "versions", [sys.executable, __file__, "versions", str(run)], env)
+    cache_versions = json.loads((run / "versions.json").read_text())
+    frontiers = root / "frontiers" / "--".join(cache_versions)
+    env |= {"TIMELINE_FRONTIER_CACHE_DIR": str(frontiers / "timeline"), "FG_RESPONSE_FRONTIER_CACHE_DIR": str(frontiers / "fg")}
+    _execute(run, "worker_bench", [sys.executable, __file__, "worker_bench", str(run), "--passes", str(passes)], env)
+    data = json.loads((run / "worker_bench.json").read_text())
+    med_t = statistics.median(data["thread_ms"])
+    med_p = statistics.median(data["process_ms"])
+    print(f"{label}: {data['row_count']:,} rows, median thread CPU {med_t:.2f} ms, proc CPU {med_p:.2f} ms, gc {sum(data['gc_ms']):.1f} ms", flush=True)
+    return data
+
+
+def bench(base_tree: Path, rounds: int, passes: int, root: Path) -> int:
+    """Balanced ABBA steady-state worker CPU benchmark comparing `base_tree` against this tree."""
+    _clear_ab_runs(root, ("bench-base", "bench-candidate"))
+    base_runs: list[dict[str, Any]] = []
+    cand_runs: list[dict[str, Any]] = []
+    for round_ in range(1, rounds + 1):
+        order = ("base", "candidate") if round_ % 2 == 1 else ("candidate", "base")
+        for side in order:
+            if side == "base":
+                subprocess.run(
+                    [sys.executable, str(base_tree / "tools/verify/gate.py"), "bench-worker", f"bench-base-{round_}",
+                     "--passes", str(passes), "--root", str(root)],
+                    check=True,
+                )
+                base_runs.append(json.loads((root / "runs" / f"bench-base-{round_}" / "worker_bench.json").read_text()))
+            else:
+                cand_runs.append(record_worker_bench(f"bench-candidate-{round_}", root, passes))
+    base_digests = {r["rows_digest"] for r in base_runs}
+    cand_digests = {r["rows_digest"] for r in cand_runs}
+    if len(base_digests) != 1 or base_digests != cand_digests:
+        print("bench outputs DIFFER across rounds or revisions")
+        return 1
+    b_t = [v for r in base_runs for v in r["thread_ms"]]
+    c_t = [v for r in cand_runs for v in r["thread_ms"]]
+    b_p = [v for r in base_runs for v in r["process_ms"]]
+    c_p = [v for r in cand_runs for v in r["process_ms"]]
+    print(
+        f"steady worker thread CPU ({len(b_t)} passes): median {statistics.median(b_t):.2f} -> {statistics.median(c_t):.2f} ms "
+        f"({(statistics.median(c_t) / statistics.median(b_t) - 1) * 100:+.2f}%), "
+        f"mean {statistics.mean(b_t):.2f} -> {statistics.mean(c_t):.2f} ms "
+        f"({(statistics.mean(c_t) / statistics.mean(b_t) - 1) * 100:+.2f}%)"
+    )
+    print(
+        f"steady worker process CPU ({len(b_p)} passes): median {statistics.median(b_p):.2f} -> {statistics.median(c_p):.2f} ms "
+        f"({(statistics.median(c_p) / statistics.median(b_p) - 1) * 100:+.2f}%)"
+    )
+    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, arguments in (("record", ("label",)), ("compare", ("base", "label")), ("ab", ("base_tree",))):
+    for name, arguments in (
+        ("record", ("label",)),
+        ("compare", ("base", "label")),
+        ("ab", ("base_tree",)),
+        ("bench-worker", ("label",)),
+        ("bench", ("base_tree",)),
+    ):
         command = commands.add_parser(name)
         for argument in arguments:
             command.add_argument(argument)
         command.add_argument("--root", type=Path, default=Path.home() / "engine-gate")
         if name == "record":
             command.add_argument("--check-workers", type=int, help="also verify a parallel solve against the single-worker run")
+        if name in ("compare", "ab"):
+            command.add_argument(
+                "--max-cpu-regression",
+                type=float,
+                default=_CPU_NOISE,
+                help="fail if median solve-stage CPU time increases above this fraction (default 0.05)",
+            )
         if name == "ab":
-            command.add_argument("--rounds", type=int, default=3)
+            command.add_argument("--rounds", type=int, default=4)
+        if name in ("bench-worker", "bench"):
+            command.add_argument("--passes", type=int, default=4)
+        if name == "bench":
+            command.add_argument("--rounds", type=int, default=4)
     steps = {step.__name__: step for step in (versions, profile, surfaces, service)}
     for name in steps:  # the processes of a record
         commands.add_parser(name).add_argument("run", type=Path)
+    wb_step = commands.add_parser("worker_bench")
+    wb_step.add_argument("run", type=Path)
+    wb_step.add_argument("--passes", type=int, default=4)
     args = parser.parse_args()
+    if args.command == "worker_bench":
+        worker_bench(args.run, args.passes)
+        return 0
     if args.command in steps:
         steps[args.command](args.run)
         return 0
@@ -579,8 +838,13 @@ def main() -> int:
         record(args.label, args.root, args.check_workers)
         return 0
     if args.command == "compare":
-        return compare(args.base, args.label, args.root)
-    return ab(Path(args.base_tree).resolve(), args.rounds, args.root)
+        return compare(args.base, args.label, args.root, max_cpu_regression=args.max_cpu_regression)
+    if args.command == "bench-worker":
+        record_worker_bench(args.label, args.root, args.passes)
+        return 0
+    if args.command == "bench":
+        return bench(Path(args.base_tree).resolve(), args.rounds, args.passes, args.root)
+    return ab(Path(args.base_tree).resolve(), args.rounds, args.root, max_cpu_regression=args.max_cpu_regression)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import pytest
 from tools.verify import gate
 
 
-def _record(root, label, outputs, *, instructions=100.0, versions=("timeline-1", "fg-1")):
+def _record(root, label, outputs, *, cpu=1.0, instructions=100.0, versions=("timeline-1", "fg-1")):
     run = root / "runs" / label
     run.mkdir(parents=True)
     stages = ("prepare", "ga", "fg", "finish", "store")
@@ -19,7 +19,7 @@ def _record(root, label, outputs, *, instructions=100.0, versions=("timeline-1",
         "cache_versions": list(versions),
         "cli_s": 1.0,
         "peak_mb": 1.0,
-        "costs": {stage: [1.0, 1.0, instructions] for stage in stages},
+        "costs": {stage: [1.0, cpu, instructions] for stage in stages},
         "outputs": outputs,
     }))
 
@@ -94,3 +94,41 @@ def test_parallel_gate_ignores_only_sequence_numbers_between_songs(tmp_path):
         conn.execute("UPDATE loadouts SET meta_seq=999 WHERE meta_seq=(SELECT MIN(meta_seq) FROM loadouts)")
         conn.commit()
         assert gate._rows(path, "rows", local_order=True) != expected
+
+
+@pytest.mark.parametrize("instructions", [100.0, 0.0])
+def test_doubled_cpu_time_fails_even_with_fixed_or_unavailable_instructions(tmp_path, capsys, instructions):
+    _record(tmp_path, "base", {"rows/a": "1"}, cpu=1.0, instructions=instructions)
+    _record(tmp_path, "slow", {"rows/a": "1"}, cpu=2.0, instructions=instructions)
+
+    assert gate.compare("base", "slow", tmp_path) == 1
+    out = capsys.readouterr().out
+    assert "SLOWER CPU" in out
+
+
+def test_ab_uses_balanced_abba_order_and_clears_stale_rounds(tmp_path, monkeypatch):
+    stale = tmp_path / "runs" / "ab-base-9"
+    stale.mkdir(parents=True)
+    (stale / "record.json").write_text("{}")
+    order: list[str] = []
+
+    def fake_run(cmd, check=True):
+        label = cmd[cmd.index("record") + 1]
+        order.append(label)
+        _record(tmp_path, label, {"rows/a": "1"})
+
+    def fake_record(label, root):
+        order.append(label)
+        _record(root, label, {"rows/a": "1"})
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(gate, "record", fake_record)
+
+    assert gate.ab(tmp_path, 4, tmp_path) == 0
+    assert not stale.exists()
+    assert order == [
+        "ab-base-1", "ab-candidate-1",
+        "ab-candidate-2", "ab-base-2",
+        "ab-base-3", "ab-candidate-3",
+        "ab-candidate-4", "ab-base-4",
+    ]
