@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from gear_optimizer.core.jit_setup import jit
+from gear_optimizer.core.jit_setup import active_parallel_threads, bounded_threads, jit, prange
 from gear_optimizer.rules import GEM_BUDGET, MAX_STAT
 
 from .exact_bnb import great_cost
@@ -148,40 +148,35 @@ def _clip(lo, hi, phi, beta, delta, penalty):
 
 
 @jit()
-def inverse(shapes, cells, base, curves, rule, price, min_s):
-    """Intersect score inequalities in Perfect power. Union the surviving ranges over destinations.
-
-    Supports interior destinations (0 <= x, y, t, f < MAX_STAT) and FM-clamped destinations (y == MAX_STAT)
-    when x, t, f < MAX_STAT and pre-gem stats are nonnegative.
-    """
-    eff, great = shapes
-    cm, fm = curves
+def _inverse_worker(
+    u_start, u_step, eff, great, cells, base, cm, fm, rule, price, min_s, table, need, spans,
+):
     floor, margin, cost, ceiling = rule
     min_cm, min_y, min_t, min_f = min_s
-    need = np.full((len(_PAIRS), L, L), 1e18)
-    power = ceiling
-    for u, (t, f, _, _, x0, y0, x1, y1) in enumerate(cells):
-        for x in range(x0, x1 + 1):
-            for y in range(y0, y1 + 1):
-                spend = x * price[1] + y * price[2] + t * price[3] + f * price[4]
-                power = min(power, spend + floor / _shape_value(eff[u], cm[x], fm[y]))
-    table = _options(cells, base, curves, price, (power, ceiling), min_y, min_t, min_f)
-    # Axis 3: 0..2 = (y <= cy, ry=0..2), 3..5 = (cy < y < MAX_STAT, ry=0..2), 6 = (pre-gem y >= MAX_STAT).
-    spans = np.full((L, 3, 3, 7, 4, 2), 1e18)
-    spans[..., 1] = -1e18
     escape = np.empty(2)
     # Hoist all O(L) need-interval writes out of the inner (x, y) loop into O(1) per-(c, ry) accumulators.
     ff_hi = np.empty((L, 3), np.float64)
     ff_lo = np.empty((L, 3), np.float64)
     ft_acc = np.empty((L, 3, 4), np.float64)
     fm_hi = np.empty((L, L), np.float64)
-    for u, (t, f, mint, minf, x0, y0, x1, y1) in enumerate(cells):
+    bs_f_arr = np.empty(L, np.float64)
+    bs_n_arr = np.empty(L, np.float64)
+    p1 = price[1]
+    p2 = price[2]
+    step_p2 = 3.0 * p2
+    nonneg_p = p1 >= 0.0 and p2 >= 0.0
+    n_cells = len(cells)
+    for u in range(u_start, n_cells, u_step):
+        t, f, mint, minf, x0, y0, x1, y1 = cells[u]
         bs = base[t, f]
         rt, rf = t % 3, f % 3
         c_lo = min_cm
         c_hi = x1
         y_int_hi = min(y1, MAX_STAT - 1)
         for c in range(c_lo, c_hi + 1):
+            cmc_u = cm[c]
+            bs_f_arr[c] = (bs[0] * cmc_u + bs[2]) * 0.99998
+            bs_n_arr[c] = (bs[1] * cmc_u + bs[3]) * 0.99998
             for ry in range(3):
                 ff_hi[c, ry] = 1e18
                 ff_lo[c, ry] = 1e18
@@ -191,38 +186,54 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                 ft_acc[c, ry, 3] = 1e18
             for y in range(y0, y1 + 1):
                 fm_hi[c, y] = 1e18
-            # If y == MAX_STAT is active, pre-gem FM in [0..MAX_STAT-1] of any residue can clamp to MAX_STAT.
             if y1 >= MAX_STAT:
                 fm_hi[c, MAX_STAT - 3] = 1e18
                 fm_hi[c, MAX_STAT - 2] = 1e18
                 fm_hi[c, MAX_STAT - 1] = 1e18
                 fm_hi[c, MAX_STAT] = 1e18
-        # Both timing coordinates must reach the same cell, even if no Base witness fits.
         threshold_tf = 1e18
         for x in range(x0, x1 + 1):
             for y in range(y0, y1 + 1):
                 phi = _shape_value(eff[u], cm[x], fm[y]) * 1.00002
                 penalty = _shape_value(great[u], cm[x], fm[y]) * cost * 0.99998
-                spend = x * price[1] + y * price[2] + t * price[3] + f * price[4]
+                spend = x * p1 + y * p2 + t * price[3] + f * price[4]
                 lo = max(0.0, (floor + penalty - margin) / phi - 0.1)
                 hi = ceiling - spend + 0.1
                 if hi < lo:
                     continue
+                pen_m = penalty - margin
                 for c in range(x, c_lo - 1, -2):
                     k = (x - c) // 2
-                    # A loadout spending k combo gems can refund any prefix of them.
-                    # Keep timing fixed, replacing the refund by fever multiplier and element gems.
                     cmc = cm[c]
-                    bs_f = (bs[0] * cmc + bs[2]) * 0.99998
-                    bs_n = (bs[1] * cmc + bs[3]) * 0.99998
+                    bs_f = bs_f_arr[c]
+                    bs_n = bs_n_arr[c]
                     j_max = min(k, (MAX_STAT - 1 - y) // 3) if y < MAX_STAT else 0
-                    for j in range(j_max + 1):
-                        beta = bs_f * fm[y + 3 * j] + bs_n
-                        lo, hi = _clip(lo, hi, phi, beta, 2 * k * price[1] - 3 * j * price[2], penalty - margin)
+                    d0 = 2.0 * k * p1
+                    beta_hi = bs_f * fm[y + 3 * j_max] + bs_n
+                    if not (
+                        nonneg_p
+                        and phi > beta_hi
+                        and beta_hi * (lo + d0) + pen_m <= lo * phi * (1.0 - 1e-12) - 1e-12
+                    ):
+                        lo, hi = _clip(lo, hi, phi, bs_f * fm[y] + bs_n, d0, pen_m)
                         if hi < lo:
                             break
-                    if hi < lo:
-                        break
+                        if j_max > 0:
+                            lo, hi = _clip(lo, hi, phi, beta_hi, d0 - j_max * step_p2, pen_m)
+                            if hi < lo:
+                                break
+                            if j_max > 1 and not (
+                                nonneg_p
+                                and phi > beta_hi
+                                and beta_hi * max(0.0, lo + d0 - step_p2) + pen_m <= lo * phi * (1.0 - 1e-12) - 1e-12
+                            ):
+                                for j in range(1, j_max):
+                                    beta = bs_f * fm[y + 3 * j] + bs_n
+                                    lo, hi = _clip(lo, hi, phi, beta, d0 - j * step_p2, pen_m)
+                                    if hi < lo:
+                                        break
+                                if hi < lo:
+                                    break
                     s_lo = spend + lo
                     threshold_tf = min(threshold_tf, s_lo)
                     if y < MAX_STAT:
@@ -236,8 +247,6 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                         if s_lo < ff_hi[c, ry]:
                             ff_hi[c, ry] = s_lo
                         escape[0] = escape[1] = 1e18
-                        # All matching starts up to cy share one proof. Above it, targeting
-                        # y itself works for the entire remaining residue class.
                         for raised in range(1 + (y > cy)):
                             pre = y if raised else cy
                             window = spans[c, rt, rf, ry + 3 * raised]
@@ -248,7 +257,7 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                                 yy, tt, ff, beta, bc = witness[i]
                                 lower, upper = lo, hi
                                 if beta > 0 and yy >= pre:
-                                    lower, upper = _clip(lo, hi, phi, beta, spend - bc, penalty - margin)
+                                    lower, upper = _clip(lo, hi, phi, beta, spend - bc, pen_m)
                                 if (
                                     beta > 0
                                     and yy != pre
@@ -257,7 +266,7 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                                 ):
                                     alt = _shape_value(base[int(tt), int(ff)], cmc, fm[pre]) * 0.99998
                                     lower, upper = _clip(
-                                        lower, upper, phi, alt, spend - bc + (yy - pre) * price[2], penalty - margin
+                                        lower, upper, phi, alt, spend - bc + (yy - pre) * p2, pen_m
                                     )
                                 if lower <= upper:
                                     escape[i] = min(escape[i], lower)
@@ -273,7 +282,6 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                                         fm_hi[c, y] = s_low
                                 elif s_low < ff_lo[c, ry]:
                                     ff_lo[c, ry] = s_low
-                        # Accumulate the four witness-mask cases for FT escape in O(1).
                         v0 = s_lo
                         v1 = spend + max(lo, escape[0])
                         v2 = spend + max(lo, escape[1])
@@ -287,15 +295,13 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                         if v3 < ft_acc[c, ry, 3]:
                             ft_acc[c, ry, 3] = v3
                     else:
-                        # y == MAX_STAT (clamped FM): every pre-gem FM residue ry in 0..2 can clamp to 160
-                        # with exact gem overshoot ey = (ry - MAX_STAT) % 3, plus pre-gem FM >= MAX_STAT (col 6).
                         for ry in range(3):
                             ey = (ry - MAX_STAT) % 3
-                            spend_ry = spend + ey * price[2]
+                            spend_ry = spend + ey * p2
                             hi_ry = ceiling - spend_ry + 0.1
                             if hi_ry < lo:
                                 continue
-                            y_top = MAX_STAT - 3 + ey  # 157, 158, or 159 (largest pre-gem < 160 with residue ry)
+                            y_top = MAX_STAT - 3 + ey
                             witness = table[c, rt, rf, ry]
                             cy = y_top
                             for i in range(2):
@@ -306,8 +312,6 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                             if s_lo_ry < ff_hi[c, ry]:
                                 ff_hi[c, ry] = s_lo_ry
                             escape[0] = escape[1] = 1e18
-                            # raised == 0: pre-gem FM <= cy (Base witnesses at yy <= 159 don't clamp)
-                            # raised == 1: cy < pre-gem FM <= y_top (Base keeps same g_fm to clamp at 160)
                             for raised in range(1 + (y_top > cy)):
                                 window = spans[c, rt, rf, ry + 3 * raised]
                                 window[0, 0] = min(window[0, 0], s_lo_ry)
@@ -318,7 +322,7 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                                     lower, upper = lo, hi_ry
                                     if raised == 0:
                                         if beta > 0 and yy >= cy:
-                                            lower, upper = _clip(lo, hi_ry, phi, beta, spend_ry - bc, penalty - margin)
+                                            lower, upper = _clip(lo, hi_ry, phi, beta, spend_ry - bc, pen_m)
                                         if (
                                             beta > 0
                                             and yy != cy
@@ -327,12 +331,11 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                                         ):
                                             alt = _shape_value(base[int(tt), int(ff)], cmc, fm[cy]) * 0.99998
                                             lower, upper = _clip(
-                                                lower, upper, phi, alt, spend_ry - bc + (yy - cy) * price[2], penalty - margin
+                                                lower, upper, phi, alt, spend_ry - bc + (yy - cy) * p2, pen_m
                                             )
                                     else:
                                         if beta > 0 and yy >= y_top:
-                                            lower, upper = _clip(lo, hi_ry, phi, beta, spend_ry - bc, penalty - margin)
-                                        # Base at (c, MAX_STAT, tt, ff) uses the same g_fm as FG (for s_y >= cy + 3).
+                                            lower, upper = _clip(lo, hi_ry, phi, beta, spend_ry - bc, pen_m)
                                         min_sy = max(min_y, cy + 3)
                                         if (
                                             beta > 0
@@ -341,11 +344,9 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                                         ):
                                             alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * 0.99998
                                             delta160 = (
-                                                (x - c) * price[1] + (t - tt) * price[3] + (f - ff) * price[4]
+                                                (x - c) * p1 + (t - tt) * price[3] + (f - ff) * price[4]
                                             )
-                                            lower, upper = _clip(
-                                                lower, upper, phi, alt160, delta160, penalty - margin
-                                            )
+                                            lower, upper = _clip(lower, upper, phi, alt160, delta160, pen_m)
                                     if lower <= upper:
                                         escape[i] = min(escape[i], lower)
                                         window[i + 1, 0] = min(window[i + 1, 0], spend_ry + lower)
@@ -373,7 +374,6 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                             if v3 < ft_acc[c, ry, 3]:
                                 ft_acc[c, ry, 3] = v3
 
-                        # Pre-gem FM >= MAX_STAT (g_fm == 0 in both FG and Base; col 6 uses ry_ref = MAX_STAT % 3 = 1).
                         ry_ref = MAX_STAT % 3
                         witness = table[c, rt, rf, ry_ref]
                         window = spans[c, rt, rf, 6]
@@ -389,8 +389,8 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                                 and max(0, int(tt) - min_t) + max(0, int(ff) - min_f) <= 3 * GEM_BUDGET
                             ):
                                 alt160 = _shape_value(base[int(tt), int(ff)], cmc, fm[MAX_STAT]) * 0.99998
-                                delta160 = (x - c) * price[1] + (t - tt) * price[3] + (f - ff) * price[4]
-                                lower, upper = _clip(lo, hi, phi, alt160, delta160, penalty - margin)
+                                delta160 = (x - c) * p1 + (t - tt) * price[3] + (f - ff) * price[4]
+                                lower, upper = _clip(lo, hi, phi, alt160, delta160, pen_m)
                             if lower <= upper:
                                 escape[i] = min(escape[i], lower)
                                 window[i + 1, 0] = min(window[i + 1, 0], spend + lower)
@@ -402,7 +402,6 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                             window[3, 1] = max(window[3, 1], spend + high)
                             if s_low < fm_hi[c, MAX_STAT]:
                                 fm_hi[c, MAX_STAT] = s_low
-                        # Fold pre-gem FM >= MAX_STAT FT/FF escape thresholds into ry_ref (ey=0 -> spend).
                         if s_lo < ff_hi[c, ry_ref]:
                             ff_hi[c, ry_ref] = s_lo
                         v0 = s_lo
@@ -417,7 +416,6 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                             ft_acc[c, ry_ref, 2] = v2
                         if v3 < ft_acc[c, ry_ref, 3]:
                             ft_acc[c, ry_ref, 3] = v3
-        # Flush hoisted interval minima once per (c, ry) in O(L^2) total per surface.
         for c in range(c_lo, c_hi + 1):
             if y1 >= MAX_STAT and fm_hi[c, MAX_STAT] < need[0, c, MAX_STAT]:
                 need[0, c, MAX_STAT] = fm_hi[c, MAX_STAT]
@@ -440,7 +438,6 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                     for pre in range(cf, minf - 1, -3):
                         if vl < need[2, c, pre]:
                             need[2, c, pre] = vl
-                # Suffix minimum along stride-3 FM coordinates above wy.
                 y_scan_hi = (MAX_STAT - 3 + ((ry - MAX_STAT) % 3)) if y1 >= MAX_STAT else y_int_hi
                 y_last = y_scan_hi - ((y_scan_hi - ry) % 3)
                 if y_last >= y0 or y1 >= MAX_STAT:
@@ -451,7 +448,6 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
                                 cur = fm_hi[c, stat]
                             if cur < need[0, c, stat]:
                                 need[0, c, stat] = cur
-                # Flush FT escape across (max(mint - 1, ct), t].
                 if ft_acc[c, ry, 0] < 1e18:
                     t0, t1 = witness[0, 1], witness[1, 1]
                     for pre in range(t, max(mint - 1, ct), -3):
@@ -462,6 +458,70 @@ def inverse(shapes, cells, base, curves, rule, price, min_s):
         for i in range(t, mint - 1, -3):
             for j in range(f, minf - 1, -3):
                 need[3, i, j] = min(need[3, i, j], threshold_tf)
+
+
+@jit()
+def _inverse_options(eff, cells, base, cm, fm, floor, ceiling, price, min_s):
+    _, min_y, min_t, min_f = min_s
+    power = ceiling
+    for u in range(len(cells)):
+        t, f, _, _, x0, y0, x1, y1 = cells[u]
+        for x in range(x0, x1 + 1):
+            for y in range(y0, y1 + 1):
+                spend = x * price[1] + y * price[2] + t * price[3] + f * price[4]
+                power = min(power, spend + floor / _shape_value(eff[u], cm[x], fm[y]))
+    return _options(cells, base, (cm, fm), price, (power, ceiling), min_y, min_t, min_f)
+
+
+@jit()
+def inverse(shapes, cells, base, curves, rule, price, min_s):
+    """Intersect score inequalities in Perfect power. Union the surviving ranges over destinations.
+
+    Supports interior destinations (0 <= x, y, t, f < MAX_STAT) and FM-clamped destinations (y == MAX_STAT)
+    when x, t, f < MAX_STAT and pre-gem stats are nonnegative.
+    """
+    eff, great = shapes
+    cm, fm = curves
+    floor, _, _, ceiling = rule
+    table = _inverse_options(eff, cells, base, cm, fm, floor, ceiling, price, min_s)
+    need = np.full((len(_PAIRS), L, L), 1e18)
+    spans = np.full((L, 3, 3, 7, 4, 2), 1e18)
+    spans[..., 1] = -1e18
+    _inverse_worker(0, 1, eff, great, cells, base, cm, fm, rule, price, min_s, table, need, spans)
+    return need, table, spans
+
+
+@jit(parallel=True)
+def _inverse_parallel(shapes, cells, base, curves, rule, price, min_s, n_workers):
+    """Deterministic parallel `inverse()` splitting cells strided across `n_workers` with associative min/max merge."""
+    eff, great = shapes
+    cm, fm = curves
+    floor, _, _, ceiling = rule
+    table = _inverse_options(eff, cells, base, cm, fm, floor, ceiling, price, min_s)
+    needs = np.full((n_workers, len(_PAIRS), L, L), 1e18)
+    spans_all = np.full((n_workers, L, 3, 3, 7, 4, 2), 1e18)
+    spans_all[..., 1] = -1e18
+    for w in prange(n_workers):
+        _inverse_worker(w, n_workers, eff, great, cells, base, cm, fm, rule, price, min_s, table, needs[w], spans_all[w])
+    need = needs[0]
+    spans = spans_all[0]
+    for w in range(1, n_workers):
+        nw = needs[w]
+        for a in range(len(_PAIRS)):
+            for i in range(L):
+                for j in range(L):
+                    if nw[a, i, j] < need[a, i, j]:
+                        need[a, i, j] = nw[a, i, j]
+        sw = spans_all[w]
+        for c in range(L):
+            for rt in range(3):
+                for rf in range(3):
+                    for col in range(7):
+                        for m in range(4):
+                            if sw[c, rt, rf, col, m, 0] < spans[c, rt, rf, col, m, 0]:
+                                spans[c, rt, rf, col, m, 0] = sw[c, rt, rf, col, m, 0]
+                            if sw[c, rt, rf, col, m, 1] > spans[c, rt, rf, col, m, 1]:
+                                spans[c, rt, rf, col, m, 1] = sw[c, rt, rf, col, m, 1]
     return need, table, spans
 
 
@@ -692,11 +752,18 @@ def build(region, dual, p, curves, tk):
     top = priced_items(dual.space, price) + GEM_BUDGET * gain + conjugate
     w = items[:, 5] + items[:, :5] @ price
     min_s = (int(dual.min_s[1]), int(dual.min_s[2]), int(dual.min_s[3]), int(dual.min_s[4]))
-    need, opts, spans = inverse(
+    inv_args = (
         (eff, great), grid, _base_shapes(base),
         (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"]),
         (tk, float(margin), float(cost), float(top)), price, min_s,
     )
+    xy_pts = int(((grid[:, 6] - grid[:, 4] + 1) * (grid[:, 7] - grid[:, 5] + 1)).sum())
+    n_w = active_parallel_threads(min(4, len(grid)))
+    if n_w > 1 and len(grid) >= 8 and xy_pts >= 20_000:
+        with bounded_threads(n_w):
+            need, opts, spans = _inverse_parallel(*inv_args, n_w)
+    else:
+        need, opts, spans = inverse(*inv_args)
     limits = propagate(need, items, starts, w, top, clamp_fm)
     return ProjectionGate(
         limits, opts, spans, points, top - conjugate,

@@ -27,14 +27,19 @@ prange = numba.prange
 _PARALLEL_CAP = performance_core_count() if sys.platform == "darwin" else 0
 
 
+def active_parallel_threads(cap: int) -> int:
+    """Return effective Numba parallel threads capped at `cap` (and P-cores on macOS)."""
+    target = min(numba.get_num_threads(), cap)
+    if _PARALLEL_CAP > 0:
+        target = min(target, _PARALLEL_CAP)
+    return max(1, target)
+
+
 @contextmanager
 def bounded_threads(count: int):
     """Limit this thread's parallel regions while other GPU leases are active (and stay on P-cores on macOS)."""
     previous = numba.get_num_threads()
-    target = min(previous, count)
-    if _PARALLEL_CAP > 0:
-        target = min(target, _PARALLEL_CAP)
-    numba.set_num_threads(max(1, target))
+    numba.set_num_threads(active_parallel_threads(count))
     try:
         yield
     finally:
@@ -50,4 +55,4 @@ def jit(nopython: bool = True, cache: bool = True, nogil: bool = True, inline: s
     return numba.jit(nopython=nopython, cache=cache, nogil=nogil, inline=inline, parallel=parallel)
 
 
-__all__ = ["bounded_threads", "jit", "prange", "set_num_threads"]
+__all__ = ["active_parallel_threads", "bounded_threads", "jit", "prange", "set_num_threads"]

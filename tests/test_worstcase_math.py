@@ -810,3 +810,41 @@ def test_gpu_pincer_candidate_log_and_overflow_tiebreak_match_cpu_exact(monkeypa
     assert int(fields.vor_c_any_need[0]) == 1
     assert gpu_fm_ovf.witnesses[0].tolist() == [0, 20, 20]
     assert gpu_fm_ovf.alive is not None and bool(gpu_fm_ovf.alive.all())
+
+
+def test_projection_inverse_o1_jskip_and_parallel_match_exact() -> None:
+    """`projection._inverse_parallel` must produce bit-identical `(need, table, spans)` to single-thread `inverse`,
+    and the O(1) algebraic `j`-loop skip must match brute-force `_clip` over all `j in 0..j_max`."""
+    from gear_optimizer.core.jit_setup import bounded_threads
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+    from gear_optimizer.solver import projection
+    from tests.test_exact_bnb import _synthetic_inputs
+
+    inputs, _, _ = _synthetic_inputs("Rush", "Chill", seed=77, mode="precise", n_minis=4, burst_chart=True)
+    curves = stat_curves()
+    payload = build_timeline_payload(inputs.timed_song, curves)
+    base = projection._base_shapes((
+        payload.grid_frontier_offset[0], payload.grid_frontier_count[0],
+        payload.grid_frontier_body_fever_pool[0], payload.grid_frontier_body_normal_pool[0],
+        payload.grid_frontier_head_coeffs_pool[0],
+    ))
+    n_cells = 16
+    eff = np.tile(np.array([[150.0, 50.0, 15.0, 10.0]], dtype=np.float32), (n_cells, 1))
+    grt = np.tile(np.array([[2.0, 1.5, 1.0, 0.5]], dtype=np.float32), (n_cells, 1))
+    cells = np.empty((n_cells, 8), dtype=np.int32)
+    for i in range(n_cells):
+        t, f = 35 + (i % 4) * 9, 35 + (i // 4) * 9
+        # Include both interior FM and clamped FM == MAX_STAT cells.
+        y1 = MAX_STAT if i % 4 == 3 else 110
+        cells[i] = [t, f, 10, 10, 35, 35, 70, y1]
+    price = np.array([1.0, 3.0, 4.0, 4.0, 4.0], dtype=np.float64)
+    rule = (80_000.0, 104.0, 40.0, 2200.0)
+    min_s = (10, 10, 10, 10)
+    cm_fm = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
+
+    r1 = projection.inverse((eff, grt), cells, base, cm_fm, rule, price, min_s)
+    with bounded_threads(4):
+        r4 = projection._inverse_parallel((eff, grt), cells, base, cm_fm, rule, price, min_s, 4)
+    assert np.array_equal(r1[0], r4[0])
+    assert np.array_equal(r1[1], r4[1])
+    assert np.array_equal(r1[2], r4[2])
