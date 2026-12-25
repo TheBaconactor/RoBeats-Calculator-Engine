@@ -1169,8 +1169,12 @@ def test_fg_scoring_switches_evaluation_order_at_the_board_floor(monkeypatch):
     assert calls_late == [("fg", [120, 120, 120]), ("base", 2)]
     assert early_board == late_board
 
-    monkeypatch.setattr("gear_optimizer.solver.exact_fg_scoring.FG_MAX_BATCH", len(genomes))
+    capacity = "gear_optimizer.solver.exact_fg_scoring.FG_MAX_BATCH"
+    monkeypatch.setattr(capacity, 2 * len(genomes) + 1)
+    assert run(120) == (calls_late, early_board)
+    monkeypatch.setattr(capacity, 2 * len(genomes))
     assert run(0, streamed=True) == (calls_early, early_board)
+    assert run(120, streamed=True) == ([("base", 3), ("fg", [120, 120, 141])], early_board)
 
 
 def test_pincer_frontier_preserves_crossings_ties_and_distinct_timing_cells():
