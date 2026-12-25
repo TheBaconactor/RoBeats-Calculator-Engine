@@ -795,3 +795,18 @@ def test_gpu_pincer_candidate_log_and_overflow_tiebreak_match_cpu_exact(monkeypa
     assert int(fields.vor_c_any_need[0]) == 1
     assert gpu_ovf.witnesses[0].tolist() == [0, 30, 30]
     assert gpu_ovf.alive is not None and bool(gpu_ovf.alive.all())
+
+    # Case 3: Overflow under FM-chunk parallelism (`n_rows < 2048`, `n_ftiles > 1`) must still pick minimum (u, cm, fm).
+    n_fm_ovf = 128
+    eff_const = np.tile(np.array([[0.0, 0.0, 0.0, 100.0]], dtype=np.float32), (n_fm_ovf, 1))
+    grt_const = np.zeros((n_fm_ovf, 4), dtype=np.float32)
+    req_fm_ovf = PincerScanRequest(
+        inputs.timed_song.timeline_key, payload, (eff_const, grt_const, mm_ovf[:n_fm_ovf]),
+        PincerDual(lams_z, mus_z, ve[:1], vf[:1], elem_cost, free_cost),
+        (20, 20, 20, 35), 1.0, 10.0, 50.0, 10, 10, 6.0, 6.0,
+        do_sub=False, want_alive=True, stride=1, do_timing=False,
+    )
+    gpu_fm_ovf = voronoi_pincer_scan(req_fm_ovf, lambda: False)
+    assert int(fields.vor_c_any_need[0]) == 1
+    assert gpu_fm_ovf.witnesses[0].tolist() == [0, 20, 20]
+    assert gpu_fm_ovf.alive is not None and bool(gpu_fm_ovf.alive.all())

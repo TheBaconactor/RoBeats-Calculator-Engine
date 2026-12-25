@@ -206,6 +206,22 @@ def _pincer_eval_tile(
 
 
 @ti.func
+def _pincer_fm_chunk(spec: VoronoiPincerSpec, n_cm: ti.i32) -> ti.i32:
+    """Per-thread FM span: 1-2 tiles on under-saturated small grids, 8-tile strips on medium grids, full row on large grids."""
+    n_rows = spec.n_u * n_cm
+    fm_span = spec.max_fm - spec.min_fm + 1
+    chunk = fm_span
+    if spec.track_rows == 0:
+        if n_rows < 2048:
+            chunk = spec.stride
+        elif n_rows < 8192:
+            chunk = 2 * spec.stride
+        elif n_rows < 16384:
+            chunk = 8 * spec.stride
+    return ti.max(1, chunk)
+
+
+@ti.func
 def _pincer_scan_row(
     spec: VoronoiPincerSpec, eff: _F32_ROWS, great: _F32_ROWS, bounds: _I32_ROWS,
     tid: ti.i32,
@@ -214,24 +230,30 @@ def _pincer_scan_row(
     target_sl: ti.i32,
     spans: ti.types.ndarray(dtype=ti.i32, ndim=2),
 ) -> ti.i32:
-    """Evaluate one Pincer (u, cm-strip) row in scan, tie-break, or witness-extract mode."""
+    """Evaluate one Pincer (u, cm-strip[, fm-chunk]) task in scan, tie-break, or witness-extract mode."""
     stride = spec.stride
     n_cm = (spec.max_cm - spec.min_cm) // stride + 1
     tile_span = 8 * stride
+    fm_chunk = _pincer_fm_chunk(spec, n_cm)
+    n_ftiles = (spec.max_fm - spec.min_fm) // fm_chunk + 1
     corner_only = stride > 1 and spec.do_sub == 0
     f_min, f_max = fields.ref_fm_field[spec.min_fm], fields.ref_fm_field[spec.max_fm]
     pos_c = ti.i32(1) if spec.c_pp >= 0.0 else ti.i32(0)
     sd_gains = ti.Vector([
         spec.margin, spec.w_ov_minus_ff, spec.w_ov_minus_ft, spec.w_ov_minus_ff_pos, spec.w_ov_minus_ft_pos,
     ])
-    u = tid // n_cm
-    cm0 = spec.min_cm + (tid - u * n_cm) * stride
+    row_tid = tid // n_ftiles
+    ftile = tid - row_tid * n_ftiles
+    u = row_tid // n_cm
+    c_idx = row_tid - u * n_cm
+    cm0 = spec.min_cm + c_idx * stride
     cm1 = ti.min(cm0 + stride - 1, spec.max_cm)
     found, row_ok = ti.i32(0), ti.i32(1)
-    fm_start, fm_end = spec.min_fm, spec.max_fm
+    fm_start = spec.min_fm + ftile * fm_chunk
+    fm_end = spec.max_fm if n_ftiles == 1 else ti.min(fm_start + fm_chunk - 1, spec.max_fm)
     if ti.static(mode == _WITNESS_SCAN):
         if spec.track_rows:
-            span = spans[spec.u_offset + u, tid % n_cm]
+            span = spans[spec.u_offset + u, c_idx]
             fm_start = ti.max(fm_start, span >> 8)
             fm_end = ti.min(fm_end, span & 255)
             if fm_start > fm_end:
@@ -252,7 +274,7 @@ def _pincer_scan_row(
     cv_g = cv0 if pos_c != 0 else cv1
     al, be = sh[0] * cv1 + sh[2], sh[1] * cv1 + sh[3]
     ga_r, gb_r = sg[0] * cv_g + sg[2], sg[1] * cv_g + sg[3]
-    if row_ok != 0:
+    if row_ok != 0 and n_ftiles == 1:
         row_tile = ti.Vector([cm0, cm1, spec.min_fm, spec.max_fm])
         req_row = (spec.threshold + spec.c_pp * (ga_r * (f_min if pos_c != 0 else f_max) + gb_r)) / (al * f_max + be) - 0.05 + sl_floor
         for j in range(spec.n_j):
@@ -273,14 +295,15 @@ def _pincer_scan_row(
             ])
         row_fm_lo, row_fm_hi = MAX_STAT, -1
         prev_m, prev_sl = ti.i32(-1), ti.i32(-1)
-        fm0 = spec.min_fm + ((fm_start - spec.min_fm) // tile_span) * tile_span
+        blk_span = tile_span if n_ftiles == 1 else fm_chunk
+        fm0 = spec.min_fm + ((fm_start - spec.min_fm) // blk_span) * blk_span
         while fm0 <= fm_end and found == 0:
-            fm1 = ti.min(fm0 + tile_span - 1, spec.max_fm)
+            fm1 = ti.min(fm0 + blk_span - 1, spec.max_fm)
             t_ok = ti.i32(1)
             if ti.static(mode == _WITNESS_TIEBREAK):
                 if fm1 < fields.vor_box[2] or fm0 > fields.vor_box[3]:
                     t_ok = 0
-            if t_ok != 0:
+            if t_ok != 0 and fm1 - fm0 >= stride:
                 ff0_v, ff1_v = fields.ref_fm_field[fm0], fields.ref_fm_field[fm1]
                 phi_t_hi = al * ff1_v + be
                 c_psi_t_lo = spec.c_pp * (ga_r * (ff0_v if pos_c != 0 else ff1_v) + gb_r)
@@ -340,12 +363,12 @@ def _pincer_scan_row(
                                 if fm_b > row_fm_hi:
                                     row_fm_hi = fm_b
                     fm_a += stride
-            fm0 += tile_span
+            fm0 += blk_span
         if ti.static(mode == _WITNESS_SCAN):
             if row_fm_hi >= 0:
                 _update_scan_box(u, cm0, cm1, row_fm_lo, row_fm_hi)
             if spec.track_rows:
-                spans[spec.u_offset + u, tid % n_cm] = (row_fm_lo << 8) | ti.max(0, row_fm_hi)
+                spans[spec.u_offset + u, c_idx] = (row_fm_lo << 8) | ti.max(0, row_fm_hi)
     return found
 
 
@@ -398,7 +421,10 @@ def _voronoi_pincer_chunk_body(
     eff: _F32_ROWS, great: _F32_ROWS, bounds: _I32_ROWS,
 ):
     n_cm = (spec.max_cm - spec.min_cm) // spec.stride + 1
-    n_tid = spec.n_u * n_cm
+    fm_chunk = _pincer_fm_chunk(spec, n_cm)
+    n_ftiles = (spec.max_fm - spec.min_fm) // fm_chunk + 1
+    u_stride = n_cm * n_ftiles
+    n_tid = spec.n_u * u_stride
     _reset_chunk_witnesses(spec.n_j, spec.n_u)
     for tid in range(n_tid):
         _pincer_scan_row(spec, eff, great, bounds, tid, _WITNESS_SCAN, 0, 0, spans)
@@ -419,7 +445,7 @@ def _voronoi_pincer_chunk_body(
                         if ktid < best_tid or (ktid == best_tid and kfm < best_fm):
                             best_tid, best_fm, best_slot = ktid, kfm, cslot
                 if best_slot >= 0:
-                    w_u_loc = best_tid // n_cm
+                    w_u_loc = best_tid // u_stride
                     w_cm = fields.vor_cand[best_slot, 2]
                     w_fm = fields.vor_cand[best_slot, 3]
                     w_pft = fields.vor_cand[best_slot, 4]
