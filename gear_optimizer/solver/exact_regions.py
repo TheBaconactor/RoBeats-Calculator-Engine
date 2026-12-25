@@ -451,6 +451,9 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
             gate = project((sh_e, sh_g, u_mm, p_out.subboxes[-1]), dual)
             _stream_fg_pieces(pieces, stream_chunk, current_tk, eval_fg_fresh, _max_phi(sh_e, cur_box, curves), gate)
             return True
+        # Without a projection gate, probing at high slack overflows raw_limit and discards every row.
+        if float(np.diag(bounds[0]).max()) > 85.0 and current_tk() > 0.0:
+            return False
         capacity = min(stream_chunk, _PROBE_CHUNK if last_stride > 1 else _FG_STREAM_CHUNK)
         rows, done = _walk_pieces(pieces, capacity, raw_limit=capacity)
         if done and len(rows):
@@ -458,8 +461,9 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
         return done
 
     for restart in range(3):
-        init_sub = len(sh_e) <= 2048 and (cur_box[1] - cur_box[0] + 1) * (cur_box[3] - cur_box[2] + 1) <= 3500
-        st0 = _probe_stride(cur_box) if init_sub else _cut_stride(cur_box, len(sh_e))
+        area = (cur_box[1] - cur_box[0] + 1) * (cur_box[3] - cur_box[2] + 1)
+        direct_exact = depth > 0 and len(sh_e) <= 32 and area <= 3500
+        st0 = 1 if direct_exact else _cut_stride(cur_box, len(sh_e))
         if restart == 0 and d_bounds[0] >= 0:
             max_cost = great_cost(points[pp_box[1]])
             keep = _pincer_frontier(sh_e, sh_g, u_mm, curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"], cur_box, current_tk(), max_cost)
@@ -467,7 +471,7 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
                 sh_e, sh_g, u_mm = sh_e[keep], sh_g[keep], u_mm[keep]
                 cur_sid = next_surface_id()
         span_stride = 0
-        p_out = scan(init_sub, st0)
+        p_out = scan(st0 == 1, st0)
         if p_out is None:
             return
         cut_keys: set[tuple[int, ...]] = set()
@@ -515,7 +519,8 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
                 if max_sl <= _WIDE_SLACK and traverse(True):
                     return
                 break
-            p_out = scan(False, _cut_stride(cur_box, len(sh_e)))
+            next_st = min(last_stride, _cut_stride(cur_box, len(sh_e)))
+            p_out = scan(direct_exact and next_st == 1, next_st)
             if p_out is None:
                 return
 
