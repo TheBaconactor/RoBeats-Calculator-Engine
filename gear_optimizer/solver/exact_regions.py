@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from math import comb
 
 import numpy as np
 
@@ -67,16 +68,20 @@ def _pincer_frontier(eff, great, mm, combo, fever, box, threshold, cost):
     bounds = combo[box[0]], combo[box[1]], fever[box[2]], fever[box[3]]
     keep = np.empty(len(mm), dtype=np.int64)
     n = 0
+    cell_start = 0
     for i in range(len(mm)):
+        if n > cell_start and (mm[keep[cell_start], 0] != mm[i, 0] or mm[keep[cell_start], 2] != mm[i, 2]):
+            cell_start = n
         covered = False
-        while n:
-            k = keep[n - 1]
-            if mm[k, 0] != mm[i, 0] or mm[k, 2] != mm[i, 2]:
-                break
-            covered = _covers_shape(eff, great, k, i, bounds, threshold, cost)
+        w = cell_start
+        for pos in range(cell_start, n):
+            k = keep[pos]
+            if not covered and _covers_shape(eff, great, k, i, bounds, threshold, cost):
+                covered = True
             if covered or not _covers_shape(eff, great, i, k, bounds, threshold, cost):
-                break
-            n -= 1
+                keep[w] = k
+                w += 1
+        n = w
         if not covered:
             keep[n] = i
             n += 1
@@ -246,6 +251,39 @@ def _split_fg_children(region, dual, prices, witness):
     lower, upper = list(box), list(box)
     lower[2 * axis + 1], upper[2 * axis] = mid, mid + 1
     return (eff, great, mm, tuple(lower)), (eff, great, mm, tuple(upper))
+
+
+def _pool_exceeds(space: tuple, limit: int) -> bool:
+    starts = space[1]
+    total = comb(int(starts[7] - starts[6]), 3)
+    if total > limit:
+        return True
+    for s in range(6):
+        total *= max(1, int(starts[s + 1] - starts[s]))
+        if total > limit:
+            return True
+    return False
+
+
+def _split_boundary_children(region):
+    """Peel a mixed clamped boundary (`== MAX_STAT`) away from the unsaturated interior (`< MAX_STAT`)
+    so the interior child unlocks signed-price Pincer cuts and inverse FG projection."""
+    eff, great, mm, box = region
+    if box[0] < MAX_STAT <= box[1]:
+        return (eff, great, mm, (box[0], MAX_STAT - 1, box[2], box[3])), (
+            eff, great, mm, (MAX_STAT, box[1], box[2], box[3]),
+        )
+    if box[2] < MAX_STAT <= box[3]:
+        return (eff, great, mm, (box[0], box[1], box[2], MAX_STAT - 1)), (
+            eff, great, mm, (box[0], box[1], MAX_STAT, box[3]),
+        )
+    for col in (0, 2):
+        interior = mm[:, col] < MAX_STAT
+        if interior.any() and not interior.all():
+            return (eff[interior], great[interior], mm[interior], box), (
+                eff[~interior], great[~interior], mm[~interior], box,
+            )
+    return None
 
 
 def _cut_stride(box: tuple[int, int, int, int], n_u: int) -> int:
@@ -454,5 +492,11 @@ def _search_fg_region(region, dual, base_pincer, curves, ops, stream_chunk, dept
         if children is not None:
             child_pincer = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out.slacks)
             return children, child_pincer, sh_e, cur_sid
+
+    if depth < _MAX_SPLIT_DEPTH + 4 and _pool_exceeds(dual.space, stream_chunk):
+        boundary = _split_boundary_children((sh_e, sh_g, u_mm, cur_box))
+        if boundary is not None:
+            child_pincer = _inherit_pincer_cuts(root_base_n, (lams, mus, ve, vf), p_out.slacks)
+            return boundary, child_pincer, sh_e, cur_sid
 
     traverse(True, stream=True)

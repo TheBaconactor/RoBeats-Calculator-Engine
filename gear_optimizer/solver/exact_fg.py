@@ -164,7 +164,7 @@ def solve_fg_exact(
             reg_sid = next_surface_id()
             region = extract_at(t_start, ext_pair, reg_sid)
         if len(region[0]):
-            pool = fg_dual if cached_zero is not None else _filter_fg_dual(fg_dual, region[2], region[3])
+            pool = fg_dual if region is cached_zero else _filter_fg_dual(fg_dual, region[2], region[3])
             if pool is None:
                 continue
             costs, pincer = (base_costs, base_pincer) if pool is fg_dual else _init_pincer_dual(pool, points)

@@ -343,7 +343,11 @@ def voronoi_pincer_scan(
         raise RuntimeError("GpuExecutor aborted: before voronoi_pincer_scan")
 
     do_sub_i = 1 if do_sub else 0
-    need_pre_i = (1 if bool(np.any(mus[:, 3] != 0.0)) else 0) | (2 if bool(np.any(mus[:, 4] != 0.0)) else 0)
+    need_pre_i = (
+        3
+        if (do_sub or do_timing)
+        else ((1 if bool(np.any(mus[:, 3] != 0.0)) else 0) | (2 if bool(np.any(mus[:, 4] != 0.0)) else 0))
+    )
     stride_i = max(1, int(stride))
     n_cm_coarse = (max_cm - min_cm) // stride_i + 1
     use_gpu_spans = request.gpu_spans_mode != 0

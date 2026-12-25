@@ -45,7 +45,7 @@ def _base_pieces(space, curves, boxes, surfaces, dual, scan, threshold):
     values, prices, relief = dual
     vor = scan((shapes, mm), relief, (values, prices), box, (threshold, False))
     cut_cells = set()
-    for step in range(2):
+    for step in range(5):
         if vor[3][0] > vor[3][1]:
             return None
         if step and (np.diag(vor[0]).max() <= 70.0 or len(values) >= _MAX_VERTICES):

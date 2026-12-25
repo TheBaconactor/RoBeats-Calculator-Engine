@@ -145,19 +145,28 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
         order[s0:s1] = slot[np.argsort(-worth[slot, primary_j])]
 
     m_order = order[m0:]
-    for a in range(1, n_mini):
-        cur = m_order[a]
-        cw, cs, cid = worth[cur, primary_j], mini_sigs[orig_ids[cur]], orig_ids[cur]
-        b = a - 1
-        while b >= 0:
-            prev = m_order[b]
-            pw, ps, pid = worth[prev, primary_j], mini_sigs[orig_ids[prev]], orig_ids[prev]
-            if pw < cw - 1e-12 or (abs(pw - cw) <= 1e-12 and (ps > cs or (ps == cs and pid > cid))):
-                m_order[b + 1] = prev
-                b -= 1
-            else:
-                break
-        m_order[b + 1] = cur
+    # Sort minis in O(M log M) by descending worth, then refine only near-equal worth runs by (sig, orig_id).
+    m_order[:] = m_order[np.argsort(-worth[m_order, primary_j])]
+    a = 0
+    while a < n_mini:
+        b = a + 1
+        w0 = worth[m_order[a], primary_j]
+        while b < n_mini and abs(worth[m_order[b], primary_j] - w0) <= 1e-12:
+            b += 1
+        for i in range(a + 1, b):
+            cur = m_order[i]
+            cs, cid = mini_sigs[orig_ids[cur]], orig_ids[cur]
+            j = i - 1
+            while j >= a:
+                prev = m_order[j]
+                ps, pid = mini_sigs[orig_ids[prev]], orig_ids[prev]
+                if ps > cs or (ps == cs and pid > cid):
+                    m_order[j + 1] = prev
+                    j -= 1
+                else:
+                    break
+            m_order[j + 1] = cur
+        a = b
 
     gear, minis = order[:m0], order[m0:]
     gear_oid, mini_oid = orig_ids[gear], orig_ids[minis]
@@ -203,11 +212,88 @@ def _prep_piece_tables(items, starts, orig_ids, mini_sigs, bounds, primary_j, sl
 
 @jit(nopython=True, cache=True)
 def _timing_grid(cells):
-    """Invert live timing cells once, preserving each cell's own pre-gem floors and joint budget."""
+    """Invert live timing cells once, preserving each cell's own pre-gem floors and joint budget.
+
+    Uses an exact O(L^2) backward DP for interior uniform-floor cells when their span fits inside GEM_BUDGET,
+    falling back to cell-by-cell fill only for boundary/non-uniform/wide-span cells (bit-identical output).
+    """
     gain = STAT_GEM_GAIN_FEVER
     size = MAX_STAT + gain + 1
-    grid = np.full((size, size, 5), GEM_BUDGET + MAX_STAT + 1, dtype=np.int16)
-    for ft, ff, pre_ft, pre_ff, cm0, fm0, cm1, fm1 in cells:
+    inf = np.int16(GEM_BUDGET + MAX_STAT + 1)
+    grid = np.full((size, size, 5), inf, dtype=np.int16)
+    n_cells = len(cells)
+    if n_cells == 0:
+        return grid
+
+    # Identify the minimum pre-gem floors and interior span for the O(L^2) uniform-floor DP fast path.
+    base_pft = cells[0, 2]
+    base_pff = cells[0, 3]
+    max_ft = -1
+    max_ff = -1
+    dp_count = 0
+    for idx in range(n_cells):
+        pft, pff = cells[idx, 2], cells[idx, 3]
+        if pft < base_pft:
+            base_pft = pft
+        if pff < base_pff:
+            base_pff = pff
+    low_t = max(-gain, base_pft)
+    low_f = max(-gain, base_pff)
+    for idx in range(n_cells):
+        ft, ff, pft, pff = cells[idx, 0], cells[idx, 1], cells[idx, 2], cells[idx, 3]
+        if 0 < ft < MAX_STAT and 0 < ff < MAX_STAT and pft == base_pft and pff == base_pff:
+            dp_count += 1
+            if ft > max_ft:
+                max_ft = ft
+            if ff > max_ff:
+                max_ff = ff
+
+    use_dp = (
+        dp_count >= 16
+        and ((max_ft - low_t) // gain + (max_ff - low_f) // gain) <= GEM_BUDGET
+    )
+    if use_dp:
+        for idx in range(n_cells):
+            ft, ff, pft, pff, cm0, fm0, cm1, fm1 = cells[idx]
+            if 0 < ft < MAX_STAT and 0 < ff < MAX_STAT and pft == base_pft and pff == base_pff:
+                row = grid[ft + gain, ff + gain]
+                row[0] = np.int16(0)
+                if cm0 < row[1]:
+                    row[1] = np.int16(cm0)
+                if fm0 < row[2]:
+                    row[2] = np.int16(fm0)
+                if -cm1 < row[3]:
+                    row[3] = np.int16(-cm1)
+                if -fm1 < row[4]:
+                    row[4] = np.int16(-fm1)
+        for t in range(max_ft, low_t - 1, -1):
+            ti = t + gain
+            ti_next = ti + gain
+            has_t = t + gain <= max_ft
+            for f in range(max_ff, low_f - 1, -1):
+                fi = f + gain
+                fi_next = fi + gain
+                if has_t:
+                    n0 = grid[ti_next, fi, 0] + np.int16(1)
+                    if n0 < grid[ti, fi, 0]:
+                        grid[ti, fi, 0] = n0
+                    for k in range(1, 5):
+                        v = grid[ti_next, fi, k]
+                        if v < grid[ti, fi, k]:
+                            grid[ti, fi, k] = v
+                if f + gain <= max_ff:
+                    n0 = grid[ti, fi_next, 0] + np.int16(1)
+                    if n0 < grid[ti, fi, 0]:
+                        grid[ti, fi, 0] = n0
+                    for k in range(1, 5):
+                        v = grid[ti, fi_next, k]
+                        if v < grid[ti, fi, k]:
+                            grid[ti, fi, k] = v
+
+    for idx in range(n_cells):
+        ft, ff, pre_ft, pre_ff, cm0, fm0, cm1, fm1 = cells[idx]
+        if use_dp and 0 < ft < MAX_STAT and 0 < ff < MAX_STAT and pre_ft == base_pft and pre_ff == base_pff:
+            continue
         # Interior stats preserve their residue. At either clamp all residues can reach the cell.
         dt = 1 if ft == 0 or ft == MAX_STAT else gain
         df = 1 if ff == 0 or ff == MAX_STAT else gain
