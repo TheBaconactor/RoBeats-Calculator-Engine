@@ -67,7 +67,7 @@ class FgSearchState:
     all_fg: dict[tuple[int, ...], Any] = field(default_factory=dict)
     scored_eff: set[bytes] = field(default_factory=set)
     ineligible_eff: set[bytes] = field(default_factory=set)
-    ineligible_chunks: list[tuple[list[bytes], np.ndarray | None]] = field(default_factory=list)
+    ineligible_chunks: list[tuple[list[bytes], np.ndarray | None, np.ndarray | None]] = field(default_factory=list)
     ineligible_count: int = 0
     checked_floor: dict[tuple[int, ...], int] = field(default_factory=dict)
     tk: float = 0.0
@@ -76,13 +76,25 @@ class FgSearchState:
         """Materialize deferred `FG <= Base` chunks only when a refill pass actually runs."""
         if self.ineligible_chunks:
             inelig = self.ineligible_eff
-            for eks, perm in self.ineligible_chunks:
+            all_fg = self.all_fg
+            for eks, perm, chunk_stats in self.ineligible_chunks:
                 if len(inelig) >= _MAX_INELIGIBLE_EFF:
                     break
-                if perm is None:
-                    inelig.update(eks)
+                if chunk_stats is None:
+                    if perm is None:
+                        inelig.update(eks)
+                    else:
+                        inelig.update(eks[i] for i in perm.tolist())
+                elif perm is None:
+                    inelig.update(
+                        ek for ek, key in zip(eks, unpack_totals(chunk_stats), strict=True) if key not in all_fg
+                    )
                 else:
-                    inelig.update(eks[i] for i in perm.tolist())
+                    inelig.update(
+                        eks[i]
+                        for i, key in zip(perm.tolist(), unpack_totals(chunk_stats[perm]), strict=True)
+                        if key not in all_fg
+                    )
             self.ineligible_chunks.clear()
         return self.ineligible_eff
 
@@ -172,15 +184,17 @@ def _score_and_record_fg(
     base_res, base_stats, winners = evaluators.evaluate_bulk(genomes, min_fg_floor)
     all_fg.update(winners)
     # Defer `FG <= Base` set hashing unless a refill pass actually runs (zero cost on single-pass songs).
-    if not winners and min_fg_floor > 0 and state.ineligible_count < _MAX_INELIGIBLE_EFF:
+    # Even chunks with a few FG winners prove `FG <= Base` for every non-winner with `Base + 1 >= min_fg_floor`.
+    if min_fg_floor > 0 and state.ineligible_count < _MAX_INELIGIBLE_EFF:
         bscores = base_res[:, 0]
+        chunk_stats = base_stats if winners else None
         if int(bscores.min()) >= min_fg_floor - 1:
-            state.ineligible_chunks.append((eks, None))
+            state.ineligible_chunks.append((eks, None, chunk_stats))
             state.ineligible_count += len(eks)
         else:
             perm = np.flatnonzero(bscores >= min_fg_floor - 1)
             if perm.size:
-                state.ineligible_chunks.append((eks, perm))
+                state.ineligible_chunks.append((eks, perm, chunk_stats))
                 state.ineligible_count += int(perm.size)
     # Only small batches consult the miss cache. Retaining every streamed
     # miss would make memory grow with the exhaustive search.

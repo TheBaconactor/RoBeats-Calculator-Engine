@@ -711,14 +711,21 @@ def test_solve_fg_exact_prior_state_refill_matches_fresh_search(tmp_path) -> Non
 
 
 def test_fg_state_defers_and_materializes_only_base_proved_ineligible_rows() -> None:
-    """Only rows with `Base + 1 >= min_fg_floor` that missed FG are unconditionally `FG <= Base`;
-    rows with `Base + 1 < min_fg_floor` must NOT be marked permanently ineligible for lower-floor refills."""
+    """Only non-winning rows with `Base + 1 >= min_fg_floor` are unconditionally `FG <= Base`;
+    winning rows and rows with `Base + 1 < min_fg_floor` must NOT be marked permanently ineligible."""
+    from types import SimpleNamespace
+
     from gear_optimizer.solver.exact_bnb import FgSearchContext
     from gear_optimizer.solver.exact_fg_scoring import FgSearchState, _score_and_record_fg
 
-    genomes = np.array([[1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 5, 6, 7, 8, 10]], dtype=np.int32)
-    base_res = np.array([[999, 0, 0, 0, 0, 0, 0], [500, 0, 0, 0, 0, 0, 0]], dtype=np.int32)
-    base_stats = np.zeros((2, 7), dtype=np.int32)
+    genomes = np.array(
+        [[1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 5, 6, 7, 8, 10], [1, 2, 3, 4, 5, 6, 7, 8, 11]],
+        dtype=np.int32,
+    )
+    base_res = np.array([[999, 0, 0, 0, 0, 0, 0], [500, 0, 0, 0, 0, 0, 0], [1005, 0, 0, 0, 0, 0, 0]], dtype=np.int32)
+    base_stats = np.array([[85, 10, 10, 100, 0, 20, 20], [85, 11, 10, 100, 0, 20, 20], [85, 12, 10, 100, 0, 20, 20]], dtype=np.int32)
+    win_key = (85, 12, 10, 100, 0, 20, 20)
+    winner = SimpleNamespace(inner_row=np.array([1050], dtype=np.int64))
     state = FgSearchState()
     ctx = FgSearchContext(
         dual=None,  # type: ignore[arg-type]
@@ -726,16 +733,17 @@ def test_fg_state_defers_and_materializes_only_base_proved_ineligible_rows() -> 
         extract_fg=None,  # type: ignore[arg-type]
         evaluate_batch=None,  # type: ignore[arg-type]
         evaluate_fg=None,  # type: ignore[arg-type]
-        evaluate_bulk=lambda _g, _fl: (base_res, base_stats, {}),
+        evaluate_bulk=lambda _g, _fl: (base_res, base_stats, {win_key: winner}),
     )
-    eks = [b"base-ge-floor", b"base-lt-floor"]
-    _score_and_record_fg(genomes, ctx, (np.zeros(11, np.int32), np.zeros(11, np.int32)), state, 1000, 51, None, eks)  # type: ignore[arg-type]
+    eks = [b"base-ge-floor", b"base-lt-floor", b"fg-winner"]
+    _score_and_record_fg(genomes, ctx, (np.zeros(12, np.int32), np.zeros(12, np.int32)), state, 1000, 51, None, eks)  # type: ignore[arg-type]
     # Deferred before refill: set is still empty until materialize_ineligible() is called.
     assert len(state.ineligible_eff) == 0
     assert len(state.ineligible_chunks) == 1
     inelig = state.materialize_ineligible()
     assert inelig == {b"base-ge-floor"}
     assert b"base-lt-floor" not in inelig
+    assert b"fg-winner" not in inelig
 
 
 @pytest.mark.gpu
