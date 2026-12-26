@@ -37,28 +37,24 @@ def _base_shapes(base):
 
 
 @jit()
-def _frontier(shapes, curves, prices, rt, rf):
-    """Thin the witness search. A cheaper shape ahead at all four corners wins throughout the rectangle."""
+def _frontier(shapes, curves, price, rt, rf):
+    """In ascending cost order, a cheaper witness ahead at both combo
+    endpoints covers every combo. Fever gains scale with multiplier minus one.
+    """
     cm, fm = curves
-    edges = ((cm.min(), fm.min()), (cm.min(), fm.max()), (cm.max(), fm.min()), (cm.max(), fm.max()))
-    pts = np.empty(((MAX_STAT // 3 + 1) ** 2, 2), np.int64)
-    values = np.empty((len(pts), 4))
+    times, fills = np.arange(rt, MAX_STAT, 3), np.arange(rf, MAX_STAT, 3)
+    costs = times[:, None] * price[3] + fills * price[4]
+    pts = np.empty((costs.size, 2), np.int64)
+    lo = hi = -np.inf
     n = 0
-    for t in range(rt, MAX_STAT, 3):
-        for f in range(rf, MAX_STAT, 3):
-            for j, (x, y) in enumerate(edges):
-                values[n, j] = _shape_value(shapes[t, f], x, y)
-            for i in range(n):
-                if prices[3] * (t - pts[i, 0]) + prices[4] * (f - pts[i, 1]) < 0:
-                    continue
-                for j in range(4):
-                    if values[i, j] < values[n, j]:
-                        break
-                else:
-                    break
-            else:
-                pts[n, 0], pts[n, 1] = t, f
-                n += 1
+    for index in np.argsort(costs.ravel(), kind="mergesort"):
+        t, f = times[index // len(fills)], fills[index % len(fills)]
+        left = _shape_value(shapes[t, f], cm[0], fm[0])
+        right = _shape_value(shapes[t, f], cm[-1], fm[0])
+        if left > lo or right > hi:
+            pts[n, 0], pts[n, 1] = t, f
+            n += 1
+            lo, hi = left, right
     return pts[:n]
 
 
@@ -150,15 +146,21 @@ def inverse(shapes, cells, base, curves, rule, price):
     fm = np.append(fm, np.full(STAT_GEM_GAIN_FEVER - 1, fm[MAX_STAT]))
     spans = np.full((L, 3, 3, 6, 4, 2), 1e18)
     spans[..., 1] = -1e18
-    escape = np.empty(2)
+    # For a given y and pre-combo c all x share the same stat ranges.
+    # Union their bounds first, then write each range only once.
+    active = np.empty(L, np.int64)
+    refunds = np.full(L, 1e18)
+    single = np.empty((L, 2))
+    joint = np.empty((L, 2))
     for u, (t, f, mint, minf, x0, y0, x1, y1) in enumerate(cells):
         bs = base[t, f]
         if y1 == MAX_STAT:
             y1 += STAT_GEM_GAIN_FEVER - 1
         # Both timing coordinates must reach the same cell, even if no Base witness fits.
         threshold_tf = 1e18
-        for x in range(x0, x1 + 1):
-            for y in range(y0, y1 + 1):
+        for y in range(y0, y1 + 1):
+            count = 0
+            for x in range(x0, x1 + 1):
                 phi = _shape_value(eff[u], cm[x], fm[y]) * SHAPE_UPPER
                 penalty = _shape_value(great[u], cm[x], fm[y]) * cost * SHAPE_LOWER
                 spend = x * price[1] + y * price[2] + t * price[3] + f * price[4]
@@ -168,26 +170,25 @@ def inverse(shapes, cells, base, curves, rule, price):
                     continue
                 for c in range(x, -1, -2):
                     k = (x - c) // 2
-                    # A loadout spending k combo gems can refund any prefix of them.
-                    # Keep timing fixed, replacing the refund by fever multiplier and element gems.
-                    for j in range(min(k, max(0, (MAX_STAT - 1 - y) // 3)) + 1):
+                    # Both endpoints are legal Base witnesses. An interior split
+                    # can only tighten this necessary bound. Exact scoring checks it.
+                    last = min(k, max(0, (MAX_STAT - 1 - y) // 3))
+                    for j in range(0, last + 1, max(1, last)):
                         beta = _shape_value(bs, cm[c], fm[y + 3 * j]) * SHAPE_LOWER
                         lo, hi = _clip(lo, hi, phi, beta, 2 * k * price[1] - 3 * j * price[2], penalty - margin)
-                        if hi < lo:
-                            break
                     if hi < lo:
                         break
                     threshold_tf = min(threshold_tf, spend + lo)
                     witness = table[c, t % 3, f % 3, y % 3]
-                    ct, cf, cy = t, f, y
-                    for i in range(2):
-                        yy, tt, ff, beta, _ = witness[i]
+                    if refunds[c] == 1e18:
+                        active[count] = c
+                        count += 1
+                        single[c, 0] = single[c, 1] = joint[c, 0] = joint[c, 1] = 1e18
+                    refunds[c] = min(refunds[c], spend + lo)
+                    cy = y
+                    for yy, _, _, beta, _ in witness:
                         if beta > 0:
-                            cy, ct, cf = min(cy, int(yy)), min(ct, int(tt)), min(cf, int(ff))
-                    # Above the fill cap we only know the refund bound.
-                    for pre in range(f, max(minf - 1, cf), -3):
-                        need[2, c, pre] = min(need[2, c, pre], spend + lo)
-                    escape[0] = escape[1] = 1e18
+                            cy = min(cy, int(yy))
                     # All matching starts up to cy share one proof. Above it, targeting
                     # y itself works for the entire remaining residue class.
                     for raised in range(1 + (y > cy)):
@@ -207,24 +208,33 @@ def inverse(shapes, cells, base, curves, rule, price):
                                     lower, upper, phi, alt, spend - bc + (yy - pre) * price[2], penalty - margin
                                 )
                             if lower <= upper:
-                                escape[i] = min(escape[i], lower)
+                                single[c, i] = min(single[c, i], spend + lower)
                                 window[i + 1, 0] = min(window[i + 1, 0], spend + lower)
                                 window[i + 1, 1] = max(window[i + 1, 1], spend + upper)
                             low, high = max(low, lower), min(high, upper)
                         if low <= high:
                             window[3, 0] = min(window[3, 0], spend + low)
                             window[3, 1] = max(window[3, 1], spend + high)
-                            axis, start, stop = (0, y, cy) if raised else (2, cf, minf - 1)
-                            for stat in range(start, stop, -3):
-                                if stat <= MAX_STAT:
-                                    need[axis, c, stat] = min(need[axis, c, stat], spend + low)
-                    # Escaping the time cap can leave one comparison feasible.
-                    for pre in range(t, max(mint - 1, ct), -3):
-                        threshold = lo
-                        for i in range(2):
-                            if pre <= witness[i, 1]:
-                                threshold = max(threshold, escape[i])
-                        need[1, c, pre] = min(need[1, c, pre], spend + threshold)
+                            joint[c, raised] = min(joint[c, raised], spend + low)
+            for c in active[:count]:
+                witness = table[c, t % 3, f % 3, y % 3]
+                cy, ct, cf = y, t, f
+                for yy, tt, ff, beta, _ in witness:
+                    if beta > 0:
+                        cy, ct, cf = min(cy, int(yy)), min(ct, int(tt)), min(cf, int(ff))
+                for pre in range(y, cy, -3):
+                    if pre <= MAX_STAT:
+                        need[0, c, pre] = min(need[0, c, pre], joint[c, 1])
+                for pre in range(t, max(mint - 1, ct), -3):
+                    threshold = refunds[c]
+                    for i in range(2):
+                        if pre <= witness[i, 1]:
+                            threshold = max(threshold, single[c, i])
+                    need[1, c, pre] = min(need[1, c, pre], threshold)
+                for pre in range(f, minf - 1, -3):
+                    threshold = refunds[c] if pre > cf else joint[c, 0]
+                    need[2, c, pre] = min(need[2, c, pre], threshold)
+                refunds[c] = 1e18
         for i in range(t, mint - 1, -3):
             for j in range(f, minf - 1, -3):
                 need[3, i, j] = min(need[3, i, j], threshold_tf)

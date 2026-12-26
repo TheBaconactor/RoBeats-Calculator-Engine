@@ -37,6 +37,7 @@ from .lagrangian_dual import (
     peak_target,
     points_conjugate,
     priced_items,
+    price_schedule,
     selected_stats,
     timing_relief,
 )
@@ -44,9 +45,6 @@ from .search_contracts import BASE_INITIAL_VERTICES
 from .search_inputs import SearchInputs
 
 _PEAK_DEPTH = 2 * MAX_STAT.bit_length()
-_SUBGRAD_STEPS = 50
-_PINCER_SUBGRAD_STEPS = 90
-_PINCER_K_MAX = 12
 _STAT_GAINS = (STAT_GEM_GAIN_NORMAL,) * 2 + (STAT_GEM_GAIN_FEVER,) * 3
 
 
@@ -333,8 +331,7 @@ def _optimize_10p_at(space, points, pp_box, max_pre_pp, target_post, pre_lo, k_c
     best_b = 1.0e18
     item_prices = np.empty(5)
     g_lam, g_mu = np.empty(5), np.empty(5)
-    steps = _PINCER_SUBGRAD_STEPS
-    step, decay = 3.0, 0.005 ** (1.0 / steps)
+    steps, step, decay = price_schedule(gems, len(lam) + len(mu))
 
     for _ in range(steps):
         np.add(lam, mu, item_prices)
@@ -373,7 +370,7 @@ def _optimize_10p_at(space, points, pp_box, max_pre_pp, target_post, pre_lo, k_c
         for d in range(5):
             n2 += g_lam[d] * g_lam[d] + g_mu[d] * g_mu[d]
         norm = np.sqrt(n2)
-        if norm < 1.0e-9:
+        if norm == 0.0:
             break
         for d in range(5):
             nl = lam[d] - step * g_lam[d] / norm
@@ -509,15 +506,27 @@ def _initial_dual(space: tuple, orig_ids: np.ndarray, curves: StatCurves, surfac
     wins = np.empty((count, 9), dtype=np.int64)
     used = np.empty(5)
     caps = gem_price_caps(space[2])
-    prices[0], prices[1] = caps, 0.7 * caps
-    prices[:2, 0] = 0.8, 1.4
+    # PP can be bought only in whole gems. Use the best payoff per
+    # point from the minimum reachable stat, including the capped step.
+    lo, hi = pp_box
+    gain = STAT_GEM_GAIN_NORMAL
+    bought = np.arange(gain, hi - lo + gain, gain)
+    payoff = points[np.minimum(lo + bought, hi)] - points[lo]
+    caps[0] = min(caps[0], np.max(payoff / bought, initial=0.0))
+    prices[0] = caps
+    # Without an element gem, the best stat gem sets the opportunity cost.
+    gems = space[2][:5]
+    prices[1] = (gems[:, 5].max() - gems[:, 5]) / gems.diagonal()
+    prices[1, 0] = min(prices[1, 0], caps[0])
     for j in range(count):
         if j >= 2:
             dual = values[:j], prices[:j], relief[:, :j]
             _, u, cm, fm = _ceiling_peak(shapes, cell_start, multipliers, cmfm_box, dual)
             span = slice(cell_start[u], cell_start[u + 1])
             target, initial = peak_target(cm, fm, cells_ft[span], cells_ff[span], values[:j], prices[:j])
-            _, prices[j] = optimize_prices(space, points, pp_box, target, initial, _SUBGRAD_STEPS)
+            _, prices[j] = optimize_prices(space, points, pp_box, target, initial)
+            if np.any(np.all(prices[:j] == prices[j], axis=1)):
+                return values[:j], prices[:j], relief[:, :j], winner_ids(orig_ids, wins[:j])
         values[j] = eval_vertex(space, points, pp_box, prices[j], used, wins[j])
         _cell_relief(cells_ft, cells_ff, prices[j:j + 1], relief[:, j:j + 1])
     return values, prices, relief, winner_ids(orig_ids, wins)

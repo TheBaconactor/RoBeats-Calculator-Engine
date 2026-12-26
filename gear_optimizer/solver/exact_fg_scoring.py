@@ -17,10 +17,6 @@ from .loadout_selection import LoadoutSelection, claim_fresh, effective_keys
 from .search_contracts import SLACK_UNIT
 
 
-# This candidate set affects observable FG rankings when extraction returns no proof surfaces.
-_BASE_SEED_LIMIT = 1024
-
-
 @jit(nopython=True, cache=True)
 def _one_swap_batch(centers, starts, item_ids):
     """Generate all valid 1-swap neighbors of `centers` with sorted mini triples."""
@@ -56,25 +52,30 @@ class FgBoard:
         self.eligible: dict = {}
         self._top: list[int] = []
         self.cutoff = 0
-        keys = effective_keys(selection.genomes, *self.tables)
-        self.base = set(keys)
-        self.scored = self.base.copy()
+        self.base = set(effective_keys(selection.genomes, *self.tables))
+        self.scored = set()
+        self.winners = {}
         genomes, results, stats = dual.seed_pool
-        if len(genomes) > _BASE_SEED_LIMIT:
-            top = np.argpartition(-results[:, 0], _BASE_SEED_LIMIT)[:_BASE_SEED_LIMIT]
-            genomes, results, stats = genomes[top], results[top], stats[top]
-        seed_keys = effective_keys(genomes, *self.tables)
-        indices = claim_fresh(seed_keys, self.scored)
-        keys.extend(seed_keys[i] for i in indices)
-        genomes = np.vstack((selection.genomes, genomes[indices]))
-        results = np.vstack((selection.results, results[indices]))
-        stats = np.vstack((selection.base_stats, stats[indices]))
-        # Seed scoring groups identical totals at their lowest requested floor.
-        floors = results[:, 0].astype(np.int64) + 1
-        self.winners = context.evaluate_fg(stats, floors)
-        hits = ((keys[i], i, k, w) for i, k in enumerate(unpack_totals(stats))
-                if (w := self.winners.get(k)) is not None and w.inner_row[0] >= floors[i])
-        self._record(genomes, results, stats, hits)
+        n = len(selection.genomes)
+        order = np.concatenate((np.arange(n), n + np.argsort(-results[:, 0], kind="stable")))
+        genomes = np.vstack((selection.genomes, genomes))
+        results = np.vstack((selection.results, results))
+        stats = np.vstack((selection.base_stats, stats))
+        # Grow the sample until it supplies a score floor. Unvisited seeds
+        # remain eligible for the proof, which never prunes by Base rank.
+        start, end = 0, n + limit
+        while start < len(genomes) and not self.cutoff:
+            batch = np.sort(order[start:end])
+            keys = effective_keys(genomes[batch], *self.tables)
+            fresh = claim_fresh(keys, self.scored)
+            take = batch[fresh]
+            floors = results[take, 0].astype(np.int64) + 1
+            totals = stats[take]
+            wins = context.evaluate_fg(totals, floors)
+            hits = ((keys[fresh[j]], take[j], k, w) for j, k in enumerate(unpack_totals(totals))
+                    if (w := wins.get(k)) is not None and w.inner_row[0] >= floors[j])
+            self._record(genomes, results, stats, hits)
+            start, end = end, 2 * end
 
     @property
     def floor(self) -> float:

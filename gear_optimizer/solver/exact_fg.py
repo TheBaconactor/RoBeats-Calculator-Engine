@@ -16,7 +16,6 @@ from .exact_bnb import (
     great_cost,
 )
 from .exact_dual import (
-    _PINCER_K_MAX,
     _eval_10p_caps_batch,
     _precompute_pincer_costs,
 )
@@ -24,7 +23,7 @@ from .exact_fg_scoring import FgBoard
 from .exact_regions import _filter_fg_dual, _solve_fg_region, timing_seeds
 from .loadout_selection import LoadoutSelection
 from .projection import build
-from .search_contracts import FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
+from .search_contracts import VORONOI_PINCER_K, FgExtractRequest, PincerDual, PincerScanRequest, next_surface_id
 from .search_inputs import SearchInputs
 
 
@@ -32,7 +31,7 @@ def _init_pincer_dual(dual: DualState, points: np.ndarray):
     """Build 5-axis Step-Up costs and initial Pincer vertices (including signed gem-zeroing vertices)."""
     gems6 = dual.space[2]
     pp_box = int(dual.min_s[0]), int(dual.max_s[0])
-    costs = _precompute_pincer_costs(points, pp_box[0], gems6, _PINCER_K_MAX)
+    costs = _precompute_pincer_costs(points, pp_box[0], gems6, VORONOI_PINCER_K)
     z_cm, z_fm, z_ft, z_ff = -gems6[1:5, 5] / gems6.diagonal()[1:5]
     pp0 = float(dual.init_prices[0, 0])
     base_lams = np.vstack((
@@ -89,7 +88,8 @@ def solve_fg_exact(
     pool = _filter_fg_dual(dual, region[2], region[3])
     if pool is None:
         return board.result(proof_floor)
-    if not proof_floor:
+    # Improvements confined to off-board seeds can leave a weak cutoff even on a full page.
+    if not proof_floor or board.base.isdisjoint(board.eligible):
         board.score(timing_seeds(pool.signed.space, pool.signed.orig_ids, dual.init_prices[0]))
         board.expand(selection, dual.signed.neighbors)
     if not proof_floor or pool is not dual:

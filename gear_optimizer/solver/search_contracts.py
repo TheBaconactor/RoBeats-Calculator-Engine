@@ -13,9 +13,10 @@ from .gem_search import GemWinner
 # Shared dimensions of the host buffers and the compiled device fields.
 MAX_GENOMES = 7040
 FG_MAX_BATCH = 4096
-# Base starts with two prices and four sharpened prices. Pincer adds the
-# four signed gem boundaries. Each active vertex contributes at most one cut.
+# Prices with and without the element gem, then a cut per multiplier or timing axis.
+# Pincer also covers four signed gem boundaries. Each active vertex can add one cut.
 BASE_INITIAL_VERTICES = 2 + 4
+VORONOI_PINCER_K = 12  # shared width of the CPU and GPU swap-cost tables
 MAX_VORONOI_VERTICES = 2 * (BASE_INITIAL_VERTICES + 4)
 VORONOI_SUB_SIDE = 8
 VORONOI_SUB_BINS = VORONOI_SUB_SIDE**2

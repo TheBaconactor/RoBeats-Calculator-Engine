@@ -753,7 +753,7 @@ def test_base_stream_size_does_not_restart_the_search(monkeypatch):
 
 @pytest.mark.parametrize(
     ("seed", "minis", "chunk", "scans"),
-    [(42, 6, 3, 4), (2, 6, 3, 4), (2, 6, 64, 4), (42, 8, 3, 4), (42, 6, 256, 1), (2, 6, 256, 1)],
+    [(42, 6, 3, 5), (2, 6, 3, 4), (2, 6, 64, 4), (42, 8, 3, 4), (42, 6, 256, 1), (2, 6, 256, 1)],
 )
 def test_chunked_streaming_and_fever_bands_match_bruteforce(tmp_path, monkeypatch, seed, minis, chunk, scans):
     """Check an unchanged floor, a successful probe and disjoint fever bands against exhaustive search."""
@@ -838,7 +838,7 @@ def test_chunked_streaming_and_fever_bands_match_bruteforce(tmp_path, monkeypatc
     assert len(exact_scans) == scans
     assert all(scan[1] for scan in exact_scans)
     if scans > 2:
-        # The peak is on an edge, leaving just one neighboring band. Cover every live subbox exactly once.
+        # An interior peak leaves two neighboring bands, an edge peak one. Cover every live subbox once.
         first, refined, *children = exact_scans
         if chunk == 64:
             assert refined[0] > first[0]
@@ -1563,3 +1563,26 @@ def test_timing_seeds_keep_best_legal_loadout_per_bucket(fixed_ft, fixed_ff):
         assert row[0] in (1, 2) and row[1:6] == [0, 3, 4, 5, 6]
         assert 7 <= row[6] < row[7] < row[8] <= 11
     assert dict(map(bucket_and_value, seeds)) == expected
+
+
+def test_fg_seed_order_does_not_hide_the_only_improvement():
+    from types import SimpleNamespace
+
+    from gear_optimizer.solver.exact_fg_scoring import FgBoard
+
+    n = 1025
+    ids = np.arange(n + 9, dtype=np.int32)
+    genomes = np.tile(ids[:9], (n, 1))
+    genomes[:, 0] += ids[:n]
+    results = np.zeros((n, 7), np.int32)
+    results[:, 0] = np.arange(n, 0, -1)
+    stats = np.zeros_like(results)
+    stats[-1, 0] = 1
+    dual = SimpleNamespace(gear_rank=ids, mini_sig=ids, seed_pool=(genomes, results, stats))
+    empty = SimpleNamespace(genomes=genomes[:0], results=results[:0], base_stats=stats[:0])
+
+    def evaluate(rows, floors):
+        return {tuple(row): SimpleNamespace(inner_row=(2,)) for row in rows if row[0]}
+
+    board = FgBoard(empty, FgSearchContext(dual, None, None, evaluate, None), 1)
+    np.testing.assert_array_equal(board.result(0).outside_loadouts[0], genomes[-1:])

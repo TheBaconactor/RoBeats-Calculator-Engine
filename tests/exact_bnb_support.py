@@ -20,7 +20,7 @@ from gear_optimizer.solver.exact_bnb import (
     _SUB_BINS,
     _SUB_SIDE,
 )
-from gear_optimizer.solver.exact_dual import _PINCER_K_MAX
+from gear_optimizer.solver.search_contracts import VORONOI_PINCER_K
 from gear_optimizer.solver.loadout_selection import select_top_effective
 from gear_optimizer.solver.search_inputs import SearchInputs
 
@@ -98,7 +98,7 @@ def _cpu_voronoi_ref(eff_arr, mm_arr, relief, dual_vp, multipliers, box, scan_cf
 @jit(nopython=True, cache=True)
 def _build_cpu_pincer_base_dp(tl_off, tl_cnt, tl_bf, tl_bn, tl_hc, c160, f160):
     side = MAX_STAT + 1
-    k_max = _PINCER_K_MAX
+    k_max = VORONOI_PINCER_K
     dp_up = np.zeros((side, side, 4), dtype=np.float64)
     dp_ft = np.zeros((side, side, k_max + 1, 4), dtype=np.float64)
     dp_ff = np.zeros((side, side, k_max + 1, 4), dtype=np.float64)
@@ -188,7 +188,7 @@ def _cpu_pincer_ref(
     timing = np.zeros((MAX_STAT + 1, MAX_STAT + 1, 6), dtype=np.int32)
     timing[:, :, :4] = MAX_STAT + 1
     b_buf = np.empty(n_j, dtype=np.float64)
-    cm_row, fm_row = _PINCER_K_MAX + 1, _PINCER_K_MAX + 2
+    cm_row, fm_row = VORONOI_PINCER_K + 1, VORONOI_PINCER_K + 2
 
     for u in range(n_u):
         ft, ff = mm_arr[u, 0], mm_arr[u, 2]
@@ -226,7 +226,7 @@ def _cpu_pincer_ref(
                     continue
                 g_ov_min = 0
                 if req > 0.05:
-                    for k_try in range(1, _PINCER_K_MAX + 1):
+                    for k_try in range(1, VORONOI_PINCER_K + 1):
                         b_try = 1.0e18
                         for j in range(n_j):
                             if not _cpu_v_ok(lams, j, cm, fm, ft, ff):
@@ -242,7 +242,7 @@ def _cpu_pincer_ref(
                         else:
                             break
                 ke_cap, kf_cap, pruned = GEM_BUDGET, GEM_BUDGET, False
-                for k_st in range(1, _PINCER_K_MAX + 1):
+                for k_st in range(1, VORONOI_PINCER_K + 1):
                     if k_st - 1 >= ke_cap and k_st - 1 >= kf_cap:
                         break
                     for a in range(k_st + 1):
@@ -286,7 +286,7 @@ def _cpu_pincer_ref(
                 if ff < MAX_STAT:
                     for d_ff in range(1, (ff - min_ff) // STAT_GEM_GAIN_FEVER + 1):
                         ff_b = ff - STAT_GEM_GAIN_FEVER * d_ff
-                        r_lim = min(_PINCER_K_MAX, d_ff + g_ov_min)
+                        r_lim = min(VORONOI_PINCER_K, d_ff + g_ov_min)
                         dom_d = False
                         for r_ft in range(r_lim + 1):
                             sd = dp_ft[ft, ff_b, r_ft]
@@ -303,7 +303,7 @@ def _cpu_pincer_ref(
                 elif w_ov_m_ff >= 0.0:
                     for d_ff in range(1, (MAX_STAT - min_ff) // STAT_GEM_GAIN_FEVER + 1):
                         ff_t = MAX_STAT - STAT_GEM_GAIN_FEVER * d_ff
-                        r_lim = min(_PINCER_K_MAX, d_ff + g_ov_min)
+                        r_lim = min(VORONOI_PINCER_K, d_ff + g_ov_min)
                         all_r = True
                         for off in range(STAT_GEM_GAIN_FEVER):
                             dom_o = False
@@ -326,7 +326,7 @@ def _cpu_pincer_ref(
                 if ft < MAX_STAT:
                     for d_ft in range(1, (ft - min_ft) // STAT_GEM_GAIN_FEVER + 1):
                         ft_b = ft - STAT_GEM_GAIN_FEVER * d_ft
-                        r_lim = min(_PINCER_K_MAX, d_ft + g_ov_min)
+                        r_lim = min(VORONOI_PINCER_K, d_ft + g_ov_min)
                         dom_a = False
                         for r_ff in range(r_lim + 1):
                             sd = dp_ff[ft_b, ff, r_ff]
@@ -343,7 +343,7 @@ def _cpu_pincer_ref(
                 elif w_ov_m_ft >= 0.0:
                     for d_ft in range(1, (MAX_STAT - min_ft) // STAT_GEM_GAIN_FEVER + 1):
                         ft_t = MAX_STAT - STAT_GEM_GAIN_FEVER * d_ft
-                        r_lim = min(_PINCER_K_MAX, d_ft + g_ov_min)
+                        r_lim = min(VORONOI_PINCER_K, d_ft + g_ov_min)
                         all_r = True
                         for off in range(STAT_GEM_GAIN_FEVER):
                             dom_o = False

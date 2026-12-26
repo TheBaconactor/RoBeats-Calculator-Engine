@@ -7,7 +7,7 @@ targets have already subtracted fixed stats and need signed prices on all five a
 import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
-from gear_optimizer.rules import GEM_BUDGET
+from gear_optimizer.rules import GEM_BUDGET, MAX_STAT
 
 _BOUND_EPS = 1.0e-5
 
@@ -128,14 +128,28 @@ def eval_vertex(space, points, pp_box, prices, used_out, winner_out, signed=Fals
     return total if signed else total + _BOUND_EPS
 
 
+@jit()
+def price_schedule(gems, dimensions):
+    """Start at the opportunity price of a gem. Halve once per sweep
+    until a step across the entire stat axis is worth less than one point.
+    Every iterate is a valid bound, including the initial one.
+    """
+    step = gem_price_caps(gems).max()
+    sweeps = int(np.ceil(np.log2(max(1.0, step * MAX_STAT))))
+    return 1 + dimensions * sweeps, step, 0.5 ** (1.0 / dimensions)
+
+
 @jit(nopython=True, cache=True)
-def optimize_prices(space, points, pp_box, target_stats, init_prices, steps, signed=False):
+def optimize_prices(space, points, pp_box, target_stats, init_prices, steps=None, signed=False):
     cur = init_prices.copy() if signed else np.maximum(init_prices, 0.0)
     best_p = cur.copy()
     best_b = best_v = 1.0e18
     used = np.empty(5, dtype=np.float64)
     winner = np.empty(9, dtype=np.int64)
-    step, decay = 1.0, 0.02 ** (1.0 / steps)
+    if steps is None:
+        steps, step, decay = price_schedule(space[2], len(cur))
+    else:
+        step, decay = 1.0, 0.02 ** (1.0 / steps)
     for _ in range(steps):
         v_tot = eval_vertex(space, points, pp_box, cur, used, winner, signed)
         bound = v_tot
@@ -146,7 +160,7 @@ def optimize_prices(space, points, pp_box, target_stats, init_prices, steps, sig
             best_b, best_v = bound, v_tot
             best_p[:] = cur
         norm = np.sqrt(used[0] ** 2 + used[1] ** 2 + used[2] ** 2 + used[3] ** 2 + used[4] ** 2)
-        if norm < 1.0e-9:
+        if norm == 0.0:
             break
         for d in range(5):
             nxt = cur[d] - step * used[d] / norm
@@ -165,10 +179,11 @@ def reverse_intercept(items, starts, gems, points, prices):
                        np.empty(5), np.empty(9, dtype=np.int64), True)
 
 
+@jit()
 def gem_price_caps(gems: np.ndarray) -> np.ndarray:
     """Price of one stat point in element value forgone by spending a gem on it."""
     worth = gems[:, 5] if gems.shape[1] == 6 else 2 * gems[:, 5] + gems[:, 6]
-    return np.maximum(0.0, (float(worth[5:].max()) - worth[:5]) / gems.diagonal()[:5])
+    return np.maximum(0.0, (float(worth[5:].max()) - worth[:5]) / np.diag(gems)[:5])
 
 
 def peak_target(cm, fm, ft, ff, values, prices):

@@ -8,7 +8,6 @@ from gear_optimizer.core.jit_setup import bounded_threads, jit, prange
 
 from .search_contracts import INACTIVE_SLACK, SLACK_UNIT
 from .exact_dual import (
-    _SUBGRAD_STEPS,
     _cell_relief,
     _eval_10p_caps_batch,
     _optimize_10p_at,
@@ -22,7 +21,7 @@ def _base_batch(space, points, pp_box, targets, starts):
     values = np.empty(len(targets), dtype=np.float64)
     prices = np.empty_like(starts)
     for i in prange(len(targets)):
-        values[i], prices[i] = optimize_prices(space, points, pp_box, targets[i], starts[i], _SUBGRAD_STEPS)
+        values[i], prices[i] = optimize_prices(space, points, pp_box, targets[i], starts[i])
     return values, prices
 
 
