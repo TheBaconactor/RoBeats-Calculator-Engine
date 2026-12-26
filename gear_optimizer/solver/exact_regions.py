@@ -15,7 +15,7 @@ from .exact_cuts import _add_pincer_cuts
 from .exact_dfs import _timing_grid, _walk_pieces
 from .exact_dual import _reduce_dual_space, stat_bounds
 from .gem_search import _shape_value
-from .projection import EMPTY
+from .projection import EMPTY, POWER_MARGIN, SHAPE_UPPER
 from .search_contracts import FG_MAX_BATCH, INACTIVE_SLACK, Box, PincerScanResult, next_surface_id
 
 
@@ -88,7 +88,7 @@ def _covers_shape(eff, great, u, v, bounds, threshold, cost):
     # nonnegative at higher B, even as child prices range from zero to cost.
     c0, c1, f0, f1 = bounds
     peak = _shape_value(eff[v], c1, f1)
-    lo = max(0.0, (threshold - 2.0) / max(1.0, peak * 1.00002) - 0.1)
+    lo = max(0.0, (threshold - 2.0) / max(1.0, peak * SHAPE_UPPER) - POWER_MARGIN)
     for c in (c0, c1):
         for f in (f0, f1):
             gain = _shape_gap(eff, u, v, c, f)
@@ -201,7 +201,7 @@ def _geom_stride(box: Box) -> int:
     return stride
 
 
-def _solve_fg_region(region, dual: DualState, pincer, curves, ops, stream_chunk: int, surface_id: int):
+def _solve_fg_region(region, dual: DualState, pincer, curves, ops, surface_id: int):
     """Compact the surfaces, then enumerate. Only an overflowing proof needs additional prices."""
     eff, great, mm, box = region
     scan, floor, score, project = ops
@@ -223,10 +223,10 @@ def _solve_fg_region(region, dual: DualState, pincer, curves, ops, stream_chunk:
     def stream(proof, surfaces, out):
         assert out.subboxes is not None
         gate = project((*surfaces, out.subboxes[-1]), dual)
-        _stream_fg_pieces(proof, stream_chunk, floor, score, _max_phi(surfaces[0], out.box, curves), gate)
+        _stream_fg_pieces(proof, FG_MAX_BATCH, floor, score, _max_phi(surfaces[0], out.box, curves), gate)
 
     def probe(proof):
-        rows, done = _walk_pieces(proof, stream_chunk, raw_limit=stream_chunk)
+        rows, done = _walk_pieces(proof, FG_MAX_BATCH, raw_limit=FG_MAX_BATCH)
         if len(rows):
             score(rows)
         return done
@@ -258,22 +258,20 @@ def _solve_fg_region(region, dual: DualState, pincer, curves, ops, stream_chunk:
     before = floor()
     if probe(proof):
         return
-    large = dual.pool_size > FG_MAX_BATCH
-    if large:
-        updated, winners = _add_pincer_cuts(dual, curves, pp_box, mm, pincer, result)
-        if winners:
-            score(np.asarray(winners, dtype=np.int32))
-        if len(updated[0]) > len(pincer[0]):
-            pincer = updated
-            result = tighten(1)
-            if result is None:
-                return
-            proof = pieces(result)
-            before = floor()
-            if probe(proof):
-                return
+    updated, winners = _add_pincer_cuts(dual, curves, pp_box, mm, pincer, result)
+    if winners:
+        score(np.asarray(winners, dtype=np.int32))
+    if len(updated[0]) > len(pincer[0]):
+        pincer = updated
+        result = tighten(1)
+        if result is None:
+            return
+        proof = pieces(result)
+        before = floor()
+        if probe(proof):
+            return
     assert result.subboxes is not None
-    bands = _fever_bands(result) if large and len(result.subboxes[-1]) > 1 else []
+    bands = _fever_bands(result) if len(result.subboxes[-1]) > 1 else []
     if not bands and floor() == before:
         stream(proof, (eff, great, mm), result)
         return

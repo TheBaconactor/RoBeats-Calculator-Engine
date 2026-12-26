@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from math import comb, prod
 from typing import Any
 
 import numpy as np
@@ -67,11 +66,6 @@ class DualState:
     init_prices: np.ndarray
     seed_pool: tuple[np.ndarray, np.ndarray, np.ndarray]
 
-    @property
-    def pool_size(self) -> int:
-        counts = np.diff(self.space[1]).tolist()
-        return prod(counts[:6]) * comb(counts[6], 3)
-
 
 @dataclass(frozen=True, slots=True)
 class ExactBaseSolve:
@@ -97,6 +91,5 @@ class FgSearchContext:
     dual: DualState
     pincer_scan: PincerScanner
     extract_fg: FgPincerExtractor
-    evaluate_batch: BatchEvaluator
     evaluate_fg: FgBatchEvaluator
     evaluate_bulk: FusedEvaluator

@@ -13,6 +13,13 @@ from .exact_bnb import great_cost
 from .gem_search import _shape_value, _surface_shape
 from .lagrangian_dual import gem_price_caps, points_conjugate, priced_items
 
+# Widen float32 score bounds in opposite directions for possible FG gains
+# and guaranteed Base alternatives. Power is measured before multiplication.
+_SHAPE_MARGIN = 2e-5
+SHAPE_UPPER, SHAPE_LOWER = 1 + _SHAPE_MARGIN, 1 - _SHAPE_MARGIN
+POWER_MARGIN = 0.1
+_LOSS_EPS, _POWER_EPS = 1e-6, 1e-5
+
 L = MAX_STAT + 1
 _PAIRS = ((1, 2), (1, 3), (1, 4), (3, 4))
 
@@ -106,7 +113,7 @@ def _options(cells, shapes, curves, price, power):
                     # This destination must fit even when all pre-fever stats are zero.
                     if y0 + t0 + f0 > 3 * GEM_BUDGET:
                         continue
-                    beta = _shape_value(shapes[t0, f0], cm[c], fm[y0]) * 0.99998
+                    beta = _shape_value(shapes[t0, f0], cm[c], fm[y0]) * SHAPE_LOWER
                     cost = price[1] * c + price[2] * y0 + price[3] * t0 + price[4] * f0
                     table[c, rt, rf, r, i] = (float(y0), float(t0), float(f0), beta, cost)
     return table
@@ -152,11 +159,11 @@ def inverse(shapes, cells, base, curves, rule, price):
         threshold_tf = 1e18
         for x in range(x0, x1 + 1):
             for y in range(y0, y1 + 1):
-                phi = _shape_value(eff[u], cm[x], fm[y]) * 1.00002
-                penalty = _shape_value(great[u], cm[x], fm[y]) * cost * 0.99998
+                phi = _shape_value(eff[u], cm[x], fm[y]) * SHAPE_UPPER
+                penalty = _shape_value(great[u], cm[x], fm[y]) * cost * SHAPE_LOWER
                 spend = x * price[1] + y * price[2] + t * price[3] + f * price[4]
-                lo = max(0.0, (floor + penalty - margin) / phi - 0.1)
-                hi = ceiling - spend + 0.1
+                lo = max(0.0, (floor + penalty - margin) / phi - POWER_MARGIN)
+                hi = ceiling - spend + POWER_MARGIN
                 if hi < lo:
                     continue
                 for c in range(x, -1, -2):
@@ -164,7 +171,7 @@ def inverse(shapes, cells, base, curves, rule, price):
                     # A loadout spending k combo gems can refund any prefix of them.
                     # Keep timing fixed, replacing the refund by fever multiplier and element gems.
                     for j in range(min(k, max(0, (MAX_STAT - 1 - y) // 3)) + 1):
-                        beta = _shape_value(bs, cm[c], fm[y + 3 * j]) * 0.99998
+                        beta = _shape_value(bs, cm[c], fm[y + 3 * j]) * SHAPE_LOWER
                         lo, hi = _clip(lo, hi, phi, beta, 2 * k * price[1] - 3 * j * price[2], penalty - margin)
                         if hi < lo:
                             break
@@ -195,7 +202,7 @@ def inverse(shapes, cells, base, curves, rule, price):
                             if beta > 0 and yy >= pre:
                                 lower, upper = _clip(lo, hi, phi, beta, spend - bc, penalty - margin)
                             if beta > 0 and yy != pre and pre + tt + ff <= 3 * GEM_BUDGET:
-                                alt = _shape_value(base[int(tt), int(ff)], cm[c], fm[pre]) * 0.99998
+                                alt = _shape_value(base[int(tt), int(ff)], cm[c], fm[pre]) * SHAPE_LOWER
                                 lower, upper = _clip(
                                     lower, upper, phi, alt, spend - bc + (yy - pre) * price[2], penalty - margin
                                 )
@@ -232,9 +239,9 @@ def possible(gate, depth, stats, loss, pp_price):
     y = min(y, MAX_STAT)
     if max(c, t, f) > MAX_STAT:
         return False
-    if loss > limits[3, depth, t, f] + 1e-6:
+    if loss > limits[3, depth, t, f] + _LOSS_EPS:
         return False
-    if loss > max(limits[0, depth, c, y], limits[1, depth, c, t], limits[2, depth, c, f]) + 1e-6:
+    if loss > max(limits[0, depth, c, y], limits[1, depth, c, t], limits[2, depth, c, f]) + _LOSS_EPS:
         return False
     if depth < 6:
         return True
@@ -249,7 +256,7 @@ def possible(gate, depth, stats, loss, pp_price):
     # Undo the linear relaxation on PP once the actual loadout is known.
     power = intercept - loss + points[min(MAX_STAT, pp)] - pp_price * pp - fm_price * overflow
     lower, upper = spans[c, t % 3, f % 3, col, mask]
-    return lower - 1e-5 <= power <= upper + 1e-5
+    return lower - _POWER_EPS <= power <= upper + _POWER_EPS
 
 
 @jit()

@@ -23,7 +23,6 @@ from gear_optimizer.pipeline.results import SolvedLoadout, SongSolve, solved_fg
 from gear_optimizer.pipeline.song import NativeSong
 from gear_optimizer.solver.base_stats import build_stats_dict, loadout_totals
 from gear_optimizer.solver.exact_bnb import (
-    BatchEvaluator,
     ExactBaseSolve,
     ExactFgSolve,
     FgBatchEvaluator,
@@ -77,7 +76,6 @@ def fg_turn(
     payload: Any,
     pincer_scan: PincerScanner,
     extract_fg: FgPincerExtractor,
-    evaluate_batch: BatchEvaluator,
     evaluate_fg: FgBatchEvaluator,
     evaluate_bulk: FusedEvaluator,
     limit: int,
@@ -91,7 +89,7 @@ def fg_turn(
     fg_exact = solve_fg_exact(
         song.gpu_inputs, selection, (bundle, payload),
         limit=limit,
-        context=FgSearchContext(base.dual, pincer_scan, extract_fg, evaluate_batch, evaluate_fg, evaluate_bulk),
+        context=FgSearchContext(base.dual, pincer_scan, extract_fg, evaluate_fg, evaluate_bulk),
     )
     return _merge_fg(selection, fg_exact)
 

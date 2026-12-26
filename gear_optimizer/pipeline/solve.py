@@ -85,7 +85,7 @@ def run_exact_search(song: Any, executor: Any, limit: int = LOADOUTS_PER_SONG_LI
     def search_fg(limit: int):
         return fg_turn(
             song, exact, payload=payload, limit=limit,
-            pincer_scan=scan_pincer, extract_fg=extract_fg_pincer, evaluate_batch=evaluate_batch, evaluate_fg=evaluate_fg, evaluate_bulk=evaluate_bulk,
+            pincer_scan=scan_pincer, extract_fg=extract_fg_pincer, evaluate_fg=evaluate_fg, evaluate_bulk=evaluate_bulk,
         )
 
     return search_fg(limit), search_fg

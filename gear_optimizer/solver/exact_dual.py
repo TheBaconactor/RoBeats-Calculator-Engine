@@ -40,9 +40,10 @@ from .lagrangian_dual import (
     selected_stats,
     timing_relief,
 )
+from .search_contracts import BASE_INITIAL_VERTICES
 from .search_inputs import SearchInputs
 
-_INIT_SHARPEN = 4
+_PEAK_DEPTH = 2 * MAX_STAT.bit_length()
 _SUBGRAD_STEPS = 50
 _PINCER_SUBGRAD_STEPS = 90
 _PINCER_K_MAX = 12
@@ -393,62 +394,58 @@ def _cell_relief(cells_ft, cells_ff, prices, relief=None):
     return relief
 
 
-@jit(inline="always")
-def _all_ge_req(v_plus_r, prices, cm, fm, req):
-    for j in range(v_plus_r.shape[0]):
-        if v_plus_r[j] - prices[j, 1] * cm - prices[j, 2] * fm <= req:
-            return False
-    return True
-
-
 @jit(nopython=True, cache=True)
 def _ceiling_peak(shapes, cell_start, multipliers, cmfm_box, dual):
-    """Fast coarse-grid peak finder for placing initial Base dual cutting planes (any target is sound)."""
+    """Place a seed on the finer multiplier gem grid, considering every shape.
+
+    Within a rectangle, nonnegative prices leave most power at the lower
+    corner and the multiplier peaks at the upper corner. Their product bounds
+    every seed in the rectangle. Final proofs use the full stat grid.
+    """
     combo, fever = multipliers
-    min_cm, max_cm, min_fm, max_fm = cmfm_box
     values, prices, relief = dual
-    n_u, n_j = shapes.shape[0], values.shape[0]
-    best, bu, bcm, bfm = 0.0, 0, min_cm, min_fm
-    v_plus_r = np.empty(n_j, dtype=np.float64)
-    c_max, f_max = combo[max_cm], fever[max_fm]
-    step_u = 4 if n_u >= 64 else 1
-    for pass_i in range(2):
-        stride_u = 16 if (pass_i == 0 and n_u >= 64) else step_u
-        for u in range(0, n_u, stride_u):
-            if pass_i == 1 and n_u >= 64 and (u & 15) == 0:
-                continue
-            a, e, f, g = shapes[u, 0], shapes[u, 1], shapes[u, 2], shapes[u, 3]
-            # Seed placement samples shapes and can relax each price over all their cells.
-            lo, hi = cell_start[u], cell_start[u + 1]
-            for j in range(n_j):
-                v_plus_r[j] = values[j] + np.max(relief[lo:hi, j])
-            if not _all_ge_req(v_plus_r, prices, min_cm, min_fm, best / ((a * c_max + f) * f_max + (e * c_max + g))):
-                continue
-            for cc0 in range(min_cm, max_cm + 1, 32):
-                cc1 = min(cc0 + 31, max_cm)
-                ac_top, bc_top = a * combo[cc1] + f, e * combo[cc1] + g
-                for cf0 in range(min_fm, max_fm + 1, 32):
-                    cf1 = min(cf0 + 31, max_fm)
-                    f_cf1 = fever[cf1]
-                    if not _all_ge_req(v_plus_r, prices, cc0, cf0, best / (ac_top * f_cf1 + bc_top)):
-                        continue
-                    for cm in range(cc0, cc1 + 1, 2):
-                        al, be = a * combo[cm] + f, e * combo[cm] + g
-                        if not _all_ge_req(v_plus_r, prices, cm, cf0, best / (al * f_cf1 + be)):
-                            continue
-                        for fm in range(cf0, cf1 + 1, 2):
-                            sh = al * fever[fm] + be
-                            req = best / sh
-                            bm = 1.0e18
-                            for j in range(n_j):
-                                bv = v_plus_r[j] - prices[j, 1] * cm - prices[j, 2] * fm
-                                if bv <= req:
-                                    bm = -1.0
-                                    break
-                                if bv < bm:
-                                    bm = bv
-                            if bm > 0.0:
-                                best, bu, bcm, bfm = bm * sh, u, cm, fm
+    x0, x1, y0, y1 = cmfm_box
+    best, bu, bcm, bfm = 0.0, 0, x0, y0
+    intercept = np.empty_like(values)
+    step = min(STAT_GEM_GAIN_NORMAL, STAT_GEM_GAIN_FEVER)
+    # Visit the lower half immediately. Only one sibling per bisection is pending.
+    stack = np.empty((_PEAK_DEPTH, 4), np.int64)
+    for u in range(len(shapes)):
+        a, b, c, d = shapes[u, 0], shapes[u, 1], shapes[u, 2], shapes[u, 3]
+        lo, hi = cell_start[u], cell_start[u + 1]
+        for j in range(len(values)):
+            v = relief[lo, j]
+            for k in range(lo + 1, hi):
+                v = max(v, relief[k, j])
+            intercept[j] = values[j] + v
+        x, y = x0, x1 - (x1 - x0) % step
+        z, w = y0, y1 - (y1 - y0) % step
+        top = 0
+        while True:
+            value = np.inf
+            shape = (a * combo[y] + c) * fever[w] + (b * combo[y] + d)
+            for j in range(len(values)):
+                value = min(value, intercept[j] - prices[j, 1] * x - prices[j, 2] * z)
+                if value * shape <= best:
+                    break
+            if value * shape > best:
+                if y > x or w > z:
+                    left, bottom = x, z
+                    stack[top, 1], stack[top, 3] = y, w
+                    if y - x >= w - z:
+                        y = x + (y - x) // (2 * step) * step
+                        left = y + step
+                    else:
+                        w = z + (w - z) // (2 * step) * step
+                        bottom = w + step
+                    stack[top, 0], stack[top, 2] = left, bottom
+                    top += 1
+                    continue
+                best, bu, bcm, bfm = value * shape, u, x, z
+            if top == 0:
+                break
+            top -= 1
+            x, y, z, w = stack[top, 0], stack[top, 1], stack[top, 2], stack[top, 3]
     return best, bu, bcm, bfm
 
 
@@ -505,7 +502,7 @@ def _initial_dual(space: tuple, orig_ids: np.ndarray, curves: StatCurves, surfac
     pp_box, cmfm_box = boxes
     points = curves.f64["Perfect Points"]
     multipliers = (curves.f64["Combo Multiplier"], curves.f64["Fever Multiplier"])
-    count = 2 + _INIT_SHARPEN
+    count = BASE_INITIAL_VERTICES
     prices = np.empty((count, 5))
     values = np.empty(count)
     relief = np.empty((len(cells_ft), count))

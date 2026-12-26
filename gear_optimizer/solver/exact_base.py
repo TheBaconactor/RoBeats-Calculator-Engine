@@ -67,7 +67,6 @@ def solve_base_exact(
     limit: int,
     on_submitted: Callable[[], None] | None = None,
     callbacks: ExactCallbacks,
-    stream_chunk: int = MAX_GENOMES,
 ) -> ExactBaseSolve:
     """Find provably optimal `#1..#limit` Base loadouts via capless GPU Voronoi Branch-and-Cut."""
     gear_rank, mini_sig = effective
@@ -124,7 +123,7 @@ def solve_base_exact(
     )
     if proof is not None:
         prices, pieces, max_phi = proof
-        _walk_pieces((space, (orig_ids, mini_sig), prices, pieces, False), stream_chunk, eval_fresh)
+        _walk_pieces((space, (orig_ids, mini_sig), prices, pieces, False), MAX_GENOMES, eval_fresh)
     if signed is None:
         signed = _reduce_dual_space(space, orig_ids, signed=True)
     dual = DualState(

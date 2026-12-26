@@ -12,7 +12,10 @@ from .ftff_combos import FtffShortlist
 # Shared dimensions of the host buffers and the compiled device fields.
 MAX_GENOMES = 7040
 FG_MAX_BATCH = 4096
-MAX_VORONOI_VERTICES = 32
+# Base starts with two prices and four sharpened prices. Pincer adds the
+# four signed gem boundaries. Each active vertex contributes at most one cut.
+BASE_INITIAL_VERTICES = 2 + 4
+MAX_VORONOI_VERTICES = 2 * (BASE_INITIAL_VERTICES + 4)
 VORONOI_SUB_SIDE = 8
 VORONOI_SUB_BINS = VORONOI_SUB_SIDE**2
 VORONOI_SLACK_SCALE = 1000.0
