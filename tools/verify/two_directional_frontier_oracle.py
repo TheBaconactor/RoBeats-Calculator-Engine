@@ -1,10 +1,8 @@
 """Bounded FG frontier replay sweep on tiny charts.
 
-Enumerates a finite set of PHYSICAL press schedules (per-note band-extreme press times) on
-tiny charts cut from the official charts (plus curated directed shapes), replays every candidate through the faithful engine simulator
-(``tools/verify/game_sim.py`` -- earliest-hittable-first matching, +200ms despawn,
-frame-integrated fever, exact-time judging), and compares the observed full-combo P/G surfaces
-against the production FG response frontier for the SAME chart and SIM-DERIVED fever geometry.
+Compare the production frontier with full-combo Perfect/Great surfaces
+from exact press schedules on chart excerpts and directed cases. Use
+frame_play separately to check a particular frame rate.
 
 This sweep is sound-positive, not complete: every surface it reports as reachable came from exact
 replay, so an observed winning under-report is authoritative. Band extremes do not enumerate every
@@ -66,19 +64,16 @@ _TOOLS = Path(__file__).resolve().parent
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
-from game_sim import NoteChart, Press, simulate  # noqa: E402
+from game_sim import NoteChart, Press, replay_schedule  # noqa: E402
 
 from gear_optimizer.chart import read_chart  # noqa: E402
 
-# Per-note press-time candidates (ms relative to chart time), tap bands from _JUDGE_EDGES_TAP
-# (430, 190, 40, -20, -95, -235), strict-> comparators (late edge inclusive, early exclusive):
-#   Perfect (-20, +40], Great early (-95, -20], Great late (+40, +190].
-_TAP_CANDIDATE_DELTAS_MS = (-94.0, -21.0, -19.0, 40.0, 41.0, 190.0)
-# Tail (release) bands are the tap edges doubled (judge.ts / game_sim _JUDGE_EDGES_TAIL), with
-# the late side despawn-capped at +200 (a release after tail+200 is a no-op: the hold left the
-# active list and the tail already scored a miss). Perfect (-40,+80], Great early (-190,-40],
-# Great late (+80,+200-capped].
-_TAIL_CANDIDATE_DELTAS_MS = (-189.0, -41.0, -39.0, 80.0, 81.0, 200.0)
+# SPUtil assigns each early edge to the next lower judgment. A tail
+# doubles the edges before conversion to whole ms and despawns after +200.
+_TAP_BANDS_MS = ((-94.0, -20.0), (-19.0, 40.0), (41.0, 190.0))
+_TAIL_BANDS_MS = ((-189.0, -40.0), (-39.0, 80.0), (81.0, 200.0))
+_TAP_CANDIDATE_DELTAS_MS = tuple(t for band in _TAP_BANDS_MS for t in band)
+_TAIL_CANDIDATE_DELTAS_MS = tuple(t for band in _TAIL_BANDS_MS for t in band)
 
 
 def _surface_key_from_sim(result, n: int) -> tuple[int, int] | None:
@@ -193,20 +188,6 @@ def _structurally_dominates(left: tuple[int, int], right: tuple[int, int]) -> bo
     return True
 
 
-# The engine polls inputs per render frame and removes despawned notes BEFORE processing that
-# frame's presses, so at 60fps the last ~1/60s of the +190 late window can be unmatchable
-# depending on the note's frame phase. The production frontier follows the leaderboard
-# convention (server event-time replay / high-fps client) where the full +190 edge is usable,
-# so the oracle simulates a 240fps client (4ms frames) -- fever decay stays continuous either
-# way (sub-frame ticks), only the poll granularity changes.
-_ORACLE_FRAME_DT_MS = 1000.0 / 240.0
-
-_TAP_BANDS_MS = ((-94.0, -21.0), (-19.0, 40.0), (41.0, 190.0))
-_TAIL_BANDS_MS = ((-189.0, -41.0), (-39.0, 80.0), (81.0, 200.0))
-_LABEL_HIGH_EDGES_TAP = (40.0, 190.0)
-_LABEL_HIGH_EDGES_TAIL = (80.0, 200.0)
-
-
 def _enriched_candidates_for(i: int, timestamps_ms: list[float], nts: list[int]) -> tuple[float, ...]:
     """Band extremes PLUS cross-note breakpoint offsets for note ``i``.
 
@@ -224,8 +205,7 @@ def _enriched_candidates_for(i: int, timestamps_ms: list[float], nts: list[int])
         if j == i:
             continue
         j_tail = int(nts[j]) == 3
-        edges = set(_LABEL_HIGH_EDGES_TAIL if j_tail else _LABEL_HIGH_EDGES_TAP)
-        edges.update(_TAIL_CANDIDATE_DELTAS_MS if j_tail else _TAP_CANDIDATE_DELTAS_MS)
+        edges = _TAIL_CANDIDATE_DELTAS_MS if j_tail else _TAP_CANDIDATE_DELTAS_MS
         for e in edges:
             for shift in (0.0, -1.0, 1.0):
                 d = float(tj) + float(e) + float(shift) - float(timestamps_ms[i])
@@ -328,14 +308,14 @@ def _realize_surface(
             (Press(lanes[i], times[i], is_release=(nts[i] == 3)) for i in range(n)),
             key=lambda p: (p.time_ms, p.is_release),
         )
-        result = simulate(chart, statsdict, [], presses, config, frame_dt_ms=_ORACLE_FRAME_DT_MS)
+        result = replay_schedule(chart, statsdict, [], presses, config)
         return _surface_key_from_sim(result, n) == target
 
     # rt from a baseline on-time run (same source as check_chart's geometry)
-    baseline = simulate(
+    baseline = replay_schedule(
         chart, statsdict, [],
         [Press(lanes[i], timestamps_ms[i], is_release=(nts[i] == 3)) for i in range(n)],
-        config, frame_dt_ms=_ORACLE_FRAME_DT_MS,
+        config,
     )
     rt_ms = float(baseline.fever_time_sec) * 1000.0
 
@@ -384,10 +364,10 @@ def enumerate_reachable_surfaces(
     nts = [1] * n if note_types is None else [int(x) for x in note_types]
     chart = NoteChart(timestamps_ms=list(timestamps_ms), lanes=list(lanes), note_types=nts)
     pairs = _tail_head_pairs(nts, lanes)
-    baseline = simulate(
+    baseline = replay_schedule(
         chart, statsdict, [],
         [Press(lanes[i], timestamps_ms[i], is_release=(nts[i] == 3)) for i in range(n)],
-        config, frame_dt_ms=_ORACLE_FRAME_DT_MS,
+        config,
     )
     denom = float(baseline.fever_fill_denom)
     rt = float(baseline.fever_time_sec)
@@ -404,7 +384,7 @@ def enumerate_reachable_surfaces(
             (Press(lanes[i], times[i], is_release=(nts[i] == 3)) for i in range(n)),
             key=lambda p: (p.time_ms, p.is_release),
         )
-        result = simulate(chart, statsdict, [], presses, config, frame_dt_ms=_ORACLE_FRAME_DT_MS)
+        result = replay_schedule(chart, statsdict, [], presses, config)
         key = _surface_key_from_sim(result, n)
         if key is not None:
             reachable.add(key)

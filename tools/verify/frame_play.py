@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A simulated player through a port of the decompiled game, for the reverse-lookup benchmark and its tests.
 
-game_sim.py judges at the exact input time; the game does not. This port follows the game frame by frame (ReplicatedStorage
+This port uses an explicit frame clock and the shared lane matcher (ReplicatedStorage
 of the decompile, `file:line` below) and needs no player:
 
 * Clock: one Heartbeat, one clock value; inputs carry no time (InputUtil.lua:297-383), so a press is judged at the first
@@ -33,6 +33,10 @@ import numpy as np
 from gear_optimizer.chart import Chart
 from gear_optimizer.core.time_quantize import quantize_to_int_ms
 from tools.verify.game_sim import (
+    NoteChart,
+    NoteSim,
+    _CONTROL_ORDER,
+    _NOTE_REMOVE_MS,
     _DRAIN_WEIGHT,
     _chain_after_break,
     _color_point_bonus,
@@ -54,9 +58,6 @@ ORACLE_STATS = {
     "Fever Time": "FeverTime", "Fever Fill Rate": "FeverFillRate", "Chill": "ColorBlue", "Flow": "ColorPurple",
     "Rush": "ColorRed", "Beat": "ColorOrange", "Vibe": "ColorGreen",
 }
-_CONTROL_ORDER = (2, 3, 4, 1)
-_NOTE_REMOVE_MS = 200.0
-_PRE, _HOLDING, _MISSED, _PASSED, _GONE = range(5)
 _TICK = 0.016666666666666666
 # Note hit modes: those whose Miss counts at chain 0, and those that add to the accuracy denominator (PlayerScore.lua:231-232).
 _TIME_MISSES = frozenset(("note_time", "head_time", "tail_time"))
@@ -98,10 +99,10 @@ class PlayerScore:
             self.active = True
 
     def register(self, result: str, mode: str) -> None:
-        self.max_chain = max(self.max_chain, self.chain)
         counted = True
         if result in ("perfect", "great"):
             self.chain += 1
+            self.max_chain = max(self.max_chain, self.chain)
         elif result == "miss":
             if self.chain > 0:
                 self.chain = _chain_after_break(self.stats, self.chain)
@@ -113,16 +114,6 @@ class PlayerScore:
             first, second = _color_point_bonus(self.stats, result, self.colors)
             combo = _continuous_combo_multiplier(self.stats, self.chain)
             self.score += math.floor((self.points[result] + first + second) * combo * (self.fever_mult if self.active else 1.0))
-
-
-@dataclass(slots=True)
-class _Note:
-    row: int
-    tail_row: int | None
-    lane: int
-    hit: float
-    end: float | None
-    state: int = _PRE
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,22 +160,6 @@ def shown_accuracy(accuracy: float) -> float:
     return float(f"{math.floor(accuracy * 100000.0 + 0.5) / 100000.0 * 100.0:.2f}")
 
 
-def _notes_of(chart: Chart, hit: np.ndarray) -> list[_Note]:
-    """Taps and holds in hit order: a head and the next tail of its lane are one note."""
-    notes: list[_Note] = []
-    open_holds: dict[int, _Note] = {}
-    for row in range(chart.total_notes):
-        kind, lane = int(chart.note_types[row]), int(chart.lanes[row])
-        if kind == 3:
-            hold = open_holds.pop(lane)
-            hold.tail_row, hold.end = row, float(hit[row])
-        else:
-            notes.append(_Note(row, None, lane, float(hit[row]), None))
-            if kind == 2:
-                open_holds[lane] = notes[-1]
-    return notes
-
-
 def play(chart: Chart, stats: dict[str, int], perfect_time: int, plan: Plan, frames: np.ndarray) -> Played:
     hit = quantize_to_int_ms(chart.timestamps).astype(np.float64)
     gear = _statsdict_from({ORACLE_STATS[stat]: value for stat, value in stats.items()} | {"PerfectTime": perfect_time})
@@ -195,16 +170,18 @@ def play(chart: Chart, stats: dict[str, int], perfect_time: int, plan: Plan, fra
     server_edges = _note_times(gear)
     client_edges = _note_times(_statsdict_from({ORACLE_STATS[stat]: value for stat, value in stats.items()})) if plan.casual else server_edges
     client = PlayerScore(gear, colors, hit_objects, approx_ms)
-    notes = _notes_of(chart, hit)
+    inputs = NoteChart(hit.tolist(), chart.lanes.tolist(), chart.note_types.tolist())
+    notes = NoteSim(inputs, client_edges)
     presses: dict[int, set[int]] = {}
-    releases: dict[int, list[_Note]] = {}
-    pressed_at = [(note.hit + plan.offsets[note.row], note.lane) for note in notes if not math.isnan(plan.offsets[note.row])]
-    for when, lane in [*pressed_at, *plan.strays]:
+    releases: dict[int, set[int]] = {}
+    for when, lane, kind in zip(hit + plan.offsets, inputs.lanes, inputs.note_types, strict=True):
+        if math.isnan(when) or any(start < when <= end for start, end in plan.lost):
+            continue
+        controls = releases if kind == 3 else presses
+        controls.setdefault(int(np.searchsorted(frames, when)), set()).add(lane)
+    for when, lane in plan.strays:
         if not any(start < when <= end for start, end in plan.lost):
             presses.setdefault(int(np.searchsorted(frames, when)), set()).add(lane)
-    for note in notes:
-        if note.tail_row is not None and not math.isnan(plan.offsets[note.row]) and not math.isnan(plan.offsets[note.tail_row]):
-            releases.setdefault(int(np.searchsorted(frames, note.end + plan.offsets[note.tail_row])), []).append(note)
     events: list[tuple[int, int, str, float, str]] = []
     last_whiff = True
 
@@ -223,65 +200,36 @@ def play(chart: Chart, stats: dict[str, int], perfect_time: int, plan: Plan, fra
         if result != "miss" or not plan.omits_misses:
             events.append((math.floor(when), row, stated, delta, mode))
 
-    first_live = 0
-    previous = frames[0]
-    expiries = [note.hit if note.end is None else note.end for note in notes] + [note.hit for note in notes if note.end is not None]
-    due = np.searchsorted(frames, np.asarray(expiries) + _NOTE_REMOVE_MS, side="right").tolist()
-    for index in sorted({*presses, *releases, *due}):
+    # TrackSystem checks every active note. A long hold can span arbitrarily many taps.
+    due = np.searchsorted(frames, hit + _NOTE_REMOVE_MS, side="right")
+    after_head = due[chart.note_types == 2] + 1
+    previous = 0
+    for index in sorted({*presses, *releases, *due, *after_head}):
+        if index >= len(frames):
+            break
         now = float(frames[index])
-        while first_live < len(notes) and notes[first_live].state == _GONE:
-            first_live += 1
-        live = [note for note in notes[first_live : first_live + 48] if note.hit - now < 3000.0 and note.state != _GONE]
-        for note in reversed(live):
-            if note.end is None:
-                if note.state == _PRE and now - note.hit > _NOTE_REMOVE_MS:
-                    register(now, note.row, "miss", 0.0, "note_time")
-                    note.state = _GONE
-            elif note.state == _PRE:
-                if now - note.hit > _NOTE_REMOVE_MS:
-                    register(now, note.row, "miss", 0.0, "head_time")
-                    note.state = _MISSED
-            elif now - note.end > _NOTE_REMOVE_MS:
-                if note.state in (_HOLDING, _MISSED):
-                    register(now, note.tail_row, "miss", 0.0, "tail_time")
-                note.state = _GONE
-        pressed_lanes = presses.get(index, ())
-        released = releases.get(index, ())
+        # GameLocal updates the client after controls on each frame. Apply idle frames first.
+        if index > previous + 1:
+            client.update((frames[index - 1] - frames[previous]) / 1000.0 / _TICK)
+        for missed in notes.update(now):
+            mode = ("note_time", "head_time", "tail_time")[inputs.note_types[missed.note_index] - 1]
+            register(now, missed.note_index, "miss", 0.0, mode)
         for lane in _CONTROL_ORDER:
-            if lane in pressed_lanes:
-                taken = False
-                for note in live:
-                    if note.lane != lane or note.state not in (_PRE, _MISSED):
-                        continue
-                    anchor = note.hit if note.state == _PRE else note.end
-                    if note.state == _MISSED and note.end is None:
-                        continue
-                    delta = now - anchor
-                    result = _judge_with_edges(delta, client_edges)
-                    if result == "miss":
-                        continue
-                    if note.state == _PRE:
-                        register(now, note.row, result, delta, "hit" if note.end is None else "head")
-                        note.state = _GONE if note.end is None else _HOLDING
-                    else:
-                        register(now, note.tail_row, result, delta, "tail_late")
-                        note.state = _PASSED
-                    taken = True
-                    break
-                if not taken and not last_whiff:
+            if lane in presses.get(index, ()):
+                note = notes.press_lane(lane, now)
+                if note is not None:
+                    mode = ("hit", "head", "tail_late")[inputs.note_types[note.note_index] - 1]
+                    register(now, note.note_index, note.result, now - note.hit_time_ms, mode)
+                elif not last_whiff:
                     register(now, -1, "miss", 0.0, "whiff")
-            for note in released:
-                if note.lane == lane and note.state in (_HOLDING, _MISSED):
-                    delta = now - note.end
-                    result = _judge_with_edges(delta, tuple(edge * 2 for edge in client_edges))
-                    if result != "miss":
-                        register(now, note.tail_row, result, delta, "tail")
-                        note.state = _PASSED
-                    elif note.state == _HOLDING:
-                        register(now, note.tail_row, "miss", 0.0, "release_early")
-                        note.state = _MISSED
-        client.update((now - previous) / 1000.0 / _TICK)
-        previous = now
+            if lane in releases.get(index, ()):
+                note = notes.release_lane(lane, now)
+                if note is not None:
+                    mode = "release_early" if note.kind == "earlyRelease" else "tail"
+                    register(now, note.note_index, note.result, now - note.hit_time_ms, mode)
+        if index:
+            client.update((now - frames[index - 1]) / 1000.0 / _TICK)
+        previous = index
     return _server_replay(chart, gear, base, colors, (hit_objects, approx_ms), server_edges, events, client.score)
 
 

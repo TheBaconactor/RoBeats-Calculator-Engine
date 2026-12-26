@@ -1,56 +1,95 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
-from tools.verify.game_sim import NoteChart, Press, simulate
+from tools.verify.game_sim import NoteChart, Press, replay_schedule, simulate
+from tools.verify.loadout_oracle_replay import _run_oracle
 
 
 def _cfg(hit_count: int) -> dict:
     return {"hitCount": int(hit_count), "hitObjectsCount": int(hit_count), "lastNoteTimeSec": 10.0}
 
 
-def test_game_oracles_never_add_a_frame_to_fever_duration() -> None:
-    result = simulate(NoteChart([], [], []), {}, [], [], _cfg(2))
-    assert result.fever_time_sec == pytest.approx(10.0 * 0.15)
+@pytest.mark.parametrize("second, hits, points", [(1499, 2, 1218), (1500, 1, 810), (1501, 1, 810)])
+def test_game_oracles_never_add_a_frame_to_fever_duration(second, hits, points):
+    # Two Perfects at zero stats. The second scores 204 outside Fever or 612 inside.
+    chart = NoteChart([0, second], [1, 2], [1, 1])
+    result = replay_schedule(chart, {}, [], [Press(1, 0), Press(2, second)], _cfg(2))
+    bundle = _run_oracle({
+        "config": _cfg(2), "statsdict": {}, "colors": [],
+        "events": [{"eventMs": t, "result": "perfect", "kind": "note"} for t in chart.timestamps_ms],
+    })
+    assert result.fever_time_sec == bundle["feverTimeSec"] == 1.5
+    assert result.fever_hits == bundle["feverHits"] == hits
+    assert result.score == bundle["score"] == points
 
-    bundle = Path(__file__).resolve().parents[1] / "tools/verify/reference_oracle/score_bundle.mjs"
-    source = bundle.read_text(encoding="utf-8")
-    assert "cfg.lastNoteTimeSec * 0.15 * (feverDecayRate(stats) / 0.15)" in source
-    assert "cfg.lastNoteTimeSec * 0.15 + 1 / 60" not in source
+
+def test_unpressed_note_expires_strictly_after_200ms_at_60hz():
+    # The twelfth frame lands on the removal boundary. Expire on the thirteenth.
+    result = simulate(NoteChart([0], [1], [1]), {}, [], [], _cfg(1))
+    assert result.tally["miss"] == 1
+    assert result.registered[0].press_ms == pytest.approx(13 * 1000 / 60)
 
 
-def test_game_sim_same_lane_same_time_consumes_earliest_hittable_first() -> None:
-    chart = NoteChart(
-        timestamps_ms=[1000.0, 1000.0],
-        lanes=[1, 1],
-        note_types=[1, 1],
-    )
-    presses = [Press(1, 1000.0), Press(1, 1183.0)]
-
-    result = simulate(chart, {}, [], presses, _cfg(2), frame_dt_ms=16.666667)
-
-    assert [(hit.note_index, hit.result, hit.press_ms) for hit in result.registered] == [
-        (0, "perfect", 1000.0),
-        (1, "great", 1183.0),
+def test_distinct_frames_consume_the_earliest_hittable_note_first():
+    chart = NoteChart([1000, 1000], [1, 1], [1, 1])
+    result = simulate(chart, {}, [], [Press(1, 1000), Press(1, 1183)], _cfg(2), frame_dt_ms=10)
+    assert [(h.note_index, h.result, h.press_ms) for h in result.registered] == [
+        (0, "perfect", 1000), (1, "great", 1190),
     ]
 
 
-def test_game_sim_delay_and_catch_same_lane_overlap() -> None:
-    chart = NoteChart(
-        timestamps_ms=[1000.0, 1190.0],
-        lanes=[1, 1],
-        note_types=[1, 1],
-    )
-    # At 1183ms, note 0 is still hittable at the late-Great edge while note 1 is on-time Perfect.
-    # Two lane presses at that instant legally catch both: the first press resolves to the older note,
-    # the second press resolves to the newly exposed next note.
-    presses = [Press(1, 1183.0), Press(1, 1183.0)]
-
-    result = simulate(chart, {}, [], presses, _cfg(2), frame_dt_ms=16.666667)
-
-    assert [(hit.note_index, hit.result, hit.press_ms) for hit in result.registered] == [
-        (0, "great", 1183.0),
-        (1, "perfect", 1183.0),
+@pytest.mark.parametrize("second", [1183, 1188])
+def test_one_press_per_lane_per_frame(second):
+    # InputUtil.control_just_pressed is a boolean. GameLocal checks each control once.
+    chart = NoteChart([1000, 1190, 1190], [1, 1, 2], [1, 1, 1])
+    result = simulate(chart, {}, [], [Press(1, 1183), Press(1, second), Press(2, 1188)], _cfg(3), frame_dt_ms=10)
+    assert sorted((h.note_index, h.result) for h in result.registered) == [
+        (0, "great"), (1, "miss"), (2, "perfect"),
     ]
+
+
+def test_frame_phase_can_change_judgment():
+    chart = NoteChart([1000], [1], [1])
+    def judged(phase):
+        return simulate(chart, {}, [], [Press(1, 1040)], _cfg(1), frame_dt_ms=10, frame_phase_ms=phase).registered[0]
+    assert judged(0).result == "perfect"
+    assert judged(1).result == "great"
+
+
+def test_recovery_press_after_a_missed_head_has_the_normal_window():
+    # HeldNote.es_note_test_hit uses the head edges even when recovering a tail.
+    chart = NoteChart([1000, 1500], [1, 1], [2, 3])
+    missed = simulate(chart, {}, [], [Press(1, 1560)], _cfg(1), frame_dt_ms=10)
+    held = simulate(chart, {}, [], [Press(1, 1000), Press(1, 1560, True)], _cfg(1), frame_dt_ms=10)
+    assert [h.result for h in missed.registered] == ["miss", "great"]
+    assert [h.result for h in held.registered] == ["perfect", "perfect"]
+
+
+def test_a_long_held_note_does_not_hide_later_taps_from_the_frame_replay():
+    import numpy as np
+    from tests.songs_support import make_chart
+    from tools.verify.frame_play import Plan, play
+
+    # TrackSystem scans the active notes, including taps far from the held head in chart order.
+    times = np.arange(61) / 10
+    chart = make_chart(times, lanes=[1] + [2] * 59 + [1], note_types=[2] + [1] * 59 + [3], long_notes=1)
+    result = play(chart, {}, 0, Plan(np.zeros(len(times))), np.arange(-100, 6500, 10))
+    assert (result.perfect, result.miss) == (61, 0)
+    assert result.max_combo == 61
+
+
+def test_repeated_strays_count_once_until_another_hit():
+    # TrackSystem checks ScoreManager.was_last_local_hit_whiff before registering a miss.
+    times = [0, 100, 200, 300, 600]
+    presses = [Press(1, t) for t in times] + [Press(2, 400), Press(2, 450), Press(2, 700)]
+    result = simulate(NoteChart(times, [1] * 5, [1] * 5), {}, [], presses, _cfg(5), frame_dt_ms=10)
+    assert result.tally == {"perfect": 5, "great": 0, "okay": 0, "miss": 2}
+
+
+def test_a_frame_gap_cannot_time_miss_both_ends_of_a_hold_at_once():
+    # HeldNote.update transitions Pre to HoldMissedActive before testing the tail
+    # on the next update, even when a slow frame crosses both deadlines.
+    chart = NoteChart([0, 100], [1, 1], [2, 3])
+    result = simulate(chart, {}, [], [], _cfg(1), frame_dt_ms=400)
+    assert [(h.note_index, h.press_ms) for h in result.registered] == [(0, 400), (1, 800)]

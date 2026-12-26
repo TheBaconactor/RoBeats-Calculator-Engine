@@ -28,7 +28,7 @@ _TOOLS_VERIFY = _REPO / "tools" / "verify"
 if str(_TOOLS_VERIFY) not in sys.path:
     sys.path.insert(0, str(_TOOLS_VERIFY))
 
-from game_sim import NoteChart, Press, simulate  # noqa: E402
+from game_sim import NoteChart, Press, replay_schedule  # noqa: E402
 from two_directional_frontier_oracle import (  # noqa: E402
     _directed_tail_charts,
     _realize_surface,
@@ -40,7 +40,7 @@ from two_directional_frontier_oracle import (  # noqa: E402
 )
 
 def _sim(chart, presses, config, stats=None):
-    return simulate(chart, stats or {}, [], presses, config, frame_dt_ms=1000.0 / 240.0)
+    return replay_schedule(chart, stats or {}, [], presses, config)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -92,7 +92,7 @@ def test_release_never_binds_a_tap():
 # One lane of taps + a cross-lane hold whose TAIL is the BINDING follower of the delayed
 # activation tap: t_tap + 190 (its own late-Great top, 590) exceeds t_tail + 80 (540), so the
 # tail's widened Perfect edge is the operative cap. denom = hitObjectsCount * 0.333 = 1.332;
-# lastNoteTimeSec = 1.2 -> fever lasts ~196.7ms. Intended play: idx0 late-Great (0.5), head
+# lastNoteTimeSec = 1.2 -> fever lasts 180ms. Intended play: idx0 late-Great (0.5), head
 # early-Great (0.5) -- bar 1.0 < 1.332 -- so the delayed idx2 Great (0.5 -> 1.5) is the
 # crossing. Chart: tap(0,L0) head(100,L1) tap(400,L0) tail(460,L1) tap(760,L0).
 _GAP_A_TS = [0.0, 100.0, 400.0, 460.0, 760.0]
@@ -254,3 +254,15 @@ def test_schedule_physicality_bracketing():
     assert not _schedule_is_physical([0.0, 400.0, 400.0], nts, lanes, pairs)
     # same-lane press after the release: fine
     assert _schedule_is_physical([0.0, 500.0, 400.0], nts, lanes, pairs)
+
+
+@pytest.mark.parametrize("kind, scale", [(1, 1), (3, 2)])
+def test_frontier_sweep_includes_the_last_early_great(kind, scale):
+    from two_directional_frontier_oracle import _enriched_candidates_for
+
+    # SPUtil assigns the lower Perfect boundary itself to Great.
+    offsets = _enriched_candidates_for(0, [1000.0], [kind])
+    assert -20 * scale in offsets
+    assert 1 - 20 * scale in offsets
+    assert 1 - 95 * scale in offsets
+    assert -95 * scale not in offsets

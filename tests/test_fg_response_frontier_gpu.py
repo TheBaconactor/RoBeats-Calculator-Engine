@@ -65,7 +65,7 @@ def _prebuild_response_bundle(song, curves) -> None:
 def _replay_response_result_through_input_engine(*, song, final_stats, selected_color, result):
     from gear_optimizer.trace.note_graph import force_greats_plan, reconcile_force_greats_plan
     from gear_optimizer.trace.reconstruct import reconstruct_force_greats_response_trace
-    from tools.verify.game_sim import IntendedNote, NoteChart, presses_from_intended, simulate
+    from tools.verify.game_sim import IntendedNote, NoteChart, presses_from_intended, replay_schedule
 
     song_inputs = song.fg_inputs
     trace = reconstruct_force_greats_response_trace(
@@ -134,13 +134,12 @@ def _replay_response_result_through_input_engine(*, song, final_stats, selected_
     presses = presses_from_intended(chart, intended)
     assert song_inputs.primary_color == selected_color
     assert song_inputs.secondary_color == selected_color
-    return simulate(
+    return replay_schedule(
         chart,
         statsdict,
         ["ColorBlue"],
         presses,
         config,
-        frame_dt_ms=1000.0 / 60.0,
     )
 
 

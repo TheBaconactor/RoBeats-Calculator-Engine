@@ -21,7 +21,7 @@ def test_epilogue_base_producer_emits_exact_game_surface(monkeypatch, tmp_path) 
         validate_base_physical_replay,
     )
     from gear_optimizer.trace.timeline import score_stats_exact_with_timeline_trace
-    from tools.verify.game_sim import IntendedNote, NoteChart, presses_from_intended, simulate
+    from tools.verify.game_sim import IntendedNote, NoteChart, presses_from_intended, replay_schedule
 
     monkeypatch.setenv("TIMELINE_FRONTIER_CACHE_DIR", str(tmp_path / "timeline"))
     chart_path = Path(__file__).resolve().parents[1] / "Data" / "Hard" / "Epilogue (Hard) by Creo.txt"
@@ -97,9 +97,7 @@ def test_epilogue_base_producer_emits_exact_game_surface(monkeypatch, tmp_path) 
         )
         for index, note in enumerate(graph)
     ]
-    last_note_time = song.chart.last_note_time
-    last_note_time_ms = last_note_time if last_note_time >= 1000.0 else last_note_time * 1000.0
-    result = simulate(
+    result = replay_schedule(
         chart,
         {
             "PerfectPoints": 85,
@@ -115,7 +113,7 @@ def test_epilogue_base_producer_emits_exact_game_surface(monkeypatch, tmp_path) 
         {
             "hitCount": int(timestamps.shape[0]),
             "hitObjectsCount": int(np.count_nonzero(note_types != 3)),
-            "lastNoteTimeSec": (last_note_time_ms + 1000.0) / 1000.0,
+            "lastNoteTimeSec": song.chart.last_note_time + 1,
         },
     )
     assert result.score == int(replay["score"])

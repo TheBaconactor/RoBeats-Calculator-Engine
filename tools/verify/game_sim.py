@@ -1,46 +1,13 @@
-"""game_sim.py -- ONE faithful full-pipeline RoBeats simulator (pure Python, no Babylon).
+"""Reference scoring with separate input clocks.
 
-This is the game-truth harness: unlike ``reference_oracle`` (which replays a PRE-RESOLVED
-one-event-per-note stream), this tool implements BOTH halves of the real client and runs them
-frame-by-frame like ``game.ts``:
-
-  * MODEL A -- INPUT / NOTE MATCHING (``NoteSim``): the per-lane earliest-hittable-first press/
-    release consumption loop (NoteSystem.pressLane/releaseLane/update), the +200ms time-miss/despawn
-    removal, and the judge-window comparator (late edge INCLUSIVE, early edge EXCLUSIVE). A press is
-    RESOLVED against the live active-note list -- it is NOT pre-mapped to a note.
-
-  * MODEL B -- FILL / FEVER / SCORE (``GameScoreEngine``): a faithful port of the reference
-    ``ScoreEngine`` (``tools/verify/reference_oracle/score_bundle.mjs``): the gear ``fN`` stat curves, per-note points,
-    two-color colorPointBonus, continuous combo multiplier, fever fill/drain/decay, the AUTO
-    activation gate, and the ``wastedFillPending`` "wasted note" after a fever window closes.
-
-  * FRAME DRIVER (``simulate``): steps ``chartMs`` in fixed ``dt`` frames and, each frame, runs
-    ``feverTick`` -> note ``update`` (time-misses) -> lane presses -> lane releases, exactly in the
-    ``game.ts`` tick order. Fever activation and time-drain are therefore FRAME-granular (not
-    input-granular like the oracle) -- this is what makes the score game-exact rather than
-    oracle-approximate.
-
-INPUT (two equivalent front-ends, both resolved through Model A):
-  (1) a raw PRESS SEQUENCE  -- list of Press(lane, press_time_ms, is_release), or
-  (2) an intended per-note TRACE -- list of IntendedNote(hit_time_ms, result, note_type, lane,
-      delta_ms); the tool converts each to a physical press (head/tap at hit+delta) and, for holds,
-      a release at tail_hit+delta, then resolves them through the SAME Model-A matcher.
-
-Chart: NoteChart(timestamps_ms, lanes, note_types) with note_type 1=tap, 2=hold head, 3=hold tail.
-Loadout: a WebPort raw-point statsdict + 0..2 color-stat keys (as ``loadout_oracle_replay`` builds).
-
-RETURNS SimResult: game score, per-note (registered result, hit time, fever flag), fever sections,
-tally, maxCombo.
-
-VALIDATION GATE (``--validate``):
-  * 4x-perfect trivial case reproduces the WebPort oracle's 2056.
-  * Driving it with the note_graph intended timing for the Aurora served loadout
-    (.calc/aurora_fix.db #1) reproduces the user's gameplay-engine 47,317,114 (+-0.05%).
+simulate samples each control on the first frame at or after the input.
+replay_schedule resolves an ideal sequence at its exact planned offsets.
+Both match the first hittable note in each lane. For the saved server score
+and verification across frame phases, use frame_play.play.
 """
 from __future__ import annotations
 
 import argparse
-import bisect
 import glob
 import math
 import sys
@@ -363,6 +330,8 @@ class GameScoreEngine:
 _JUDGE_EDGES_TAP = (430, 190, 40, -20, -95, -235)
 _JUDGE_EDGES_TAIL = tuple(e * 2 for e in _JUDGE_EDGES_TAP)
 _TAIL_WINDOW_SCALE = 2  # note_hit_mode_get_time_multiplier
+# Shared assumption about Luau control iteration within a frame. See frame_play.
+_CONTROL_ORDER = (2, 3, 4, 1)
 _NOTE_REMOVE_MS = 200  # a note time-misses at now - hit > 200 (Constants.lua NOTE_REMOVE_TIME=-200)
 
 
@@ -421,8 +390,6 @@ class _ActiveNote:
     tail_hit_ms: float
     tail_index: int  # for holds: the note_index of the tail event (for graph attribution)
     state: int = _PRE
-    consumed: bool = False  # tap head registered
-    did_trigger_head: bool = False
     did_trigger_tail: bool = False
 
 
@@ -511,7 +478,7 @@ class NoteSim:
         for idx in range(len(self.active) - 1, -1, -1):
             a = self.active[idx]
             if not a.is_hold:
-                if not a.consumed and chart_ms - a.hit_ms > _NOTE_REMOVE_MS:
+                if chart_ms - a.hit_ms > _NOTE_REMOVE_MS:
                     missed.append(RegisteredHit(a.note_index, "miss", a.hit_ms, chart_ms, False, False))
                     self.active.pop(idx)
                 continue
@@ -519,7 +486,8 @@ class NoteSim:
             if a.state == _PRE and chart_ms - a.hit_ms > _NOTE_REMOVE_MS:
                 a.state = _HOLD_MISSED
                 missed.append(RegisteredHit(a.note_index, "miss", a.hit_ms, chart_ms, False, False))
-            # despawn at tail+200; unhit tail scores a tail miss
+                # HeldNote.update tests the tail only on a subsequent frame.
+                continue
             if chart_ms - a.tail_hit_ms > _NOTE_REMOVE_MS:
                 if not a.did_trigger_tail:
                     missed.append(RegisteredHit(a.tail_index, "miss", a.tail_hit_ms, chart_ms, False, True))
@@ -533,8 +501,6 @@ class NoteSim:
             if a.lane != lane:
                 continue
             if not a.is_hold:
-                if a.consumed:
-                    continue
                 result = _judge_with_edges(chart_ms - a.hit_ms, self.tap_edges)
                 if result == "miss":
                     continue
@@ -545,10 +511,10 @@ class NoteSim:
                 if result == "miss":
                     continue
                 a.state = _HOLDING
-                a.did_trigger_head = True
                 return RegisteredHit(a.note_index, result, a.hit_ms, chart_ms, False, False)
             if a.state == _HOLD_MISSED:
-                result = _judge_with_edges(chart_ms - a.tail_hit_ms, self.tail_edges)
+                # HeldNote.es_note_test_hit uses the ordinary press window after a missed head.
+                result = _judge_with_edges(chart_ms - a.tail_hit_ms, self.tap_edges)
                 if result == "miss":
                     continue
                 a.state = _PASSED
@@ -573,19 +539,6 @@ class NoteSim:
             a.did_trigger_tail = True
             return RegisteredHit(a.tail_index, result, a.tail_hit_ms, chart_ms, False, True)
         return None
-
-    @property
-    def active_count(self) -> int:
-        return len(self.active)
-
-    @property
-    def spawned_all(self) -> bool:
-        return self._spawn_cursor >= len(self._spawn_plan)
-
-
-# ============================================================================================
-# FRAME DRIVER -- game.ts tick order
-# ============================================================================================
 
 
 @dataclass
@@ -621,125 +574,84 @@ def simulate(
     manual_fever: bool = False,
     frame_phase_ms: float = 0.0,
 ) -> SimResult:
-    """Full-pipeline sim: FRAME-integrated fever + EXACT-time input matching (game.ts semantics).
+    """Sample one press and one release per control per frame (GameLocal 589-611)."""
+    if not math.isfinite(frame_dt_ms) or frame_dt_ms <= 0:
+        raise ValueError("frame_dt_ms must be finite and positive")
 
-    RESOLUTION MODEL. The RoBeats client polls input each render frame, but a lane edge carries the
-    UserInputService sub-frame timestamp; the judge sees that exact input time (Note.get_delta_time
-    reads the audio clock at the input, not the frame boundary), while the power bar DECAYS
-    continuously (integrated per render frame). We reproduce both:
+    def frame_at(t):
+        # Compare the sampled clock directly. Division can round an instant
+        # just after a frame back to an integer (e.g. 200 ms at 60 Hz).
+        index = math.floor((t + frame_phase_ms) / frame_dt_ms)
+        clock = index * frame_dt_ms - frame_phase_ms
+        return clock if clock >= t else (index + 1) * frame_dt_ms - frame_phase_ms
 
-      * fever activation + time-drain integrate over FRAMES of ``frame_dt_ms`` (feverTick), so
-        which notes fall inside an active window is frame-granular -- and, crucially, a sub-frame
-        ``feverTick`` is also applied right up to each input's exact time before it is judged, so
-        the bar value at the hit is exact (this is what fixes the wasted-fill / activation-note
-        edge cases without frame-snapping the JUDGMENT).
-      * note MATCHING + JUDGMENT run at the input's EXACT time (press_lane/release_lane receive the
-        exact press ms), so a witness Perfect at +36.6ms is not snapped past the +40 Perfect edge
-        into a Great. Time-miss removal (notes.update) runs on the frame clock (a note times out on
-        a frame, matching the client's per-frame HeldNote/Note update).
+    order = {lane: index for index, lane in enumerate(_CONTROL_ORDER)}
+    controls = {(frame_at(p.time_ms), p.lane, p.is_release) for p in presses}
+    sampled = [Press(lane, t, release) for t, lane, release in
+               sorted(controls, key=lambda edge: (edge[0], order.get(edge[1], len(order)), edge[1], edge[2]))]
+    expiries = [frame_at(math.nextafter(t + _NOTE_REMOVE_MS, math.inf)) for t in chart.timestamps_ms]
+    # A single slow frame can cross both hold deadlines.
+    expiries += [frame_at(math.nextafter(t, math.inf)) for t, kind in
+                 zip(expiries, chart.note_types, strict=True) if kind == 2]
+    return _run_inputs(chart, statsdict, colors, sampled, config, expiries, manual_fever)
 
-    ``presses`` is the resolved physical input edge list; each is matched earliest-hittable-first.
-    ``frame_phase_ms`` (in [0, frame_dt_ms)) shifts the frame grid earlier: the frames run at
-    first_spawn - frame_phase_ms + k * frame_dt_ms. A play a player can rely on gives the same result at every phase.
-    """
+
+def replay_schedule(chart, statsdict, colors, presses, config) -> SimResult:
+    """Resolve a proposed exact schedule, independent of render frame rate."""
+    expiries = [math.nextafter(t + _NOTE_REMOVE_MS, math.inf) for t in chart.timestamps_ms]
+    return _run_inputs(chart, statsdict, colors, presses, config, expiries, False)
+
+
+def _run_inputs(chart, statsdict, colors, presses, config, expiries, manual_fever):
     stats = _statsdict_from(statsdict)
     engine = GameScoreEngine(config, stats, colors)
     engine.manualFever = manual_fever
     notes = NoteSim(chart, _note_times(stats))
+    inputs = {t: [] for t in expiries}
+    for p in presses:
+        inputs.setdefault(p.time_ms, []).append(p)
 
-    ordered = sorted(enumerate(presses), key=lambda kv: (kv[1].time_ms, kv[1].is_release, kv[0]))
-    press_times = [p.time_ms for _, p in ordered]
-    pcursor = 0
+    registered = []
+    fever_sections = []
+    cur_section = None
 
-    registered: list[RegisteredHit] = []
-    fever_sections: list[dict] = []
-    cur_section: dict | None = None
-    was_fever = False
+    def register(hit):
+        nonlocal cur_section
+        if hit.kind == "earlyRelease" and engine.chain <= 0:
+            return
+        _, counted = engine.register_hit(hit.result, hit.kind)
+        hit.fever = engine.feverActive
+        registered.append(hit)
+        if hit.fever:
+            if cur_section is None:
+                cur_section = {"activationMs": hit.press_ms, "endMs": None, "noteCount": 0}
+                fever_sections.append(cur_section)
+            if counted and hit.result != "miss":
+                cur_section["noteCount"] += 1
 
-    last_ts = max(chart.timestamps_ms) if chart.timestamps_ms else 0.0
-    last_press = press_times[-1] if press_times else 0.0
-    end_ms = max(last_ts, last_press) + _NOTE_REMOVE_MS + 3 * frame_dt_ms
-    start_ms = min((sp for sp, _ in notes._spawn_plan), default=0.0) - float(frame_phase_ms)
-
-    # Continuous fever clock, advanced by frame ticks AND sub-frame right up to each input.
-    fever_clock_ms = start_ms
-
-    def advance_fever_to(target_ms: float):
-        nonlocal fever_clock_ms
-        dt = (target_ms - fever_clock_ms) / 1000.0
-        if dt > 0:
-            engine.fever_tick(dt, False)
-            fever_clock_ms = target_ms
-
-    def record_section_edge(now_ms: float):
-        nonlocal cur_section, was_fever
-        if engine.feverActive and not was_fever:
-            cur_section = {"activationMs": now_ms, "endMs": None, "noteCount": 0}
-        if (not engine.feverActive) and was_fever and cur_section is not None:
-            cur_section["endMs"] = now_ms
-            fever_sections.append(cur_section)
-            cur_section = None
-        was_fever = engine.feverActive
-
-    def count_fever_note(result: str, counted: bool):
-        if engine.feverActive and cur_section is not None and result != "miss" and counted:
-            cur_section["noteCount"] += 1
-
-    def do_press(p: Press, now_ms: float):
-        # sub-frame fever advance to the exact input time (bar decay is continuous), THEN judge.
-        advance_fever_to(now_ms)
-        record_section_edge(now_ms)
-        if not p.is_release:
-            hit = notes.press_lane(p.lane, now_ms)
+    last_whiff = True
+    previous = min(inputs, default=0.0)
+    for now, events in sorted(inputs.items()):
+        if now > previous:
+            engine.fever_tick((now - previous) / 1000.0)
+            if cur_section is not None and not engine.feverActive:
+                cur_section["endMs"] = now
+                cur_section = None
+        previous = now
+        for missed in notes.update(now):
+            register(missed)
+        for p in events:
+            hit = notes.release_lane(p.lane, now) if p.is_release else notes.press_lane(p.lane, now)
             if hit is not None:
-                _pts, counted = engine.register_hit(hit.result, "note")
-                hit.fever = engine.feverActive  # fever AFTER the hit (fill may have activated it)
-                registered.append(hit)
-                record_section_edge(now_ms)
-                count_fever_note(hit.result, counted)
-            elif engine.chain > 0:
-                engine.register_hit("miss", "whiff")
-                record_section_edge(now_ms)
-        else:
-            tail = notes.release_lane(p.lane, now_ms)
-            if tail is not None:
-                if tail.kind == "earlyRelease" and engine.chain <= 0:
-                    return  # idle early release: complete no-op (recoverable later)
-                _pts, counted = engine.register_hit(tail.result, tail.kind)
-                tail.fever = engine.feverActive
-                registered.append(tail)
-                record_section_edge(now_ms)
-                count_fever_note(tail.result, counted)
-
-    chart_ms = start_ms
-    while chart_ms <= end_ms:
-        # 1) frame fever tick (activation gate + time drain) up to this frame boundary.
-        advance_fever_to(chart_ms)
-        record_section_edge(chart_ms)
-
-        # 2) time-miss registrations on the frame clock
-        for m in notes.update(chart_ms):
-            advance_fever_to(m.press_ms)
-            m.fever = engine.feverActive
-            engine.register_hit("miss", "note")
-            registered.append(m)
-            record_section_edge(m.press_ms)
-
-        # 3) all inputs whose exact time is within this frame [prev, chart_ms], in input order,
-        #    each judged at its EXACT time (sub-frame fever advance handled inside do_press).
-        while pcursor < len(ordered) and press_times[pcursor] <= chart_ms:
-            _, p = ordered[pcursor]
-            pcursor += 1
-            do_press(p, p.time_ms)
-
-        if notes.spawned_all and notes.active_count == 0 and pcursor >= len(ordered) and chart_ms > last_ts:
-            break
-        chart_ms += frame_dt_ms
-
+                register(hit)
+                if hit.result != "miss":
+                    last_whiff = False
+            elif not p.is_release and not last_whiff:
+                last_whiff = True
+                if engine.chain > 0:
+                    engine.register_hit("miss", "whiff")
     if cur_section is not None:
-        cur_section["endMs"] = fever_clock_ms
-        cur_section["stillActiveAtSongEnd"] = engine.feverActive
-        fever_sections.append(cur_section)
+        cur_section.update(endMs=previous, stillActiveAtSongEnd=True)
 
     return SimResult(
         score=engine.score,
@@ -939,12 +851,13 @@ def _validate(frame_dt_ms: float) -> int:
     # ---- (2) Aurora #1 -> game engine 47,317,114 ----
     chart, statsdict, colors, intended, config, surface_fg, surface_base = _build_aurora_intended()
     presses = presses_from_intended(chart, intended)
-    r = simulate(chart, statsdict, colors, presses, config, frame_dt_ms=frame_dt_ms)
+    r = replay_schedule(chart, statsdict, colors, presses, config)
+    sampled = simulate(chart, statsdict, colors, presses, config, frame_dt_ms=frame_dt_ms)
     target = 47_317_114
     delta = r.score - target
     pct = 100.0 * delta / target
     lines.append("")
-    lines.append(f"[Aurora #1] GAME SCORE = {r.score:,}   target {target:,}   delta {delta:+,} ({pct:+.5f}%)")
+    lines.append(f"[Aurora #1] IDEAL SCHEDULE = {r.score:,}   target {target:,}   delta {delta:+,} ({pct:+.5f}%)")
     lines.append(
         f"           tally={r.tally}  maxCombo={r.max_combo}  feverHits={r.fever_hits} "
         f"feverPct={r.fever_percentage:.4f}"
@@ -965,9 +878,8 @@ def _validate(frame_dt_ms: float) -> int:
         lines.append("  FAIL: Aurora #1 outside +-0.05% of the gameplay-engine score")
     exact = delta == 0
     lines.append("")
-    lines.append(f"RESOLUTION RULE: earliest-hittable-first, chart order; late edge inclusive / early exclusive;")
-    lines.append(f"                 +200ms time-miss removal; frame-driven feverTick BEFORE the note pass;")
-    lines.append(f"                 frame_dt_ms={frame_dt_ms:.6f}")
+    lines.append("Each lane takes the first hittable note. The early edge is open and the late edge is closed.")
+    lines.append(f"Frame replay at {frame_dt_ms:.6f} ms: {sampled.score:,}, {sampled.tally}")
     lines.append("")
     lines.append(f"GATE: trivial={'PASS' if tr.score==2056 else 'FAIL'}  "
                  f"aurora_within_0.05%={'PASS' if within else 'FAIL'}  aurora_exact={exact}")
