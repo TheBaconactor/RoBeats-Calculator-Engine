@@ -1,15 +1,7 @@
-"""CPU placement and frontier prebuild sizing helpers.
+"""Windows process affinity and cross-platform worker sizing.
 
-On Intel hybrid CPUs (12th/13th/14th gen: P-cores + E-cores) Windows' EcoQoS scheduler parks a
-compute-heavy *background* process — which a non-foreground optimizer run is — onto the slow E-cores
-at a throttled clock (~4.2 GHz instead of the P-cores' ~5.5 GHz). That silently ~halves the FG cold
-build. This forces the fast P-cores and lifts the process out of EcoQoS so they clock up.
-
-The affinity pieces are OS/hardware boundary helpers: exact core masks are Windows-only and failures
-must never break startup. pin_to_performance_cores keeps the lightweight main process on the P-cores;
-the FG prebuild's worker pool pins each worker to the FULL frontier CPU set at lifted priority
-(pin_frontier_prebuild_worker) so the heavy build uses the frontier CPU budget where masks are
-available. Worker/thread sizing uses that same budget on every platform.
+On hybrid CPUs, solve workers use separate performance and efficiency cores.
+Cold frontier workers share the full set except one CPU reserved for the OS.
 """
 from __future__ import annotations
 
@@ -17,20 +9,24 @@ import logging
 import os
 import sys
 
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
 logger = logging.getLogger(__name__)
 
 
 def _windows_logical_cpu_efficiency_classes() -> list[tuple[int, int]] | None:
     """(logical_processor_index, EfficiencyClass) from Windows CpuSet information."""
-    import ctypes
-    from ctypes import wintypes
-
+    if sys.platform != "win32":
+        return None
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     get_info = k.GetSystemCpuSetInformation
     get_info.restype = wintypes.BOOL
     get_info.argtypes = [
         ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), wintypes.HANDLE, wintypes.ULONG,
     ]
+    k.GetCurrentProcess.restype = wintypes.HANDLE
     hproc = k.GetCurrentProcess()
     length = wintypes.ULONG(0)
     get_info(None, 0, ctypes.byref(length), hproc, 0)
@@ -54,9 +50,7 @@ def _windows_logical_cpu_efficiency_classes() -> list[tuple[int, int]] | None:
             efficiency = int(raw[off + 18])
             core_eff_by_logical[logical] = max(efficiency, core_eff_by_logical.get(logical, efficiency))
         off += size
-    if not core_eff_by_logical:
-        return None
-    return sorted(core_eff_by_logical.items())
+    return sorted(core_eff_by_logical.items()) or None
 
 
 def _performance_core_mask(cores=None) -> tuple[int, list[int]] | None:
@@ -70,19 +64,13 @@ def _performance_core_mask(cores=None) -> tuple[int, list[int]] | None:
     if all(eff == max_eff for _, eff in cores):
         return None  # uniform cores -> not hybrid, nothing to do
     p_logical = sorted({lp for lp, eff in cores if eff == max_eff})
-    mask = 0
-    for lp in p_logical:
-        mask |= 1 << lp
-    return (mask, p_logical) if mask else None
+    return sum(1 << lp for lp in p_logical), p_logical
 
 
 def _apply_affinity_mask(mask: int) -> None:
-    """Confine this process to `mask` and let it boost: set the hard affinity mask, lift priority out
-    of background, and clear EcoQoS execution-speed throttling so the masked cores (incl. E-cores) run
-    at full clock. The single home for the kernel32 affinity/priority/throttle sequence."""
-    import ctypes
-    from ctypes import wintypes
-
+    """Pin the process, lift priority and disable EcoQoS throttling."""
+    if sys.platform != "win32":
+        raise OSError("Process affinity masks require Windows")
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.GetCurrentProcess.restype = wintypes.HANDLE
     k.GetCurrentProcess.argtypes = []
@@ -103,27 +91,14 @@ def _apply_affinity_mask(mask: int) -> None:
 
     st = _PowerThrottle(1, 0x1, 0)  # version=1, control=EXECUTION_SPEED, state=0(off)
     k.SetProcessInformation.restype = wintypes.BOOL
-    k.SetProcessInformation.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    ]
-    if not k.SetProcessInformation(  # 4 = ProcessPowerThrottling
-        hproc,
-        4,
-        ctypes.byref(st),
-        ctypes.sizeof(st),
-    ):
+    k.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    process_power_throttling = 4
+    if not k.SetProcessInformation(hproc, process_power_throttling, ctypes.byref(st), ctypes.sizeof(st)):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
 def pin_to_performance_cores() -> None:
-    """Best-effort: confine this MAIN process to the P-cores at full clock. The FG prebuild's worker
-    pool then pins each worker to the full P+E frontier set (pin_frontier_prebuild_worker) so the
-    heavy build uses every core; this call keeps the lightweight main/coordination process fast."""
-    if sys.platform != "win32":
-        return
+    """Pin the coordinator to performance cores on hybrid systems."""
     try:
         found = _performance_core_mask()
         if found is None:
@@ -136,21 +111,16 @@ def pin_to_performance_cores() -> None:
 
 
 def solve_worker_count() -> int:
-    """A run's solve workers when config.ini sets none: one per logical P-core on a Windows hybrid CPU (16 on the
-    i9-13900K box; 100 songs x 2 modes: 0.25 s per solve, 0.32 with 8 workers, 2.02 for the one-process engine), a
-    quarter of the logical cores elsewhere (unmeasured; each worker also runs the FG scoring threads)."""
-    if sys.platform == "win32":
-        found = _performance_core_mask()
-        if found is not None:
-            return len(found[1])
+    """One worker per logical performance core, or a quarter of all cores on uniform machines."""
+    found = _performance_core_mask()
+    if found is not None:
+        return len(found[1])
     return max(1, logical_core_count() // 4)
 
 
 def pin_solve_worker(index: int, workers: int) -> None:
     """Best-effort: on a Windows hybrid CPU put solve worker `index` of `workers` on the P-cores when it is among the
     first three quarters, else on the E-cores (each at full clock); elsewhere the OS places it."""
-    if sys.platform != "win32":
-        return
     try:
         cores = _windows_logical_cpu_efficiency_classes() or ()
         found = _performance_core_mask(cores)
@@ -167,9 +137,6 @@ def usable_core_count() -> int:
     """Logical processors this process may run on: on Windows the affinity mask's CPUs (the P-cores after
     pin_to_performance_cores), elsewhere all of them. Read by tools/dev/verify_pcore_pin.py."""
     if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-
         k = ctypes.WinDLL("kernel32", use_last_error=True)
         k.GetCurrentProcess.restype = wintypes.HANDLE
         k.GetProcessAffinityMask.restype = wintypes.BOOL
@@ -179,7 +146,7 @@ def usable_core_count() -> int:
         pm = ctypes.c_size_t(0)
         sm = ctypes.c_size_t(0)
         if k.GetProcessAffinityMask(k.GetCurrentProcess(), ctypes.byref(pm), ctypes.byref(sm)) and pm.value:
-            return bin(pm.value).count("1")
+            return pm.value.bit_count()
     return logical_core_count()
 
 
@@ -202,25 +169,20 @@ def _frontier_prebuild_cpu_indices_from_efficiency(
     """
     if ncpu <= FRONTIER_PREBUILD_RESERVED_CPU_COUNT:
         return list(range(ncpu))
-    if cores:
-        valid = sorted({logical: efficiency for logical, efficiency in cores if 0 <= logical < ncpu}.items())
-        if valid:
-            min_efficiency = min(efficiency for _, efficiency in valid)
-            reserved = max(logical for logical, efficiency in valid if efficiency == min_efficiency)
-            allowed = [logical for logical, _ in valid if logical != reserved]
-            if allowed:
-                return allowed
+    valid = {cpu: efficiency for cpu, efficiency in cores or () if 0 <= cpu < ncpu}
+    if len(valid) > 1:
+        reserved = min(valid, key=lambda cpu: (valid[cpu], -cpu))
+        return sorted(valid.keys() - {reserved})
     return list(range(ncpu - FRONTIER_PREBUILD_RESERVED_CPU_COUNT))
 
 
 def frontier_prebuild_logical_cpu_indices() -> list[int]:
     """Logical CPU indices used by frontier prebuild, reserving one weakest CPU for the OS/UI."""
-    cores = None
-    if sys.platform == "win32":
-        try:
-            cores = _windows_logical_cpu_efficiency_classes()
-        except Exception:  # Windows API boundary: fall back to reserving the highest logical CPU
-            logger.warning("CPU: reading efficiency classes failed; reserving the highest CPU", exc_info=True)
+    try:
+        cores = _windows_logical_cpu_efficiency_classes()
+    except (OSError, AttributeError):
+        logger.warning("CPU: reading efficiency classes failed; reserving the highest CPU", exc_info=True)
+        cores = None
     return _frontier_prebuild_cpu_indices_from_efficiency(cores, logical_core_count())
 
 
@@ -230,28 +192,15 @@ def frontier_prebuild_cpu_count() -> int:
 
 
 def pin_frontier_prebuild_worker() -> None:
-    """Pin THIS frontier prebuild worker to the FULL frontier CPU set (all logical CPUs minus the
-    reserved weakest one), lift priority out of background, and clear EcoQoS throttling.
-
-    Every worker gets the whole set, not a band of its own: live concurrency varies with each song's
-    memory weight (a few multi-threaded giant builds or many single-threaded light ones), so fixed bands
-    leave CPUs idle while a giant's reducer threads timeshare one CPU. Running ABOVE_NORMAL with EcoQoS
-    cleared keeps the scheduler from parking the workers on E-cores. Affinity masks are Windows-only
-    here; other platforms leave placement to the OS."""
+    """Let all prebuild workers share the CPU budget as their concurrency varies."""
     if sys.platform != "win32":
         return
     try:
         cpus = frontier_prebuild_logical_cpu_indices()
-        if not cpus:
+        # A Windows affinity mask addresses a single processor group.
+        if not cpus or max(cpus) >= 64:
             return
-        if max(cpus) >= 64:
-            # >64 logical processors -> Windows processor groups; a single 64-bit affinity mask
-            # can't address them. Leave placement to the OS.
-            return
-        mask = 0
-        for cpu in cpus:
-            mask |= 1 << cpu
-        _apply_affinity_mask(mask)
+        _apply_affinity_mask(sum(1 << cpu for cpu in cpus))
         logger.debug("CPU: frontier worker pinned to full frontier CPU set (%d CPUs), EcoQoS off.", len(cpus))
     except Exception:  # Windows API boundary: pinning is an optimization and never blocks the build
         logger.warning("CPU: frontier worker pinning failed; running unpinned", exc_info=True)

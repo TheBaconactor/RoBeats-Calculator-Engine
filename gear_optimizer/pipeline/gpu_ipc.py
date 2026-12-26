@@ -47,8 +47,16 @@ class _RehydrateNeeded(Exception):
         self.new_epoch = new_epoch
 
 
+def _arena(shm: SharedMemory) -> memoryview:
+    arena = shm.buf
+    if arena is None:
+        raise ValueError("GPU shared memory is closed")
+    return arena
+
+
 def _encode(value: Any, shm: SharedMemory) -> tuple[bytes, list[tuple[int, int]]]:
     """Protocol 5 keeps array shapes and types in the message. Only bulk data uses the arena."""
+    arena = _arena(shm)
     spans = []
     offset = 0
 
@@ -58,7 +66,7 @@ def _encode(value: Any, shm: SharedMemory) -> tuple[bytes, list[tuple[int, int]]
         end = offset + len(data)
         if len(data) < 1024 or end > shm.size:
             return True
-        shm.buf[offset:end] = data
+        arena[offset:end] = data
         spans.append((offset, end))
         offset = (end + 63) & ~63
         return False
@@ -70,7 +78,8 @@ def _decode(message, shm: SharedMemory, *, copy: bool):
     # Requests borrow the worker arena until dispatch returns. Replies must
     # survive subsequent calls, which overwrite that same arena.
     data, spans = message
-    buffers = (shm.buf[start:end] for start, end in spans)
+    arena = _arena(shm)
+    buffers = (arena[start:end] for start, end in spans)
     return pickle.loads(data, buffers=map(bytearray, buffers) if copy else buffers)
 
 
@@ -311,19 +320,19 @@ def serve_gpu_process(
                     raise ValueError(f"Unknown GPU upload: {kind!r}")
 
             if op == "seed_and_polish":
-                result = exact_search.eval_seed_and_polish_resident(slot, *args, abort_fn)
+                result = exact_search.eval_seed_and_polish_resident(slot, *args, abort_requested=abort_fn)
             elif op == "eval_genomes":
-                result = exact_search.eval_genomes_resident(slot, *args, abort_fn)
+                result = exact_search.eval_genomes_resident(slot, *args, abort_requested=abort_fn)
             elif op == "voronoi_scan":
-                result = exact_search.voronoi_scan(*args, abort_fn)
+                result = exact_search.voronoi_scan(*args, abort_requested=abort_fn)
             elif op == "extract_fg":
-                result = fg_extract.extract_fg_pincer_gpu(*args, abort_fn, slot=slot)
+                result = fg_extract.extract_fg_pincer_gpu(*args, abort_requested=abort_fn, slot=slot)
             elif op == "pincer_scan":
                 result = exact_search.voronoi_pincer_scan(args[0], abort_fn, slot=slot, timing_posts=args[1])
             elif op == "eval_base_then_fg_raw":
-                result = exact_search.eval_base_then_fg_raw(slot, *args, abort_fn)
+                result = exact_search.eval_base_then_fg_raw(slot, *args, abort_requested=abort_fn)
             elif op == "eval_fg_raw":
-                result = fg_scoring.eval_fg_raw(*args, None, budget=GEM_BUDGET, slot=slot, abort_requested=abort_fn)
+                result = fg_scoring.eval_fg_raw(*args, scoring_bundle=None, budget=GEM_BUDGET, slot=slot, abort_requested=abort_fn)
             else:
                 raise ValueError(f"Unknown GPU server op: {op!r}")
             return ("ok", _encode(result, shm))

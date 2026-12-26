@@ -76,7 +76,7 @@ def _prepare_eval_device(inputs: SearchInputs, payload: Any, slot: int) -> None:
     device.upload_shortlist(inputs.ftff_shortlist, token=inputs.shortlist_token, slot=slot)
 
 
-def _resident_args(slot: int, color_flags: dict[str, int]) -> tuple:
+def _resident_args(slot: int, color_flags: dict[str, int]):
     return (gpu_color_flags(color_flags), device.items_buffer(slot), *device.shortlist_buffers(slot),
             *device.timeline_buffers(slot))
 
@@ -272,7 +272,7 @@ def voronoi_scan(
     if abort_requested():
         raise RuntimeError("GpuExecutor aborted: before voronoi_scan")
 
-    do_sub_i = 1 if do_sub else 0
+    do_sub_i = int(do_sub)
     cm_step = max(1, (max_cm - min_cm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
     fm_step = max(1, (max_fm - min_fm + VORONOI_SUB_SIDE) // VORONOI_SUB_SIDE)
     vertex_rows = np.empty((n_j, 3), dtype=np.float32)
@@ -341,8 +341,8 @@ def voronoi_pincer_scan(
     if abort_requested():
         raise RuntimeError("GpuExecutor aborted: before voronoi_pincer_scan")
 
-    do_sub_i = 1 if do_sub else 0
-    need_pre_i = (1 if bool(np.any(mus[:, 3] != 0.0)) else 0) | (2 if bool(np.any(mus[:, 4] != 0.0)) else 0)
+    do_sub_i = int(do_sub)
+    need_pre_i = int(np.any(mus[:, 3])) | (int(np.any(mus[:, 4])) << 1)
     stride_i = max(1, int(stride))
     n_cm_coarse = (max_cm - min_cm) // stride_i + 1
     use_gpu_spans = request.gpu_spans_mode != 0
@@ -380,15 +380,15 @@ def voronoi_pincer_scan(
                 st.pincer_surf_id = request.surface_id
                 st.pincer_n_u = n_u
                 st.pincer_spans_id = 0
-        host_spans = row_spans is not None and not use_gpu_spans and n_u > 0
-        track_rows_i = int(n_u > 0 and (use_gpu_spans or host_spans))
+        host_spans = row_spans if n_u and not use_gpu_spans else None
+        track_rows_i = int(n_u > 0 and (use_gpu_spans or host_spans is not None))
         init_spans_val = -1
         # With tracking off, the kernel never reads the spans argument.
         spans_arg = mm_dev
         if track_rows_i:
             spans_arg = device.ensure_pincer_spans_buffer(st, n_u, n_cm_coarse)
-            if host_spans:
-                pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, _as_c_i32(row_spans), spans_arg)
+            if host_spans is not None:
+                pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, _as_c_i32(host_spans), spans_arg)
                 st.pincer_spans_id = 0
             elif (request.gpu_spans_mode == 1 or st.pincer_spans_id != request.surface_id
                   or st.pincer_spans_stride != stride_i or st.pincer_spans_ncm != n_cm_coarse):
@@ -411,7 +411,7 @@ def voronoi_pincer_scan(
                 post = np.unique(surfaces[2][:, 0] * GRID_SIZE + surfaces[2][:, 2])
             timing = np.empty((post.size, 7), dtype=np.int32)
             timing[:, 0] = post
-        alive = np.empty(n_u, dtype=np.int32) if want_alive else None
+        alive = np.empty(n_u, dtype=np.int32) if want_alive else _DUMMY_I32_1D
 
         def scan_spec(off, count):
             return voronoi_kernels.VoronoiPincerSpec(
@@ -435,12 +435,11 @@ def voronoi_pincer_scan(
         if 0 < n_u <= MAX_PINCER_SURFACES:
             spec = scan_spec(0, n_u)
             fuse_alive = n_u if want_alive else 0
-            tail_alive = alive if want_alive else _DUMMY_I32_1D
             pincer_kernels.pincer_scan_fused_kernel(
                 spec,
                 ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing), init_spans_val, int(do_compact), n_cm_coarse, int(use_gpu_spans)]),
                 dual_flat, spans_arg, eff_dev, grt_dev, mm_dev, eff_tmp, grt_tmp, mm_tmp, s_tmp,
-                sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing,
+                sl_i, v_meta, bx, b_sl_i, b_meta, alive, timing,
             )
         else:
             if init_spans_val >= 0 and spans_arg is not None:
@@ -454,10 +453,10 @@ def voronoi_pincer_scan(
                 spec = scan_spec(off, cnt)
                 pincer_kernels.voronoi_pincer_chunk_kernel(spec, spans_arg, eff_dev, grt_dev, mm_dev)
                 last_off, last_cnt = off, cnt
-                if alive is not None and off + cnt < n_u:
+                if want_alive and off + cnt < n_u:
                     voronoi_kernels.read_voronoi_alive_kernel(cnt, alive[off : off + cnt])
-            fuse_alive = last_cnt if (alive is not None and last_cnt > 0) else 0
-            tail_alive = alive[last_off:] if alive is not None and fuse_alive else _DUMMY_I32_1D
+            fuse_alive = last_cnt if want_alive else 0
+            tail_alive = alive[last_off:] if fuse_alive else _DUMMY_I32_1D
             pincer_kernels.read_pincer_kernel(
                 ti.Vector([n_j, do_sub_i, fuse_alive, int(do_timing)]), sl_i, v_meta, bx, b_sl_i, b_meta, tail_alive, timing
             )
@@ -475,9 +474,9 @@ def voronoi_pincer_scan(
                     )
                 bx[4:] = count, move, shift, width
 
-        if host_spans:
-            pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, spans_arg, row_spans)
-        narrower = tuple(map(int, bx[:4]))
+        if host_spans is not None:
+            pincer_kernels.copy_pincer_spans_kernel(n_u, n_cm_coarse, spans_arg, host_spans)
+        narrower = int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3])
         alive_bool = alive != 0 if want_alive else None
         if do_compact:
             count, move, shift, width = map(int, bx[4:])

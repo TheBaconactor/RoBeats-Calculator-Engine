@@ -81,7 +81,7 @@ def _wait_gpu_servers_ready(
                     continue
                 if kind == "pipe":
                     try:
-                        msg = handle.recv()
+                        msg = ready_pipes[idx].recv()
                     except (EOFError, BrokenPipeError, OSError) as exc:
                         raise GpuFatalError(f"GPU process {idx} closed startup pipe: {exc}") from exc
                     if msg[0] == "ready":
