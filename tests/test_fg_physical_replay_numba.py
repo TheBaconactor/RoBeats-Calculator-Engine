@@ -13,6 +13,8 @@ import random
 import numpy as np
 import pytest
 
+from tests.fever_extent_oracle import reference_fever_walk
+
 from gear_optimizer.trace import physical_replay as pr
 from gear_optimizer.trace.physical_replay import (
     _GREAT_CODE,
@@ -49,32 +51,6 @@ def _judgment_at(delta_ms, *, held_tail):
     if delta_ms > great_late or delta_ms <= great_early:
         return "Okay"
     return "Perfect" if perfect_early < delta_ms <= perfect_late else "Great"
-
-
-def _reference_fever_walk(event_order, event_times, judgments, denom, duration):
-    """The game's event-time powerbar: a Perfect adds 1 / denom to the float64 bar, a Great 1 / (2 x denom), clamped to
-    1; fever starts on the hit that fills it; the first hit past the duration is the wasted one."""
-    if not np.isfinite(denom) or denom <= 0.0:
-        raise ValueError("fever-fill denominator")
-    if not np.isfinite(duration) or duration <= 0.0:
-        raise ValueError("fever duration")
-    fever = [False] * len(judgments)
-    bar, active, elapsed, previous = 0.0, False, 0.0, None
-    for idx in event_order:
-        t = float(event_times[idx])
-        if previous is not None and t < previous:
-            raise ValueError("moved backward")
-        if active:
-            elapsed += (t - previous) / 1000.0
-            if elapsed >= duration:
-                active, elapsed, bar = False, 0.0, 0.0
-        else:
-            bar = min(bar + (1.0 / (2.0 * denom) if judgments[idx] == "Great" else 1.0 / denom), 1.0)
-            if bar >= 1.0:
-                active, elapsed = True, 0.0
-        fever[idx] = active
-        previous = t
-    return tuple(fever)
 
 
 def _reference(
@@ -116,7 +92,7 @@ def _reference(
 
     judgments = ["Great" if int(expected_code[i]) == _GREAT_CODE else "Perfect" for i in range(n)]
     try:
-        replay = _reference_fever_walk(event_order, event_times, judgments, float(denom), float(duration))
+        replay = reference_fever_walk(event_order, event_times, judgments, float(denom), float(duration))
     except ValueError as exc:
         msg = str(exc)
         if "fever-fill denominator" in msg:

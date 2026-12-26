@@ -8,25 +8,26 @@ deterministic chart-time fever timeline (independent of any timing frontier payl
 from __future__ import annotations
 
 from tests.curves_support import synthetic_curves
+from math import floor
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from gear_optimizer.rules import MAX_STAT
-from gear_optimizer.domain.fever_timeline import calculate_fever_timeline_indices
-from gear_optimizer import score
+from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.solver.scoring.exact_rescore import (
     score_stats_exact_batch,
     score_stats_fixed_timing_exact,
     score_stats_fixed_timing_exact_batch,
 )
-from tests.parity.score_math_reference import lookup_reference_py
+from tests.fever_extent_oracle import reference_fever_walk
+from tools.verify.game_sim import _y_for_2pt_line
 from gear_optimizer.domain.timing_envelope import time_song
 from tests.songs_support import make_chart
 
 
-def _curves() -> dict[str, np.ndarray]:
+def _curves() -> StatCurves:
     rows = MAX_STAT + 1
     return synthetic_curves({
         "Perfect Points": np.linspace(0.0, 10.0, rows, dtype=np.float64),
@@ -86,51 +87,33 @@ def test_unknown_mode_fails_loudly():
         time_song(_chart(), "bogus")
 
 
-def test_fixed_timing_base_scorer_matches_fixed_value_primitive():
-    """The stats->score adapter equals an independent chart-time fixed-timeline replay.
-
-    The reference walks the game's fever bar for the fill count, takes the reference ScoreEngine's fever duration,
-    re-derives the chart-time fever timeline with the numba walk (``calculate_fever_timeline_indices``) and scores
-    that single surface with gear_optimizer.score from independently resolved factors.
-    """
+def test_fixed_timing_base_scorer_matches_per_note_replay():
+    """Walk the synthetic song in event order using PlayerScore's per-note floors."""
     stats = _stats()
     song = _song()
-    ref = _curves()
-
-    pp = lookup_reference_py(stats["Perfect Points"], ref.f64["Perfect Points"], MAX_STAT)
-    combo = lookup_reference_py(stats["Combo Multiplier"], ref.f64["Combo Multiplier"], MAX_STAT)
-    fever = lookup_reference_py(stats["Fever Multiplier"], ref.f64["Fever Multiplier"], MAX_STAT)
-    decay_rate = lookup_reference_py(stats["Fever Time"], ref.f64["Fever Time"], MAX_STAT)
-    fill_base = lookup_reference_py(stats["Fever Fill Rate"], ref.f64["Fever Fill Rate"], MAX_STAT)
-    base_value = float(stats["Rush"] * 2 + stats["Flow"]) + float(pp)
-
-    timestamps = song.chart.timestamps
-    total_notes = int(len(timestamps))
-    mask_buffer = np.zeros(total_notes, dtype=np.bool_)
-    denominator = (song.chart.total_notes - song.chart.long_notes) * float(fill_base)
-    fill_notes, bar = 0, 0.0
-    while bar < 1.0:
-        bar = min(bar + 1.0 / denominator, 1.0)
-        fill_notes += 1
-    duration = ((song.chart.last_note_time * 1000.0 + 1000.0) / 1000.0) * 0.15 * (float(decay_rate) / 0.15)
-    fever_mask_head, count_body_fever, count_body_normal, _non_fever, _acts = calculate_fever_timeline_indices(
-        timestamps, total_notes, fill_notes, duration, mask_buffer
+    curves = _curves()
+    chart = song.chart
+    points = {name: column[stats[name]] for name, column in curves.f64.items()}
+    denominator = (chart.total_notes - chart.long_notes) * points["Fever Fill Rate"]
+    duration = (chart.last_note_time + 1) * points["Fever Time"]
+    fever = reference_fever_walk(
+        range(chart.total_notes), np.rint(chart.timestamps * 1000), ["Perfect"] * chart.total_notes, denominator, duration,
     )
-    cell = score.single_surface_cell(fever_mask_head, int(count_body_fever), int(count_body_normal))
-    factors = score.Factors(
-        base=base_value,
-        combo=float(combo),
-        ramp=ref.ramp(stats["Combo Multiplier"]),
-        fever=float(fever),
-        great_base=0,
-        fever_time_row=int(stats["Fever Time"]),
-        fever_fill_row=int(stats["Fever Fill Rate"]),
-    )
-    reference, _ = score.best_timeline_score(factors, cell, total_notes)
+    assert any(fever[:100]) and any(fever[100:])
 
-    got = score_stats_fixed_timing_exact(stats, song, ref)
-    assert got == reference
-    assert got > 0  # the synthetic song exercises a real fever timeline + body notes
+    base = stats["Rush"] * 2 + stats["Flow"] + points["Perfect Points"]
+    gain = points["Combo Multiplier"] - 1
+    # GearStats.get_continuous_combo_multiplier_for_combo at ComboThreshold 0.
+    knots = [(0, 1), (25, 1 + gain / 4), (50, 1 + gain / 2), (100, 1 + gain)]
+    expected = 0
+    for chain, active in enumerate(fever, 1):
+        combo = points["Combo Multiplier"]
+        for left, right in zip(knots, knots[1:]):
+            if chain <= right[0]:
+                combo = _y_for_2pt_line(*left, *right, chain)
+                break
+        expected += floor(base * combo * (points["Fever Multiplier"] if active else 1.0))
+    assert score_stats_fixed_timing_exact(stats, song, curves) == expected
 
 
 def test_fixed_timing_base_scorer_is_mode_prep_invariant():

@@ -25,8 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Must set Numba cache before importing solver modules
 os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join(os.path.dirname(__file__), "__pycache__"))
 
-from gear_optimizer.rules import MAX_STAT
-from tests.parity.score_math_reference import fast_calculate_score, lookup_reference_py
+from tests.parity.score_math_reference import fast_calculate_score
 from gear_optimizer.domain.fever_timeline import calculate_fever_timeline_indices
 
 
