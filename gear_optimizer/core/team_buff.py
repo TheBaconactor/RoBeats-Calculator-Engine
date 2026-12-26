@@ -87,21 +87,11 @@ def team_buff_display_label(team_buff: Any, *, default: str = "T5") -> str:
 
 
 def team_buff_effect(team_buff: Any, team_color: Any) -> dict[str, int]:
-    """
-    Return the raw stat delta applied by TeamBuff for the provided team color.
-    """
-    tier = TEAM_BUFF_TIER_EFFECTS.get(canonicalize_team_buff(team_buff))
-    if not tier:
+    """GearStats.playerblob_get_team_buff_statmodifierobj defaults an invalid color to Blue (Chill)."""
+    key = canonicalize_team_buff(team_buff)
+    if not key or key == "NONE":
         return {}
-
-    pp_add = tier["PP"]
-    elem_add = tier["Elem"]
-    out: dict[str, int] = {}
-    if pp_add:
-        out["Perfect Points"] = pp_add
-
-    color = str(team_color or "").strip()
-    valid_color_key = next((k for k in TEAM_BUFF_ELEMENTS if k.lower() == color.lower()), None)
-    if valid_color_key and elem_add:
-        out[valid_color_key] = elem_add
-    return out
+    tier = TEAM_BUFF_TIER_EFFECTS[key]
+    name = str(team_color).strip().casefold()
+    color = next((key for key in TEAM_BUFF_ELEMENTS if key.casefold() == name), "Chill")
+    return {"Perfect Points": tier["PP"], color: tier["Elem"]}

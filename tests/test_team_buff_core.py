@@ -11,6 +11,14 @@ def test_team_buff_effect_matches_rank_cutoff_table():
     assert team_buff_effect("T51", "Rush") == {"Perfect Points": 5, "Rush": 10}
 
 
-def test_team_buff_effect_does_not_double_count_pp_for_invalid_team_color():
-    assert team_buff_effect("T5", "NotARealColor") == {"Perfect Points": 25}
-    assert team_buff_effect("T51", "???") == {"Perfect Points": 5}
+def test_team_buff_uses_chill_for_an_invalid_color():
+    # GearStats.playerblob_get_team_buff_statmodifierobj defaults to ElementalColor.Blue.
+    for color in ("NotARealColor", "Perfect Points", "", None):
+        assert team_buff_effect("T5", color) == {"Perfect Points": 25, "Chill": 30}
+        assert team_buff_effect("T51", color) == {"Perfect Points": 5, "Chill": 10}
+        assert team_buff_effect("NONE", color) == {}
+
+
+def test_valid_team_colors_keep_their_element():
+    for color in ("Chill", "Rush", "Flow", "Vibe", "Beat"):
+        assert team_buff_effect("T5", color.lower()) == {"Perfect Points": 25, color: 30}

@@ -26,7 +26,9 @@ def test_baseline_fixed_stats_are_the_t5_team_buff_on_the_song_primary():
 
 
 @pytest.mark.parametrize("primary", ["", "NotARealColor"])
-def test_baseline_fixed_stats_without_a_known_primary_add_only_perfect_points(primary):
+def test_baseline_fixed_stats_use_blue_when_the_primary_is_unknown(primary):
     stats = baseline_fixed_stats(_song(primary))
     assert stats["Perfect Points"] == 25
-    assert all(stats[element] == 0 for element in _ELEMENTS)
+    # GearStats.playerblob_get_team_buff_statmodifierobj starts with ElementalColor.Blue.
+    assert stats["Chill"] == 30
+    assert all(stats[element] == 0 for element in _ELEMENTS if element != "Chill")

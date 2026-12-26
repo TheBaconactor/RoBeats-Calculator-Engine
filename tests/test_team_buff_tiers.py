@@ -179,6 +179,8 @@ def test_a_tiers_fixed_stats_move_the_baseline_buff_to_the_tier_and_target_color
     stats = {**empty_stats(), "Perfect Points": 25, "Rush": 30}  # the baseline T5 on Rush
 
     assert tbt._tier_fixed_stats(stats, "NONE", "Rush", "Rush") == empty_stats()
+    fallback = tbt._tier_fixed_stats(stats, "T1", "Rush", "?")
+    assert fallback == {**empty_stats(), "Perfect Points": 25, "Chill": 35}
     moved = tbt._tier_fixed_stats(stats, "T1", "Rush", "Flow")
     assert (moved["Perfect Points"], moved["Rush"], moved["Flow"]) == (25, 0, 35)
 
