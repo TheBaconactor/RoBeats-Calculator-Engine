@@ -8,9 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from gear_optimizer.frontier.cache import FrontierCacheBuildResult, PrebuildTally, build_frontier_cache_for_chart
+from gear_optimizer.gamedata import stat_curves
 from tests.curves_support import synthetic_curves
 
-CURVES = synthetic_curves({"Fever Time": [0.0] * 161, "Fever Fill Rate": [0.0] * 161})
+CURVES = stat_curves()
 
 
 def _fake_prebuilds(monkeypatch, *, timeline, fg) -> None:

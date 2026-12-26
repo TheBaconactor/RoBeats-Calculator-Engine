@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 
-from gear_optimizer.domain.timing_envelope import TimedSong, fever_axes
+from gear_optimizer.domain.timing_envelope import TimedSong, fever_axes, fever_fill_denominators, fever_fill_thresholds
 from gear_optimizer.gamedata import StatCurves
 from gear_optimizer.core.array_signature import array_sig16
 from gear_optimizer.frontier.cache_scope import scoped_frontier_cache_dir
@@ -40,11 +40,20 @@ def fg_response_frontier_song_cache_key(song: TimedSong) -> tuple:
 
 
 def fg_response_frontier_bundle_cache_key(song: TimedSong, curves: StatCurves) -> tuple:
+    # Separate corrected Great crossings from older bundles with the same
+    # chart and stat curves. Their all-Perfect ceiling is unchanged.
+    chart = song.chart
+    d = fever_fill_denominators(chart.total_notes - chart.long_notes, curves.f64["Fever Fill Rate"])
+    units = np.ceil(2 * d)
+    fill_key = array_sig16(curves.f32["Fever Fill Rate"])
+    thresholds = fever_fill_thresholds(d)
+    if np.any((units % 2 == 1) & (2 * thresholds > units)):
+        fill_key += array_sig16(thresholds)
     return (
         fg_response_cache_version(),
         fg_response_frontier_song_cache_key(song),
         array_sig16(curves.f32["Fever Time"]),
-        array_sig16(curves.f32["Fever Fill Rate"]),
+        fill_key,
         _BUNDLE_KEY_MARKER,
     )
 

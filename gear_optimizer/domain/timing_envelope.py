@@ -154,20 +154,33 @@ def fever_fill_denominators(hit_objects: int, fill_bases: np.ndarray) -> np.ndar
 
 
 def fever_fill_thresholds(denominators: np.ndarray) -> np.ndarray:
-    """Per denominator, the fill in Perfects (a Great counts half) at which the frontier's closed forms start fever.
+    """Half-Perfect thresholds for PlayerScore's floating point bar.
 
-    They compare whole half-notes with it, so it is ceil(2 x denominator) / 2, except where the game's float64 bar
-    disagrees with that count. That needs a denominator that is a multiple of one half up to float64 rounding: there
-    the bar after the matching run of Perfects can read 0.9999999999999999 (Back Out (Easy) at Fever Fill Rate 80:
-    denominator 28, the 28th Perfect leaves the bar short and the game starts fever on the 29th). The threshold
-    follows the game's all-Perfect run; a run mixing Greats that lands exactly on such a denominator sums just below
-    or just above 1 depending on its order, so the physical replay walks the game's bar for every stored plan.
+    Whole boundaries follow the all-Perfect walk used by Base. At an odd half
+    boundary, a Great or Perfect can be last. Addition is monotone, so carrying
+    the larger of the two predecessor sums gives the largest bar attainable
+    over *all* orderings. Only advance if even that bar is short. Mixed orders
+    that straddle one still require physical replay.
     """
-    d = np.asarray(denominators, dtype=np.float64)
-    thresholds = np.ceil(2.0 * d) / 2.0
-    for i in np.flatnonzero(np.abs(2.0 * d - np.round(2.0 * d)) < 1e-6):
-        perfects = _perfects_to_fill(float(d[i]))
-        thresholds[i] = min(max(thresholds[i], perfects - 0.5), perfects)
+    half = 2.0 * np.asarray(denominators, dtype=np.float64)
+    thresholds = np.ceil(half) / 2.0
+    nearest = np.rint(half)
+    # One rounding for division and at most one per half-unit added.
+    for i in np.flatnonzero(np.abs(half - nearest) <= (nearest + 1) * np.spacing(half)):
+        units = int(nearest[i])
+        great = 1.0 / float(half[i])
+        perfect = 2.0 * great
+        if units % 2:
+            previous, best = 0.0, great
+            for _ in range(2, units + 1):
+                previous, best = best, max(best + great, previous + perfect)
+            if best < 1.0:
+                thresholds[i] = (units + 1) / 2
+        else:
+            bar = 0.0
+            for _ in range(units // 2):
+                bar += perfect
+            thresholds[i] = (units + (bar < 1.0)) / 2
     return thresholds
 
 
@@ -177,15 +190,6 @@ def fever_axes(total_notes: int, long_notes: int, last_note_time: float, curves:
     durations = fever_durations(last_note_time, curves.f64["Fever Time"])
     denominators = fever_fill_denominators(int(total_notes) - int(long_notes), curves.f64["Fever Fill Rate"])
     return durations, fever_fill_thresholds(denominators)
-
-
-def _perfects_to_fill(denominator: float) -> int:
-    """How many Perfects in a row fill the game's fever bar (PlayerScore es_playerscore_apply_hit_to_powerbar)."""
-    fill, bar, perfects = 1.0 / denominator, 0.0, 0
-    while bar < 1.0:
-        bar = min(bar + fill, 1.0)
-        perfects += 1
-    return perfects
 
 
 def baseline_hit_timeline(

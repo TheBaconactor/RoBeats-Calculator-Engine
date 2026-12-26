@@ -66,8 +66,10 @@ _EXACT_COMPATIBLE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
     "fg-response-frontier-visible-first-v32+logic-14c56cb38e4e": (
         "fg-response-frontier-visible-first-v32+logic-d4d4a2f1c587",
     ),
-    # Producer split: gate compared all 864 arrays across 16 charts and both modes.
-    "fg-response-frontier-visible-first-v32+logic-f50e6226ab41": (
+    # The fill signature separates changed Great crossings before predecessor lookup.
+    # All persisted arrays matched the 16-chart byte gate.
+    "fg-response-frontier-visible-first-v32+logic-61e2981955fe": (
+        "fg-response-frontier-visible-first-v32+logic-f50e6226ab41",
         "fg-response-frontier-visible-first-v32+logic-14c56cb38e4e",
         "fg-response-frontier-visible-first-v32+logic-d4d4a2f1c587",
     ),

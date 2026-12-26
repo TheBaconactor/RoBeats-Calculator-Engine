@@ -92,8 +92,10 @@ _EXACT_COMPATIBLE_TIMELINE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
     "exact-frontier-v12+logic-ee8cdeed4425": (
         "exact-frontier-v12+logic-82c968dfb744",
     ),
-    # Producer split: gate compared all 864 arrays across 16 charts and both modes.
-    "exact-frontier-v12+logic-ef490b1cc68f": (
+    # All-Perfect ceilings are unchanged. Fixed timing is never persisted.
+    # All persisted arrays matched the 16-chart byte gate.
+    "exact-frontier-v12+logic-8669648e50cd": (
+        "exact-frontier-v12+logic-ef490b1cc68f",
         "exact-frontier-v12+logic-ee8cdeed4425",
         "exact-frontier-v12+logic-82c968dfb744",
     ),

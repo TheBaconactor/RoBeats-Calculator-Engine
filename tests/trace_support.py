@@ -101,3 +101,17 @@ def timeline_frontier_note_graph(
         timing_mode=timing_mode,
         perfect_time=perfect_time,
     )
+
+
+def phase_replays(chart, stats, perfect_time, offsets):
+    """Replay every 60 Hz phase boundary and each open interval between boundaries."""
+    from gear_optimizer.core.time_quantize import quantize_to_int_ms
+    from tools.verify.frame_play import Plan, play
+
+    # In thirds of a millisecond one frame spans 50 units. Server clock
+    # floors change on integer ms and fractional presses add their own cuts.
+    presses = quantize_to_int_ms(chart.timestamps) + offsets
+    edges = np.unique(np.r_[np.arange(51), (presses * 3) % 50])
+    ticks = 50 * np.arange(-60, round(chart.last_note_time * 60) + 120)
+    for phase in np.r_[edges[:-1], (edges[:-1] + edges[1:]) / 2]:
+        yield play(chart, stats, perfect_time, Plan(offsets), (ticks + phase) / 3)

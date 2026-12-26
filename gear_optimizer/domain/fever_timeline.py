@@ -28,7 +28,7 @@ def calculate_fever_timeline_indices(song_timestamps, total_notes, fill_notes, f
     while current_note_idx < total_notes:
         fever_section += 1
         current_note_idx += fill_notes - 1 if fever_section == 1 else fill_notes
-        if current_note_idx >= total_notes or current_note_idx <= 0:
+        if not 0 <= current_note_idx < total_notes:
             break
         fever_activations += 1
         end_time = song_timestamps[current_note_idx] + fever_duration
@@ -97,7 +97,7 @@ def calculate_fever_timeline_surface_grid(song_timestamps, total_notes, fever_du
             while current_note_idx < total_notes:
                 fever_section += 1
                 current_note_idx += non_fever_base - 1 if fever_section == 1 else non_fever_base
-                if current_note_idx >= total_notes or current_note_idx <= 0:
+                if not 0 <= current_note_idx < total_notes:
                     break
                 fever_activations += 1
                 start_time = song_timestamps[current_note_idx]

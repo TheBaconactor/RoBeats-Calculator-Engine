@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
+from tests.trace_support import phase_replays
+from gear_optimizer.chart import load_chart
+from gear_optimizer.domain.timing_envelope import fever_axes, time_song
+from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.domain.fever_timeline import (
     calculate_fever_timeline_indices,
     calculate_fever_timeline_surface_grid,
@@ -120,3 +126,65 @@ def test_intern_fixed_timing_surfaces_matches_ft_major_first_cell_order() -> Non
     np.testing.assert_array_equal(offsets, rank[inverse].reshape(shape).astype(np.int32))
     np.testing.assert_array_equal(pool_bf, body_fever.reshape(-1)[first_cells])
     np.testing.assert_array_equal(pool_masks, mask_words.reshape(-1, 4)[first_cells])
+
+
+def test_first_hit_fever_matches_server_at_each_frame_phase():
+    from gear_optimizer.frontier.timeline_cache import build_timeline_payload
+    from gear_optimizer.solver.scoring.exact_rescore import score_stats_fixed_timing_exact
+
+    chart = load_chart(Path("Data/Normal/Welcome to Monday Night (DebugFill 1) by debug.txt"))
+    song = time_song(chart, "non-precise")
+    curves = stat_curves()
+    durations, fills = fever_axes(chart.total_notes, chart.long_notes, chart.last_note_time, curves)
+    grid = build_timeline_payload(song, curves)
+    for ff in (67, 68):
+        mask = np.empty(chart.total_notes, dtype=np.bool_)
+        calculate_fever_timeline_indices(song.hit_timestamps, chart.total_notes, int(np.ceil(fills[ff])), durations[0], mask)
+        score = score_stats_fixed_timing_exact({"Fever Fill Rate": ff}, song, curves)
+        for replay in phase_replays(chart, {"Fever Fill Rate": ff}, 0, np.zeros(chart.total_notes)):
+            assert replay.score == score
+            assert replay.perfect == chart.total_notes
+            assert np.flatnonzero(mask).tolist() == replay.fever_positions
+            assert grid.grid_fever_masks_bits[0, 0, ff, 0] == sum(1 << i for i in replay.fever_positions)
+
+
+def test_great_below_full_bar_cannot_start_fever():
+    from gear_optimizer.frontier.fill_crossing import late_great_prefix_is_legal
+
+    chart = load_chart(Path("Data/Easy/Do (Easy) by garlagan.txt"))
+    _, fills = fever_axes(chart.total_notes, chart.long_notes, chart.last_note_time, stat_curves())
+    offsets = np.zeros(chart.total_notes)
+    offsets[106] = 80  # Great throughout the frame, after 16 Perfects following the wasted hit at 89
+    for replay in phase_replays(chart, {"Fever Time": 44, "Fever Fill Rate": 80}, 0, offsets):
+        assert (replay.perfect, replay.great) == (175, 1)
+        assert 106 not in replay.fever_positions and 107 in replay.fever_positions
+        assert late_great_prefix_is_legal(106 - 89, 0, fills[80], False) == (106 in replay.fever_positions)
+
+
+def test_fill_threshold_keeps_possible_orderings_and_perfect_ceiling():
+    from gear_optimizer.domain.timing_envelope import fever_fill_thresholds
+
+    # At 13.5 the same amount of fill can land on either side of 1.
+    # At 16.5 no order fills it. At 28 the all-Perfect walk needs hit 29.
+    bars = set()
+    for pos in range(14):
+        bar = 0.0
+        for hit in range(14):
+            bar += 1 / 27 if hit == pos else 1 / 13.5
+        bars.add(bar)
+    assert min(bars) < 1 <= max(bars)
+    assert fever_fill_thresholds(np.array([13.5, 16.5, 28.0])).tolist() == [13.5, 17.0, 28.5]
+
+
+def test_cache_separates_corrected_fill_from_previous_bundle():
+    from gear_optimizer.core.array_signature import array_sig16
+    from gear_optimizer.frontier.fg_cache_keys import fg_response_frontier_bundle_cache_key
+
+    curves = stat_curves()
+    previous = array_sig16(curves.f32["Fever Fill Rate"])
+    for chart_path, changed in (("Easy/Do (Easy) by garlagan.txt", True),
+                                ("Normal/Welcome to Monday Night (DebugFill 1) by debug.txt", False)):
+        chart = load_chart(Path("Data") / chart_path)
+        for mode in ("precise", "non-precise"):
+            key = fg_response_frontier_bundle_cache_key(time_song(chart, mode), curves)
+            assert (key[3] != previous) == changed
