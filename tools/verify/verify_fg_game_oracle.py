@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify current-main FG winners against a game-source-faithful score oracle.
+"""Verify persisted FG winners with the decompiled game scoring rules.
 
 This tool is investigation-oriented and intentionally fail-loud. For each song:
 
@@ -9,14 +9,19 @@ This tool is investigation-oriented and intentionally fail-loud. For each song:
 4. Prove that witness matches the persisted response surface head bits/body counts.
 5. Re-score the same witness with a direct port of the decompiled game score path.
 
-The score oracle comes from the game source, not the optimizer scorer:
-  - Perfect points use the decompiled `GearStats.N(...)` curve.
-  - Fever multiplier uses the same source curve.
-  - Combo multiplier uses the decompiled piecewise combo path.
-  - Hidden source fields that are not present in optimizer-visible loadouts are
-    treated at their baseline 0 value. MEASURED on the Calamity Fortune anchor:
-    `ComboThreshold=0` matches the persisted FG score exactly; wiring the visible
-    Combo Multiplier stat into ComboThreshold does not.
+The score check uses GearStats.get_perfect_points, get_great_points and
+get_continuous_combo_multiplier_for_combo. For the split-color floors and
+the final floor after combo and Fever, see the intact WebPort source dump
+(Avatar/GearStats.lua 458-484 and Shared/PlayerScore.lua 217-228).
+
+This check scores the supplied Fever mask. Test its timing separately with
+frame_play (ServerPlayerNoteSequenceInfo.lua 288-309). Both decompiles lack
+get_powerbar_noteresult_fill, so that replay uses the reference port's formula.
+
+Hidden source fields that are not present in optimizer-visible loadouts are
+treated at their baseline 0 value. MEASURED on the Calamity Fortune anchor:
+`ComboThreshold=0` matches the persisted FG score exactly; wiring the visible
+Combo Multiplier stat into ComboThreshold does not.
 """
 
 from __future__ import annotations
@@ -50,15 +55,11 @@ from gear_optimizer.core.timing_modes import TIMING_MODES
 from gear_optimizer.store import schema
 from gear_optimizer.store.db import load_boards, load_traces
 from gear_optimizer.store.records import Loadout
+from tools.verify.game_sim import _JUDGE_EDGES_TAP, _JUDGE_EDGES_TAIL, _judge_with_edges
 
 
 DIFF_FOLDERS = {"easy": "Easy", "normal": "Normal", "hard": "Hard"}
 TAIL_NOTE_TYPE = 3
-TAIL_MULT = 2
-PERFECT_LO_MS = -20
-PERFECT_HI_MS = 40
-GREAT_LO_MS = -95
-GREAT_HI_MS = 190
 HIDDEN_COMBO_THRESHOLD_STAT = 0
 HIDDEN_GREAT_POINTS_STAT = 0
 
@@ -107,8 +108,7 @@ def run_solve(song_name: str, difficulty: str, db_path: Path, repeats: int, idx:
         "TargetSecondary = All\n"
         "LoopForever = false\n\n"
         "[IterationEngine]\n"
-        f"SongRepeats = {repeats}\n"
-        "SongQueueLimit = 1\n",
+        f"SongRepeats = {repeats}\n",
         encoding="utf-8",
     )
     log_path = db_path.parent / f"_oracle_log_{idx}.log"
@@ -138,21 +138,13 @@ def bits_for_head(mask: np.ndarray, head_len: int) -> list[int]:
     return words
 
 
-def note_window_bounds_ms(note_type: int) -> tuple[int, int, int, int]:
-    mult = TAIL_MULT if int(note_type) == TAIL_NOTE_TYPE else 1
-    return (
-        int(PERFECT_LO_MS * mult),
-        int(PERFECT_HI_MS * mult),
-        int(GREAT_LO_MS * mult),
-        int(GREAT_HI_MS * mult),
-    )
-
-
 def floor_envelopes_ms(chart_ms: np.ndarray, note_types: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    mult = np.where(np.asarray(note_types, dtype=np.int16) == TAIL_NOTE_TYPE, TAIL_MULT, 1).astype(np.int32)
-    perfect_floor = np.maximum.accumulate(chart_ms + (PERFECT_LO_MS * mult).astype(np.int32))
-    great_floor = np.maximum.accumulate(chart_ms + (GREAT_LO_MS * mult).astype(np.int32))
-    return perfect_floor.astype(np.int32), great_floor.astype(np.int32)
+    # SPUtil.timedelta_to_result excludes the early edge for each judgment.
+    tail = note_types == TAIL_NOTE_TYPE
+    _, _, _, perfect, great, _ = _JUDGE_EDGES_TAP
+    _, _, _, tail_perfect, tail_great, _ = _JUDGE_EDGES_TAIL
+    return (np.maximum.accumulate(chart_ms + np.where(tail, tail_perfect, perfect)),
+            np.maximum.accumulate(chart_ms + np.where(tail, tail_great, great)))
 
 
 def fever_great_masks_from_trace(
@@ -358,7 +350,8 @@ def measured_legality_checks(
         activation_index = int(sec["activation_index"])
         note_type = int(note_types[activation_index])
         offset_ms = float(sec.get("activation_hit_offset_ms", 0.0) or 0.0)
-        perfect_lo_ms, perfect_hi_ms, _great_lo_ms, great_hi_ms = note_window_bounds_ms(note_type)
+        edges = _JUDGE_EDGES_TAIL if note_type == TAIL_NOTE_TYPE else _JUDGE_EDGES_TAP
+        result = _judge_with_edges(offset_ms, edges)
         judgment = str(sec.get("activation_judgment") or "")
         lower = float(sec.get("activation_hit_window_lower_ms", 0.0) or 0.0)
         upper = float(sec.get("activation_hit_window_upper_ms", 0.0) or 0.0)
@@ -367,12 +360,12 @@ def measured_legality_checks(
             late_great_activations += 1
             if note_type == TAIL_NOTE_TYPE:
                 held_tail_late_great_activations += 1
-            if not (float(perfect_hi_ms) < offset_ms <= float(great_hi_ms)):
+            if result != "great" or offset_ms <= 0:
                 raise ValueError(
                     f"late_great activation {activation_index} offset {offset_ms:.3f}ms is outside the legal raw late-Great window"
                 )
         elif judgment == "perfect":
-            if not (float(perfect_lo_ms) <= offset_ms <= float(perfect_hi_ms)):
+            if result != "perfect":
                 raise ValueError(
                     f"perfect activation {activation_index} offset {offset_ms:.3f}ms is outside the legal Perfect window"
                 )

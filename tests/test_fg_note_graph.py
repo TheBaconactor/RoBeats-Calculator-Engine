@@ -1825,3 +1825,22 @@ def test_oracle_uses_the_scheduled_activation_and_checks_the_early_great_hit():
         verify(1030, 1130)
     with pytest.raises(ValueError, match="outside its witness"):
         verify(1041, 1120)
+
+
+@pytest.mark.parametrize(("note_type", "scale"), [(1, 1), (3, 2)])
+def test_game_oracle_perfect_lower_edge_is_exclusive(note_type, scale):
+    from tools.verify.verify_fg_game_oracle import measured_legality_checks
+
+    def verify(delta):
+        section = dict(activation_index=0, activation_judgment="perfect", activation_hit_offset_ms=delta,
+                       activation_hit_ms=1000 + delta, activation_hit_window_lower_ms=900,
+                       activation_hit_window_upper_ms=1100)
+        measured_legality_checks(
+            trace=[section], chart_ms=np.array([1000]), scheduled_ms=np.array([1000 + delta]),
+            note_types=np.array([note_type]), fever_mask=np.array([True]), great_mask=np.array([False]),
+        )
+
+    verify(-20 * scale + 1)
+    verify(40 * scale)
+    with pytest.raises(ValueError, match="Perfect window"):
+        verify(-20 * scale)
