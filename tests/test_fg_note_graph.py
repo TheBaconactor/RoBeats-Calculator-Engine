@@ -1179,7 +1179,7 @@ def test_fever_end_cluster_rejects_impossible_plus_560_ms():
 
     assert g[3]["is_fever_end_witness"] is True
     assert g[3]["delta_ms"] == 0.0
-    assert -20.0 <= g[3]["delta_ms"] <= 40.0
+    assert -20.0 < g[3]["delta_ms"] <= 40.0
     assert g[3]["delta_ms"] != pytest.approx(560.0)
 
 
@@ -1294,7 +1294,7 @@ def test_note_graph_displays_early_great_fever_end_tail_held_tail():
 
     g = _exact_force_greats_note_graph(frontier_trace=trace, total_notes=n, timestamps=ts, note_types=nt)
     assert g[1]["note_result"] == "Great"
-    assert g[1]["delta_ms"] >= -190.0
+    assert g[1]["delta_ms"] > -190.0
     assert g[1]["delta_ms"] < -40.0
 
 
@@ -1356,12 +1356,12 @@ def test_early_great_tail_uses_prior_perfect_endpoint_delta_for_monotonicity():
     )
 
     assert g[1]["note_result"] == "Perfect"
-    assert -20.0 <= g[1]["delta_ms"] <= 40.0
+    assert -20.0 < g[1]["delta_ms"] <= 40.0
     assert g[1]["hit_time_ms"] + g[1]["delta_ms"] < cutoff
     assert g[1]["delta_ms"] != 0.0
 
     assert g[2]["note_result"] == "Great"
-    assert -95.0 <= g[2]["delta_ms"] < -20.0
+    assert -95.0 < g[2]["delta_ms"] < -20.0
     assert g[2]["hit_time_ms"] + g[2]["delta_ms"] < cutoff
 
     assert g[1]["hit_time_ms"] + g[1]["delta_ms"] <= g[2]["hit_time_ms"] + g[2]["delta_ms"]
@@ -1499,108 +1499,81 @@ def test_fever_end_cluster_held_tail_intersection():
 
     shared = g[5]["delta_ms"]
     assert g[4]["delta_ms"] == pytest.approx(shared)
-    assert shared >= -20.0
+    assert shared > -20.0
     assert shared <= 40.0
-    assert g[5]["delta_ms"] >= -40.0
+    assert g[5]["delta_ms"] > -40.0
     assert g[5]["delta_ms"] <= 80.0
 
 
 
 
 def test_fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever():
-    from gear_optimizer.core.team_buff import OPTIMIZER_BASELINE_TEAM_BUFF, team_buff_effect
-    from gear_optimizer.store import db, schema
-    from gear_optimizer.gamedata import STATS
-    from gear_optimizer.gamedata import stat_curves
-    from gear_optimizer.settings import paths
     from gear_optimizer.chart import load_chart
-    from gear_optimizer.domain.timing_envelope import time_song
+    from tests.trace_support import phase_replays
+    from tools.verify.game_sim import NoteChart, Press, _fever_decay_rate, replay_schedule
+    from tools.verify.loadout_oracle_replay import _statsdict_for_oracle
+    from tools.verify.verify_fg_game_oracle import score_from_game_source
 
-    song = "Decoy World VIP by INTERCOM feat. Park Avenue [Monstercat]"
-    loadout_hash = "9466514779a185ba64c4198786581230"
-    t1_opt = 7_845_087
-
-    try:
-        conn = schema.connect(paths().database)
-    except Exception:
-        pytest.skip("evolution DB unavailable")
-    try:
-        board = {x.loadout_hash: x for x in db.load_boards(conn, PRECISE, song, "T5").fg}
-        if loadout_hash not in board:
-            pytest.skip("Decoy FG loadout not in local DB")
-        trace = db.load_traces(conn, PRECISE, song, "T5", [loadout_hash])[loadout_hash].fg
-    finally:
-        conn.close()
-    timed = time_song(load_chart("Data/Normal/Decoy World VIP by INTERCOM feat. Park Avenue [Monstercat].txt"), "precise")
-    si = timed.fg_inputs
-    nt = timed.chart.note_types
-    ts = np.asarray(si.timestamps)
-    n = si.total_notes
-    trace = trace["frontier_trace"]
-
-    from tests.trace_support import force_greats_note_graph
-
-    ng = _exact_force_greats_note_graph(
-        frontier_trace=trace, total_notes=n, timestamps=ts, note_types=nt
+    chart = load_chart("Data/Normal/Decoy World VIP by INTERCOM feat Park Avenue [Monstercat].txt")
+    # T1 version of the T5 build 119a8004344fe7ce725553ca3a74e28f, with +5 Rush.
+    stats = {"Rush": 718, "Vibe": 158, "Perfect Points": 112, "Combo Multiplier": 66,
+             "Fever Multiplier": 76, "Fever Fill Rate": 49, "Fever Time": 52}
+    gear, colors = _statsdict_for_oracle(stats, chart.primary, chart.secondary)
+    # GearStats.get_powerbar_base_decay_time_seconds applies the decay rate once.
+    seconds = chart.last_note_time + 1
+    duration = seconds * _fever_decay_rate(gear) * 1000
+    sections = stored_sections([
+        dict(section=1, activation_index=48, activation_judgment="late_great", activation_hit_offset_ms=180,
+             forced_run_start_index=0, forced_run_count=2, fever_end_index=184, fever_duration_ms=duration),
+        dict(section=2, activation_index=232, activation_hit_offset_ms=20, forced_start_index=185,
+             preactivation_order=[*range(185, 204), 205, 204, *range(206, 232)],
+             fever_end_index=385, fever_duration_ms=duration),
+    ], chart.timestamps)
+    for section in sections:
+        chart_ms = round(chart.timestamps[section["activation_index"]] * 1000)
+        section["fever_window_end_ms"] = chart_ms + section["activation_hit_offset_ms"] + duration
+    plan = production.force_greats_plan(
+        frontier_trace=sections, total_notes=chart.total_notes, timestamps=chart.timestamps,
+        lanes=chart.lanes, note_types=chart.note_types, timing_mode=PRECISE, perfect_time=0,
     )
 
-    stats = dict(zip(STATS, board[loadout_hash].fg.stats, strict=True))
-    for key, val in {
-        k: team_buff_effect("T1", "Rush").get(k, 0)
-        - team_buff_effect(OPTIMIZER_BASELINE_TEAM_BUFF, "Rush").get(k, 0)
-        for k in team_buff_effect("T1", "Rush")
-    }.items():
-        stats[key] = int(stats.get(key, 0)) + int(val)
+    # Both taps at 61,339 ms have to land early. The first outside note adds no fill.
+    hits = plan.hit_ms + plan.delta
+    assert plan.fever_ends[183] == pytest.approx(hits[48] + duration)
+    assert plan.delta[182] == plan.delta[183]
+    assert -20 < plan.delta[183] < 0
+    assert hits[183] < plan.fever_ends[183] <= hits[184]
+    indices = np.arange(chart.total_notes)
+    fever = ((48 <= indices) & (indices < 184)) | (indices >= 232)
+    great = np.isin(indices, [0, 1, 48])
+    np.testing.assert_array_equal(plan.fever, fever)
+    np.testing.assert_array_equal(plan.great, great)
+    expected = score_from_game_source(
+        stats=stats, primary_color="Rush", secondary_color="Vibe", fever_mask=fever, great_mask=great,
+    )
+    assert expected == 8_147_726
 
-    fever_time_factor = stat_curves().factor("Fever Time", int(stats.get("Fever Time", 0)))
-    real_ft = (float(si.last_note_time) * 0.15 + 0.15) * fever_time_factor
-    acts = [int(trace[0]["activation_index"]), int(trace[1]["activation_index"])]
-    act_offs = [
-        float(trace[0]["activation_hit_offset_ms"]),
-        float(trace[1]["activation_hit_offset_ms"]),
-    ]
+    replay = replay_schedule(
+        NoteChart(plan.hit_ms.tolist(), chart.lanes.tolist(), chart.note_types.tolist()), gear, colors,
+        [Press(chart.lanes[i], hits[i], chart.note_types[i] == 3) for i in np.argsort(plan.input_order)],
+        dict(hitCount=chart.total_notes, hitObjectsCount=chart.total_notes - chart.long_notes, lastNoteTimeSec=seconds),
+    )
+    assert replay.score == expected
+    assert len(replay.registered) == chart.total_notes
+    for hit in replay.registered:
+        assert hit.fever == fever[hit.note_index]
+        assert hit.result == ("great" if great[hit.note_index] else "perfect")
 
-    offsets = np.zeros(n, dtype=np.float64)
-    for i, note in enumerate(ng):
-        d = note.get("delta_ms")
-        if d is not None:
-            offsets[i] = float(d)
-
-    static_fever = np.array([bool(x.get("fever")) for x in ng], dtype=bool)
-    seq_fever = np.zeros(n, dtype=bool)
-    act_ptr = 0
-    window_end = -1.0
-    for i in range(n):
-        if act_ptr < len(acts) and i == acts[act_ptr]:
-            window_end = float(ts[i]) + act_offs[act_ptr] / 1000.0 + real_ft
-            act_ptr += 1
-        if act_ptr > 0 and i >= acts[act_ptr - 1]:
-            hit = float(ts[i]) + offsets[i] / 1000.0
-            seq_fever[i] = hit < window_end
-
-    assert np.array_equal(static_fever, seq_fever)
-    # F1 tail cluster: chart notes 183/184 (zero-based indices 182/183); witness is 184.
-    f1_tail = (182, 183)
-    assert ng[f1_tail[1]]["is_fever_end_witness"] is True
-    assert ng[f1_tail[0]]["delta_ms"] == pytest.approx(-9.93, abs=0.02)
-    assert ng[f1_tail[1]]["delta_ms"] == pytest.approx(ng[f1_tail[0]]["delta_ms"])
-
-    import sys
-    from pathlib import Path
-
-    verify_dir = Path(__file__).resolve().parents[1] / "tools" / "verify"
-    if str(verify_dir) not in sys.path:
-        sys.path.insert(0, str(verify_dir))
-    from verify_fg_game_oracle import score_from_game_source
-
-    great = np.array([x.get("note_result") == "Great" for x in ng], dtype=bool)
-    assert score_from_game_source(
-        stats=stats,
-        primary_color="Rush",
-        secondary_color="Vibe",
-        fever_mask=seq_fever,
-        great_mask=great,
-    ) == t1_opt
+    # At 60 Hz the activation can arrive after +190 and become an Okay.
+    # The JS reference independently scores that sequence at 8,129,042.
+    outcomes = set()
+    for play in phase_replays(chart, stats, 0, plan.delta):
+        assert (play.perfect, play.miss, play.forged) == (382, 0, 0)
+        outcomes.add((play.great, play.okay, play.score, play.max_combo))
+        expected_fever = fever.copy()
+        expected_fever[48] = play.okay == 0
+        assert play.fever_positions == np.flatnonzero(expected_fever).tolist()
+    assert outcomes == {(3, 0, expected, 385), (2, 1, 8_129_042, 384)}
 
 
 def test_note_graph_lower_edges_are_reachable_not_the_exclusive_edge():
@@ -1844,3 +1817,24 @@ def test_game_oracle_perfect_lower_edge_is_exclusive(note_type, scale):
     verify(40 * scale)
     with pytest.raises(ValueError, match="Perfect window"):
         verify(-20 * scale)
+
+
+@pytest.mark.parametrize("kind, scale", [(1, 1), (3, 2)])
+def test_game_oracle_checks_scheduled_hits_even_without_an_early_great(kind, scale):
+    from tools.verify.verify_fg_game_oracle import measured_legality_checks
+
+    # The proposed midpoint is legal. Moving the actual input across either
+    # edge must fail even when the trace contains no early-Great extension.
+    def check(offset, **kwargs):
+        measured_legality_checks(
+            trace=[dict(activation_index=0, activation_judgment="perfect", activation_hit_offset_ms=0,
+                        activation_hit_ms=1000, activation_hit_window_lower_ms=900, activation_hit_window_upper_ms=1200)],
+            chart_ms=np.array([1000]), scheduled_ms=np.array([1000 + offset]), note_types=np.array([kind]),
+            fever_mask=np.array([True]), great_mask=np.array([False]), **kwargs,
+        )
+
+    check(40 * scale)
+    for offset in (-20 * scale, 40 * scale + 1):
+        with pytest.raises(ValueError, match="scheduled"):
+            check(offset)
+    check(60 * scale, perfect_time=40)

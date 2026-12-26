@@ -34,11 +34,17 @@ def test_stat_curves_pass_through_the_games_knots() -> None:
 
 
 def test_stat_curves_match_the_reference_port_at_every_stat_value() -> None:
+    from tools.verify.verify_fg_game_oracle import gear_curve
+
     # The port measures BezierDist chords with math.hypot, the game with sqrt(x*x + y*y): equal to the last ulp or two.
     curves = stat_curves()
     for stat, reference in _REFERENCE.items():
         expected = np.array([reference(v) for v in range(MAX_STAT + 1)], dtype=np.float64)
         assert curves.f64[stat] == pytest.approx(expected, rel=1e-15, abs=0), stat
+
+    # The direct Lua oracle must retain SPVector.magnitude's operation order.
+    values = [gear_curve(1, 1.25, 3, 4.75, 5.25, v) for v in range(MAX_STAT + 1)]
+    np.testing.assert_array_equal(curves.f64["Fever Multiplier"], values)
 
 
 def test_float32_view_is_the_float64_values_rounded() -> None:

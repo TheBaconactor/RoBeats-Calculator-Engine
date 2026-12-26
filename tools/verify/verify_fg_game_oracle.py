@@ -55,7 +55,9 @@ from gear_optimizer.core.timing_modes import TIMING_MODES
 from gear_optimizer.store import schema
 from gear_optimizer.store.db import load_boards, load_traces
 from gear_optimizer.store.records import Loadout
-from tools.verify.game_sim import _JUDGE_EDGES_TAP, _JUDGE_EDGES_TAIL, _judge_with_edges
+from tools.verify.game_sim import (
+    _JUDGE_EDGES_TAP, _JUDGE_EDGES_TAIL, _NOTE_REMOVE_MS, _judge_with_edges, _note_times, _statsdict_from,
+)
 
 
 DIFF_FOLDERS = {"easy": "Easy", "normal": "Normal", "hard": "Hard"}
@@ -216,7 +218,8 @@ class BezierDist:
             t += 1.0 / float(self.segments)
             x = bezier_val(self.x0, self.x1, self.x2, self.x3, t)
             y = bezier_val(self.y0, self.y1, self.y2, self.y3, t)
-            dist += math.hypot(x - prev_x, y - prev_y)
+            # SPVector.magnitude rounds the squared components before summing.
+            dist += math.sqrt((x - prev_x) ** 2 + (y - prev_y) ** 2)
             samples.append((t, dist))
             prev_x = x
             prev_y = y
@@ -341,8 +344,11 @@ def measured_legality_checks(
     chart_ms: np.ndarray,
     scheduled_ms: np.ndarray,
     note_types: np.ndarray,
+    perfect_time: int = 0,
 ) -> dict[str, int]:
     perfect_floor_ms, great_floor_ms = floor_envelopes_ms(chart_ms, note_types)
+    tap = _note_times(_statsdict_from({"PerfectTime": perfect_time}))
+    tail = tuple(edge * 2 for edge in tap)
     early_tail_notes = 0
     late_great_activations = 0
     held_tail_late_great_activations = 0
@@ -376,14 +382,21 @@ def measured_legality_checks(
                 f"activation {activation_index} hit_ms {hit_ms:.3f} is outside the persisted witness interval [{lower:.3f}, {upper:.3f}]"
             )
 
+        # The search stores a nominal witness at zero Perfect Time. The final
+        # schedule can move it, and the game judges that input with the worn gear.
+        activation_ms = float(scheduled_ms[activation_index])
+        delta = activation_ms - float(chart_ms[activation_index])
+        scheduled_edges = tail if note_type == TAIL_NOTE_TYPE else tap
+        actual = _judge_with_edges(delta, scheduled_edges)
+        expected = "great" if judgment == "late_great" else "perfect"
         early_start = int(sec.get("early_great_start", -1))
-        early_end = int(sec.get("early_great_end", -1))
+        if early_start >= 0 and not lower <= activation_ms <= upper:
+            raise ValueError(f"scheduled activation {activation_index} falls outside its witness interval")
+        if not math.isfinite(delta) or actual != expected or delta > _NOTE_REMOVE_MS or (expected == "great" and delta <= 0):
+            raise ValueError(f"scheduled activation {activation_index} at {delta:.3f}ms cannot be {judgment}")
+
         if early_start >= 0:
-            # The stored midpoint is a seed. The scheduler moves the activation
-            # within its legal window to fit the selected early Greats.
-            activation_ms = float(scheduled_ms[activation_index])
-            if not lower <= activation_ms <= upper:
-                raise ValueError(f"scheduled activation {activation_index} falls outside its witness interval")
+            early_end = int(sec.get("early_great_end", -1))
             fever_end_ms = activation_ms + float(sec["fever_duration_ms"])
             if early_end <= early_start:
                 raise ValueError("invalid early-Great tail interval")
@@ -391,6 +404,10 @@ def measured_legality_checks(
                 early_tail_notes += 1
                 if not bool(fever_mask[idx]) or not bool(great_mask[idx]):
                     raise ValueError(f"early-Great note {idx} is not marked as Fever+Great")
+                edges = tail if note_types[idx] == TAIL_NOTE_TYPE else tap
+                delta = float(scheduled_ms[idx]) - float(chart_ms[idx])
+                if delta >= 0 or _judge_with_edges(delta, edges) != "great":
+                    raise ValueError(f"early-Great note {idx} is outside the equipped early-Great window")
                 if not (great_floor_ms[idx] < scheduled_ms[idx] < fever_end_ms <= perfect_floor_ms[idx]):
                     raise ValueError(
                         f"early-Great note {idx} does not satisfy great_floor < hit < fever_end <= perfect_floor"
@@ -427,10 +444,11 @@ def verify_song(conn: sqlite3.Connection, mode: str, song_name: str, chart_path:
     surface = FgResponseSurface(*best.fg.surface)
     fever_mask, great_mask = fever_great_masks_from_trace(trace, total_notes=total_notes, surface=surface)
     stats = dict(zip(STATS, best.fg.stats, strict=True))
+    perfect_time = perfect_time_of(best.gear, load_catalog(paths().game_export).gears)
     plan = force_greats_plan(
         frontier_trace=trace, total_notes=total_notes, timestamps=song.chart.timestamps,
         lanes=song.chart.lanes, note_types=note_types, timing_mode=mode,
-        perfect_time=perfect_time_of(best.gear, load_catalog(paths().game_export).gears),
+        perfect_time=perfect_time,
     )
     measured = measured_legality_checks(
         trace=trace,
@@ -438,6 +456,7 @@ def verify_song(conn: sqlite3.Connection, mode: str, song_name: str, chart_path:
         great_mask=great_mask,
         chart_ms=chart_ms,
         scheduled_ms=plan.hit_ms + plan.delta,
+        perfect_time=perfect_time,
         note_types=note_types,
     )
 
@@ -454,12 +473,13 @@ def verify_song(conn: sqlite3.Connection, mode: str, song_name: str, chart_path:
     if int(exact_score or 0) != optimizer_fg:
         raise ValueError(f"optimizer FG row {optimizer_fg} does not replay to the persisted exact_rescore {exact_score}")
 
+    delta = optimizer_fg - source_score
     return {
         "song_name": song_name,
         "optimizer_fg": int(optimizer_fg),
         "oracle_fg": int(source_score),
-        "delta": int(optimizer_fg - int(source_score)),
-        "status": "LEGAL" if int(optimizer_fg) == int(source_score) else "OVER-SCORED",
+        "delta": delta,
+        "status": "LEGAL" if delta == 0 else "OVER-SCORED" if delta > 0 else "UNDER-SCORED",
         "team_buff": best.tier,
         "forced_counts": [int(section["forced_count"]) for section in trace],
         "great95_used": bool(int(measured["early_tail_notes"]) > 0),
