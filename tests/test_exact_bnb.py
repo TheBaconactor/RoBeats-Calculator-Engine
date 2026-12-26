@@ -1109,6 +1109,68 @@ def test_piece_timing_bounds_match_distinct_mini_and_gear_completions(ft_penalty
     assert ff[6, 120] == 68
 
 
+def test_fused_hits_keep_each_row_through_ties_and_cutoff_changes():
+    from types import SimpleNamespace
+
+    from gear_optimizer.gpu.batches import unpack_fused
+    from gear_optimizer.solver.exact_fg_scoring import FgBoard
+
+    # Two distinct loadouts can have identical totals. The middle row only ties its Base.
+    pool = SimpleNamespace(frontier_offsets=np.array([0]), pattern_ids=np.array([0]),
+                           pattern_words=np.zeros((1, 8), np.int32), counts=np.zeros((1, 3), np.int32))
+    bundle = SimpleNamespace(pool=pool)
+    ids = np.arange(16, dtype=np.int32)
+    genomes = np.tile(ids[:9], (6, 1))
+    genomes[:, 0] = ids[9:15]
+    packed = np.zeros((6, 22), dtype=np.int32)
+    packed[:, 0] = [100, 90, 100, 99, 130, 110]
+    packed[:, 8] = [80, 90, 80, 70, 80, 90]
+    packed[:, 15] = [1, 2, 1, 3, 4, 5]
+    _, _, hits = unpack_fused(bundle, packed[:3], 100)
+    assert [i for i, _, _ in hits] == [0, 2]
+    empty = SimpleNamespace(genomes=genomes[:0], results=packed[:0, 8:15], base_stats=packed[:0, 15:])
+    dual = SimpleNamespace(gear_rank=ids, mini_sig=ids, seed_pool=(empty.genomes, empty.results, empty.base_stats))
+    floors = []
+
+    def bulk(rows, floor):
+        floors.append(floor)
+        return unpack_fused(bundle, packed[rows[:, 0] - 9], floor)
+
+    board = FgBoard(empty, FgSearchContext(dual, None, None, lambda *_: {}, bulk), 2)
+    board.score(genomes[[0, 0, 1, 2]])
+    assert board.cutoff == 100
+    assert board.result(0).outside_loadouts[0][:, 0].tolist() == [9, 11]
+    board.score(genomes[3:4])
+    board.score(genomes[[0, 4, 3, 5]])
+    assert floors == [0, 100, 100]
+    assert board.cutoff == 110
+    result = board.result(0)
+    assert result.outside_loadouts[0][:, 0].tolist() == [13, 14]
+    assert result.refill().outside_loadouts[0][:, 0].tolist() == [13, 14, 9, 11]
+
+
+def test_fg_seed_hits_must_beat_each_rows_own_base():
+    from types import SimpleNamespace
+
+    from gear_optimizer.solver.exact_fg_scoring import FgBoard
+
+    ids = np.arange(10, dtype=np.int32)
+    genomes = np.array([ids[:9], ids[1:]])
+    results = np.zeros((2, 7), np.int32)
+    results[:, 0] = [10, 20]
+    stats = np.zeros_like(results)
+    dual = SimpleNamespace(gear_rank=ids, mini_sig=ids, seed_pool=(genomes, results, stats))
+    empty = SimpleNamespace(genomes=genomes[:0], results=results[:0], base_stats=stats[:0])
+
+    def evaluate(rows, floors):
+        np.testing.assert_array_equal(floors, [11, 21])
+        return {tuple(rows[0]): SimpleNamespace(inner_row=(20,))}
+
+    board = FgBoard(empty, FgSearchContext(dual, None, None, evaluate, None), 2)
+    assert board.cutoff == 0
+    np.testing.assert_array_equal(board.result(0).outside_loadouts[0], genomes[:1])
+
+
 def test_fg_scoring_uses_both_floors_in_one_pass_and_skips_repeats():
     from types import SimpleNamespace
 
@@ -1464,7 +1526,11 @@ def _reference_context(dual, pincer, extract, evaluate, evaluate_fg):
 
     def bulk(rows, floor):
         base, stats = evaluate(rows, 0, None)
-        return base, stats, evaluate_fg(stats, np.maximum(floor, base[:, 0] + 1))
+        required = np.maximum(floor, base[:, 0] + 1)
+        scores = evaluate_fg(stats, required)
+        hits = [(i, key, scores[key]) for i, key in enumerate(map(tuple, stats.tolist()))
+                if key in scores and scores[key].inner_row[0] >= required[i]]
+        return base, stats, hits
 
     return FgSearchContext(dual, scan, extract_reference, evaluate_fg, bulk)
 

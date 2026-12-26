@@ -11,7 +11,7 @@ import numpy as np
 from .exact_dual import DualPool
 from .loadout_selection import LoadoutSelection
 from .search_contracts import (
-    Box, FgExtractRequest, PincerScanRequest, PincerScanResult,
+    Box, FgExtractRequest, FusedBatch, PincerScanRequest, PincerScanResult,
     VORONOI_SUB_BINS, VORONOI_SUB_SIDE,
 )
 
@@ -34,7 +34,7 @@ VoronoiScanner = Callable[
 ]
 PincerScanner = Callable[[PincerScanRequest], PincerScanResult]
 FgPincerExtractor = Callable[[FgExtractRequest], tuple[np.ndarray, np.ndarray, np.ndarray, Box]]
-FusedEvaluator = Callable[[np.ndarray, int], tuple[np.ndarray, np.ndarray, dict]]
+FusedEvaluator = Callable[[np.ndarray, int], FusedBatch]
 
 
 def great_cost(perfect_points: float) -> float:

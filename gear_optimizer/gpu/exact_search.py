@@ -18,7 +18,7 @@ from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_fronti
 from gear_optimizer.frontier.timeline_producer import GRID_SIZE
 from gear_optimizer.gamedata import stat_curves
 from gear_optimizer.solver.ftff_combos import ftff_shortlist, reachable_ftff_keys
-from gear_optimizer.solver.search_contracts import INACTIVE_SLACK, FgExtractRequest, PincerDual, PincerScanRequest, PincerScanResult
+from gear_optimizer.solver.search_contracts import INACTIVE_SLACK, FgExtractRequest, FusedBatch, PincerDual, PincerScanRequest, PincerScanResult
 from gear_optimizer.solver.search_inputs import SearchInputs
 
 from . import (
@@ -193,7 +193,7 @@ def eval_base_then_fg(
     *,
     slot: int = 0,
     payload: Any = None,
-) -> tuple[np.ndarray, np.ndarray, dict]:
+) -> FusedBatch:
     """Keep Base stats and floors on the device through FG and download both sets of winners together."""
     from .fg_upload import upload_fg_bundle
 

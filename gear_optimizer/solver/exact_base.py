@@ -19,7 +19,7 @@ from .exact_dual import (
     _initial_dual,
     _reduce_dual_space,
 )
-from .loadout_selection import genome_keys, select_top_effective
+from .loadout_selection import claim_fresh, genome_keys, select_top_effective
 from .search_contracts import MAX_GENOMES, SLACK_UNIT
 from .search_inputs import SearchInputs
 
@@ -99,11 +99,7 @@ def solve_base_exact(
 
     def eval_fresh(genomes: np.ndarray) -> float:
         nonlocal sel, n_eval
-        fresh = []
-        for i, key in enumerate(genome_keys(genomes)):
-            if key not in seen_g:
-                seen_g.add(key)
-                fresh.append(i)
+        fresh = claim_fresh(genome_keys(genomes), seen_g)
         if not fresh:
             return 0.0
         old_tk = current_tk()

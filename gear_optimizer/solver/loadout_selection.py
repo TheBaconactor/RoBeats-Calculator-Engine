@@ -123,6 +123,16 @@ def effective_keys(genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndar
     return genome_keys(np.column_stack((gear, minis)))
 
 
+def claim_fresh(keys: list[bytes], seen: set[bytes]) -> list[int]:
+    """Take the first occurrence of each unseen loadout in submission order."""
+    indices = []
+    for i, key in enumerate(keys):
+        if key not in seen:
+            seen.add(key)
+            indices.append(i)
+    return indices
+
+
 def select_top_effective(
     genomes: np.ndarray,
     results: np.ndarray,

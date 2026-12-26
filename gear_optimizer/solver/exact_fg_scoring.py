@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from heapq import nlargest
+from heapq import heappush, heappushpop, nlargest
 from operator import itemgetter
 
 import numpy as np
@@ -13,7 +13,7 @@ from gear_optimizer.core.jit_setup import jit
 from .base_stats import unpack_totals
 from .exact_bnb import ExactFgSolve, FgSearchContext
 from .exact_dfs import _sorted_minis
-from .loadout_selection import LoadoutSelection, effective_keys
+from .loadout_selection import LoadoutSelection, claim_fresh, effective_keys
 from .search_contracts import SLACK_UNIT
 
 
@@ -45,19 +45,6 @@ def _one_swap_batch(centers, starts, item_ids):
     return out[:w]
 
 
-def _fresh_eff_with_keys(
-    genomes: np.ndarray, gear_rank: np.ndarray, mini_sig: np.ndarray, scored_eff: set[bytes]
-) -> tuple[list[int], list[bytes]]:
-    """Claim each new key once, preserving first occurrence across batches."""
-    keep_idx, keep_ek = [], []
-    for idx, key in enumerate(effective_keys(genomes, gear_rank, mini_sig)):
-        if key not in scored_eff:
-            scored_eff.add(key)
-            keep_idx.append(idx)
-            keep_ek.append(key)
-    return keep_idx, keep_ek
-
-
 class FgBoard:
     """Claim each effective loadout once and rank only scores that beat its own Base."""
 
@@ -67,6 +54,7 @@ class FgBoard:
         self.limit = limit
         self.evaluate = context.evaluate_bulk
         self.eligible: dict = {}
+        self._top: list[int] = []
         self.cutoff = 0
         keys = effective_keys(selection.genomes, *self.tables)
         self.base = set(keys)
@@ -75,43 +63,43 @@ class FgBoard:
         if len(genomes) > _BASE_SEED_LIMIT:
             top = np.argpartition(-results[:, 0], _BASE_SEED_LIMIT)[:_BASE_SEED_LIMIT]
             genomes, results, stats = genomes[top], results[top], stats[top]
-        indices, extras = _fresh_eff_with_keys(genomes, *self.tables, self.scored)
+        seed_keys = effective_keys(genomes, *self.tables)
+        indices = claim_fresh(seed_keys, self.scored)
+        keys.extend(seed_keys[i] for i in indices)
         genomes = np.vstack((selection.genomes, genomes[indices]))
         results = np.vstack((selection.results, results[indices]))
         stats = np.vstack((selection.base_stats, stats[indices]))
-        self.winners = context.evaluate_fg(stats, results[:, 0].astype(np.int64) + 1)
-        self._record(keys + extras, genomes, results, stats)
+        # Seed scoring groups identical totals at their lowest requested floor.
+        floors = results[:, 0].astype(np.int64) + 1
+        self.winners = context.evaluate_fg(stats, floors)
+        hits = ((keys[i], i, k, w) for i, k in enumerate(unpack_totals(stats))
+                if (w := self.winners.get(k)) is not None and w.inner_row[0] >= floors[i])
+        self._record(genomes, results, stats, hits)
 
     @property
     def floor(self) -> float:
         return self.cutoff - SLACK_UNIT if self.cutoff else 0.0
 
-    def _record(self, keys, genomes, results, stats):
-        if not self.winners:
-            return
-        previous = len(self.eligible)
-        scores = results[:, 0].tolist()
-        get = self.winners.get
-        for i, (key, totals) in enumerate(zip(keys, unpack_totals(stats), strict=True)):
-            winner = get(totals)
-            if winner is None:
-                continue
+    def _record(self, genomes, results, stats, hits):
+        # Each key is claimed once. Keep all ties for paging, but only K scores determine the cutoff.
+        for key, i, totals, winner in hits:
+            self.winners[totals] = winner
             score = int(winner.inner_row[0])
-            if score > scores[i] and score >= self.cutoff:
-                self.eligible[key] = (score, totals, tuple(genomes[i].tolist()), results[i].copy(), stats[i].copy())
-        n = len(self.eligible)
-        if n > previous and n >= self.limit:
-            ranks = np.fromiter(map(itemgetter(0), self.eligible.values()), dtype=np.int64, count=n)
-            ranks.partition(-self.limit)
-            self.cutoff = int(ranks[-self.limit])
+            self.eligible[key] = (score, totals, tuple(genomes[i].tolist()), results[i].copy(), stats[i].copy())
+            if len(self._top) < self.limit:
+                heappush(self._top, score)
+            else:
+                heappushpop(self._top, score)
+        if len(self._top) == self.limit:
+            self.cutoff = self._top[0]
 
     def score(self, genomes: np.ndarray) -> None:
-        indices, keys = _fresh_eff_with_keys(genomes, *self.tables, self.scored)
+        keys = effective_keys(genomes, *self.tables)
+        indices = claim_fresh(keys, self.scored)
         if indices:
             fresh = genomes[indices]
-            results, stats, winners = self.evaluate(fresh, self.cutoff)
-            self.winners.update(winners)
-            self._record(keys, fresh, results, stats)
+            results, stats, hits = self.evaluate(fresh, self.cutoff)
+            self._record(fresh, results, stats, ((keys[indices[i]], i, k, w) for i, k, w in hits))
 
     def expand(self, selection: LoadoutSelection, neighbors: tuple[np.ndarray, np.ndarray]) -> None:
         """Expand the current page until neither its cutoff nor its membership improves."""

@@ -997,7 +997,11 @@ def test_fused_base_fg_matches_separate_dispatch_with_split_batches(tmp_path, mo
             actual, totals, fg = exact_search.eval_base_then_fg(inputs, genomes, bundle, floor, lambda: False)
             np.testing.assert_array_equal(actual, base)
             np.testing.assert_array_equal(totals, stats)
-            assert fg == expected
+            assert {key: winner for _, key, winner in fg} == expected
+            assert [(i, key) for i, key, _ in fg] == [
+                (i, key) for i, key in enumerate(map(tuple, stats.tolist()))
+                if key in expected and expected[key].inner_row[0] >= required[i]
+            ]
 
 
 @pytest.mark.parametrize("chunked", [False, True])

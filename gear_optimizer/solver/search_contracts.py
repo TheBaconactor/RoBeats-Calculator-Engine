@@ -8,6 +8,7 @@ import numpy as np
 from gear_optimizer.domain.frontier_types import TimelineFrontierGridPayload
 from gear_optimizer.frontier.fg_cache_types import FgResponseFrontierScoringBundle
 from .ftff_combos import FtffShortlist
+from .gem_search import GemWinner
 
 # Shared dimensions of the host buffers and the compiled device fields.
 MAX_GENOMES = 7040
@@ -22,6 +23,7 @@ VORONOI_SLACK_SCALE = 1000.0
 SLACK_UNIT = 1 / VORONOI_SLACK_SCALE
 INACTIVE_SLACK = -1.0e18
 
+FusedBatch = tuple[np.ndarray, np.ndarray, list[tuple[int, tuple[int, ...], GemWinner]]]
 Box = tuple[int, int, int, int]
 Surfaces = tuple[np.ndarray, np.ndarray, np.ndarray]
 
