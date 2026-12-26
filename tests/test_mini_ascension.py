@@ -161,3 +161,28 @@ def test_issue_127_monstercat_perfect_match_doubles_via_pool_plus_extra():
     assert stats["Perfect Points"] == 20
     assert (stats["Chill"], stats["Flow"]) == (196, 103)
     assert ascension_element_bonus(mini, "Chill", "Flow") == {"Chill": 131, "Flow": 68}
+
+
+def test_partial_mini_level_rounding_matches_curveutil_in_lookup_and_replay():
+    from math import floor
+
+    import numpy as np
+
+    from gear_optimizer.gamedata import worn_mini_stats
+    from gear_optimizer.reverse.loadouts import loadout_space
+    from gear_optimizer.reverse.partial_sets import partial_space
+
+    # PetUtils.petid_level_rank_apply_statsdict uses CurveUtil's slope and
+    # intercept before flooring. At level 22, 7 * scale is 18.999999999999996.
+    catalog = load_catalog(paths().game_export)
+    mini = catalog.minis["Halloween Witch Teresa"]
+    assert mini.level1_elements["Flow"] == 7
+    minis = song_minis([mini], TARGET_SONG, "Flow", "Flow")
+    items = loadout_space(catalog.gears.values(), minis, "Flow", "Flow")
+    space = partial_space(catalog, items, np.empty((0, 0)), TARGET_SONG)
+    slope = (1 - 5) / (1 - 50)
+    expected = [floor(7 * (slope * level + (1 - slope))) for level in range(1, 51)]
+    assert expected[21] == 18 and expected[35] == 26
+    worn = [worn_mini_stats(mini, (4, level, 0), TARGET_SONG, "Flow", "Flow")["Flow"] for level in range(1, 51)]
+    assert worn == expected
+    assert space.mini_elements[0, 1:].tolist() == [3 * value for value in expected]

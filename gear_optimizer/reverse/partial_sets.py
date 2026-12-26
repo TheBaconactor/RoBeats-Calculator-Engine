@@ -15,7 +15,7 @@ import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.data.game_export import Catalog
-from gear_optimizer.gamedata import ASCENSION_LEVEL, ASCENSION_PERFECT_POINTS, MINI_FIRST_CAP, MINI_LEVEL_STEP, MINI_RANKS, ascension_element_bonus, mini_level_cap
+from gear_optimizer.gamedata import ASCENSION_LEVEL, ASCENSION_PERFECT_POINTS, MINI_FIRST_CAP, MINI_LEVEL_STEP, MINI_RANKS, ascension_element_bonus, mini_level_cap, mini_level_scale
 from gear_optimizer.rules import GEM_BUDGET
 
 from .loadouts import GEAR_SLOTS, PRIMARY, SECONDARY, LoadoutSpace, holds_bit
@@ -89,7 +89,7 @@ def partial_space(catalog: Catalog, space: LoadoutSpace, fixed_rows: np.ndarray,
         perf[m] = [mini.stats[stat] for stat in ("Combo Multiplier", "Fever Multiplier", "Fever Time", "Fever Fill Rate")]
         first, second = mini.level1_elements.get(primary, 0), mini.level1_elements.get(secondary, 0)
         for level in range(1, _LEVELS + 1):
-            line = 1.0 + (level - 1) * 4.0 / 49.0
+            line = mini_level_scale(level)
             elements[m, level] = 2 * int(first * line) + int(second * line)
         if song_name in mini.song_targets:
             for a in range(_ASCENSIONS):

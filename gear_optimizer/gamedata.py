@@ -304,6 +304,11 @@ def mini_level_cap(rank: int) -> int:
     return MINI_FIRST_CAP + MINI_LEVEL_STEP * (rank - 1)
 
 
+def mini_level_scale(level: int) -> float:
+    """PetUtils uses CurveUtil's slope and intercept before flooring each element."""
+    return _line(1, 1, mini_level_cap(MINI_RANKS), 5, level)
+
+
 def worn_mini_stats(mini: Mini, worn: tuple[int, int, int], song_name: str, primary: str, secondary: str) -> Stats:
     """A mini at (rank, level, ascension) on a song (PetUtils.lua:433-464, 1221-1239): its Combo and Fever stats are its max's
     quarters by rank, its element stats grow from level 1 to 5x at level 50, ascension adds 2 Perfect Points a level, and a
@@ -312,7 +317,7 @@ def worn_mini_stats(mini: Mini, worn: tuple[int, int, int], song_name: str, prim
     stats = empty_stats()
     for stat in ("Combo Multiplier", "Fever Multiplier", "Fever Time", "Fever Fill Rate"):
         stats[stat] = mini.stats[stat] // MINI_RANKS * rank
-    line = 1.0 + (level - 1) * 4.0 / 49.0
+    line = mini_level_scale(level)
     for color, value in mini.level1_elements.items():
         stats[color] = math.floor(value * line)
     stats["Perfect Points"] = 2 * ascension
