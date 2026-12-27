@@ -155,6 +155,9 @@ class FrontierCache:
     manifest_version_field: str
     manifest_stat_signature: str | None = None  # the FT/FF stat keys every file covers, when part of its identity
 
+    # Re-derive unmarked archive paths once when a key changes within a manifest version.
+    file_key_revision: int = 0
+
     def compatible_versions(self) -> tuple[str, ...]:
         """The current version followed by its ratified predecessors."""
         current = self.version()
@@ -226,10 +229,9 @@ class FrontierCache:
         return hashlib.blake2b("|".join(parts).encode("utf-8"), digest_size=16).hexdigest()
 
     @staticmethod
-    def _verified_by_predecessor(entries: dict[str, dict], predecessor_keys: list[str], verified: dict) -> bool:
-        """Whether a ratified predecessor version recorded this very file at this size for the chart. Its files are
-        proven byte-identical to the current version's, so its verification stands; the entry is spent."""
-        for key in predecessor_keys:
+    def _already_verified(entries: dict[str, dict], candidate_keys: list[str], verified: dict) -> bool:
+        """Reuse verification only for the same derived path and size, consuming the old entry."""
+        for key in candidate_keys:
             entry = entries.get(key)
             if (entry and entry["cache_size"] == verified["cache_size"]
                     and os.path.abspath(entry["cache_file"]) == os.path.abspath(verified["cache_file"])):
@@ -242,9 +244,9 @@ class FrontierCache:
     ) -> FrontierCacheManifestPlan:
         """Split the charts into hits (a complete file serves them) and misses.
 
-        A recorded entry hits on its file's size alone: the path is content-addressed and builds are deterministic, and
-        a corrupt file fails loudly where it is read (a file's mtime changes with copies; comparing it cost ~100 s of
-        verifying per start). A chart without a usable entry is probed: its file is derived from the chart, and it
+        At the current file key revision size alone suffices. Paths are content-addressed, builds deterministic,
+        and corrupt files fail loudly on read (checking mtimes after copies cost ~100 s per start).
+        A chart without a usable entry is probed: its file is derived from the chart, and it
         hits when a ratified predecessor version recorded that very file at its present size, else when the file reads
         as complete; its entry is recorded (and saved, with `persist`). So a start after a ratified version change
         parses every chart once and opens no cache file. If a sample of the hits derives other files than the manifest
@@ -265,7 +267,8 @@ class FrontierCache:
                 continue
             key = keys[song_path] = self._manifest_key(current, timing_mode, axes_signature, chart_digest)
             entry = entries.get(key)
-            if entry and _file_size(entry["cache_file"]) == entry["cache_size"]:
+            if (entry and entry.get("file_key_revision", 0) == self.file_key_revision
+                    and _file_size(entry["cache_file"]) == entry["cache_size"]):
                 hits.append(song_path)
                 continue
             try:
@@ -278,9 +281,9 @@ class FrontierCache:
             predecessor_keys = [self._manifest_key(version, timing_mode, axes_signature, chart_digest)
                                 for version in predecessors]
             if verified["cache_size"] is not None and (
-                self._verified_by_predecessor(entries, predecessor_keys, verified) or self.is_complete(cache_file)
+                self._already_verified(entries, [key, *predecessor_keys], verified) or self.is_complete(cache_file)
             ):
-                entries[key] = verified
+                entries[key] = dict(verified, file_key_revision=self.file_key_revision)
                 recorded += 1
                 hits.append(song_path)
             else:
@@ -319,7 +322,9 @@ class FrontierCache:
         for result in results:
             size = _file_size(result.cache_file)
             if size is not None and result.path in plan.key_by_path and self.is_complete(result.cache_file):
-                entries[plan.key_by_path[result.path]] = {"cache_file": result.cache_file, "cache_size": size}
+                entries[plan.key_by_path[result.path]] = {
+                    "cache_file": result.cache_file, "cache_size": size, "file_key_revision": self.file_key_revision,
+                }
                 recorded += 1
         if recorded:
             self._save_manifest(entries)

@@ -92,8 +92,8 @@ _EXACT_COMPATIBLE_TIMELINE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
     "exact-frontier-v12+logic-ee8cdeed4425": (
         "exact-frontier-v12+logic-82c968dfb744",
     ),
-    # All-Perfect ceilings are unchanged. Fixed timing is never persisted.
-    # All persisted arrays matched the 16-chart byte gate.
+    # Fixed timing is persisted too. A fresh gate build does not prove that
+    # predecessor files handle first-hit activation (see _song_cache_key).
     "exact-frontier-v12+logic-8669648e50cd": (
         "exact-frontier-v12+logic-ef490b1cc68f",
         "exact-frontier-v12+logic-ee8cdeed4425",
@@ -105,11 +105,17 @@ _EXACT_COMPATIBLE_TIMELINE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
 def _song_cache_key(song: TimedSong, curves: StatCurves) -> tuple:
     """The key of the payload file serving `song`: the version, the song's timing and the FT/FF axes. The payload
     depends on no other curve, so the startup prebuild and runtime scoring share one file."""
+    # Older fixed-timing grids treated activation at index zero as no Fever.
+    # Isolate only charts where a single Perfect can fill the bar on this axis.
+    fill_key = bytes(array_sig16(curves.f32["Fever Fill Rate"]))
+    objects = song.chart.total_notes - song.chart.long_notes
+    if song.mode == "non-precise" and objects * curves.f64["Fever Fill Rate"].min() <= 1:
+        fill_key += b"first-hit"
     return (
         timeline_version(),
         song.timeline_key,
         bytes(array_sig16(curves.f32["Fever Time"])),
-        bytes(array_sig16(curves.f32["Fever Fill Rate"])),
+        fill_key,
     )
 
 
@@ -160,6 +166,7 @@ TIMELINE_FRONTIER_CACHE = FrontierCache(
     song_key=_song_cache_key,
     manifest_name="manifest_v1.json",
     manifest_version_field="frontier_version",
+    file_key_revision=1,
 )
 
 

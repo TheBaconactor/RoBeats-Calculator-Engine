@@ -188,3 +188,61 @@ def test_cache_separates_corrected_fill_from_previous_bundle():
         for mode in ("precise", "non-precise"):
             key = fg_response_frontier_bundle_cache_key(time_song(chart, mode), curves)
             assert (key[3] != previous) == changed
+
+
+def test_prebuild_replaces_stale_first_hit_timeline_in_current_manifest(tmp_path):
+    import json
+    from gear_optimizer.core.array_signature import array_sig16
+    from gear_optimizer.frontier.cache import prebuild_frontier_cache
+    from gear_optimizer.frontier.cache_scope import temporary_frontier_cache_scope
+    from gear_optimizer.frontier.timeline_cache import (
+        TIMELINE_FRONTIER_CACHE as cache, build_or_load_timeline_frontier_payload, build_timeline_payload,
+    )
+    from gear_optimizer.frontier.timeline_cache_serde import encode_payload_npz
+    from gear_optimizer.frontier.timeline_prebuild import TIMELINE_FRONTIER_PREBUILD
+
+    curves = stat_curves()
+    mode = "non-precise"
+    # The previous manifest ratified an older file at the unchanged chart/axes key.
+    # Put the affected chart beyond the sample of eight entries checked for drift.
+    short = "Data/Normal/Welcome to Monday Night (DebugFill 1) by debug.txt"
+    control = "Data/Easy/Do (Easy) by garlagan.txt"
+    charts = [control]
+    for i in range(1, 8):
+        copy = tmp_path / f"control-{i}.txt"
+        copy.write_bytes(Path(control).read_bytes() + b"\n" * i)
+        charts.append(str(copy))
+    charts.append(short)
+    with temporary_frontier_cache_scope(tmp_path):
+        cache.directory().mkdir()
+        plan = cache.manifest_plan(charts, curves, timing_mode=mode, persist=False)
+        entries = {}
+        for path in charts:
+            song = time_song(load_chart(Path(path)), mode)
+            version = "exact-frontier-v12+logic-82c968dfb744"
+            legacy = cache.file_path((version, song.timeline_key, array_sig16(curves.f32["Fever Time"]),
+                                      array_sig16(curves.f32["Fever Fill Rate"])))
+            grid = build_timeline_payload(song, curves)
+            if path == short:
+                grid.grid_fever_masks_bits[0, 0, 68, 0] = 0  # predecessor rejected activation at index zero
+            legacy.write_bytes(encode_payload_npz(grid, version))
+            entries[plan.key_by_path[path]] = {"cache_file": str(legacy), "cache_size": legacy.stat().st_size}
+        cache.manifest_path().write_text(json.dumps({
+            "schema": 2, "frontier_version": cache.version(), "entries": entries,
+        }))
+
+        probe = cache.manifest_plan(charts, curves, timing_mode=mode, persist=False)
+        assert probe.missing_paths == (short,)
+        summary = prebuild_frontier_cache(
+            TIMELINE_FRONTIER_PREBUILD, charts_by_mode={mode: charts}, curves=curves,
+        )
+        result = build_or_load_timeline_frontier_payload(time_song(load_chart(Path(short)), mode), curves)
+        # PlayerScore fills before scoring the triggering hit. Hits 1–8 fall inside
+        # the first window at FF68. FF67 needs the second hit at the same timestamp.
+        assert result.payload.grid_fever_masks_bits[0, 0, 67:69, 0].tolist() == [0b11111110, 0b11111111]
+        assert summary.built == 1 and summary.failures == 0
+        updated = cache.manifest_entries()
+        assert updated[plan.key_by_path[short]]["cache_file"] == str(result.disk_path)
+        key = plan.key_by_path[control]
+        assert updated[key]["cache_file"] == entries[key]["cache_file"]
+        assert cache.manifest_plan(charts, curves, timing_mode=mode).hit_paths == tuple(charts)
