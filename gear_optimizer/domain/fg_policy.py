@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ..core.timing_modes import frame_margin_ms
+
 __all__ = [
     "FGSongInputs",
 ]
@@ -24,6 +26,8 @@ class FGSongInputs:
     last_note_time: float
     primary_color: str
     secondary_color: str
+    margin_seconds: float = 0.0
+    note_types: Any = None
 
 
 def fg_song_inputs(song) -> FGSongInputs:
@@ -50,4 +54,6 @@ def fg_song_inputs(song) -> FGSongInputs:
         last_note_time=chart.last_note_time,
         primary_color=chart.primary,
         secondary_color=chart.secondary,
+        margin_seconds=frame_margin_ms(song.mode) / 1000.0,
+        note_types=chart.note_types,
     )

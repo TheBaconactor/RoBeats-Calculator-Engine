@@ -253,12 +253,12 @@ def test_an_official_request_keeps_its_song_identity(data_root):
 def test_an_uploaded_chart_takes_the_job_as_its_name_and_never_promotes():
     request = validation.parse_request({"jobId": "job", "chartText": "Song Name\tMine\nSong Data\n1000\t0\t0\t1\n"})
     assert (request.song_name, request.uploaded, request.promotes) == ("job", True, False)
-    assert request.chart_text.splitlines()[:2] == ["Timing Mode\tnon-precise", "Song Name\tjob"]
+    assert request.chart_text.splitlines()[:2] == ["Timing Mode\tprecise-60", "Song Name\tjob"]
 
 
 def test_the_solve_headers_come_first_when_a_chart_lacks_them():
     request = validation.parse_request({"jobId": "job", "chartText": "Title\tMine\nSong Data\n1000\t0\t0\t1\n"})
-    assert request.chart_text.splitlines()[:3] == ["Song Name\tjob", "Timing Mode\tnon-precise", "Title\tMine"]
+    assert request.chart_text.splitlines()[:3] == ["Song Name\tjob", "Timing Mode\tprecise-60", "Title\tMine"]
 
 
 @pytest.mark.parametrize("request_payload", [
@@ -330,7 +330,7 @@ def _hold_solves(monkeypatch) -> tuple[threading.Event, threading.Event, list[di
         requests.append(payload)
         started.set()
         assert release.wait(timeout=5.0)
-        if "Timing Mode\tprecise" in payload["chartText"]:
+        if "Timing Mode\tprecise\n" in payload["chartText"]:
             raise RuntimeError("solve failed")
         return json.dumps({"songName": payload["songName"]}).encode()
 
@@ -552,7 +552,7 @@ def _store_catalog(data_root: Path, *songs: str) -> None:
     schema.ensure(data_root / "evolution.db")
     conn = schema.connect(data_root / "evolution.db", write=True)
     for song in songs:
-        for mode in ("non-precise", "precise"):
+        for mode in ("non-precise", "precise-60"):
             db.store_results(conn, mode, song, "T5", [])
     conn.close()
 
@@ -576,7 +576,7 @@ def test_a_catalog_pass_solves_the_described_charts_the_catalog_lacks(data_root,
     # As clean official requests (no custom pool), so their results are promoted into the catalog.
     assert [(r["targetSongId"], r["timingMode"]) for r in solved] == [
         ("New (Hard) by Artist", "non-precise"),
-        ("New (Hard) by Artist", "precise"),
+        ("New (Hard) by Artist", "precise-60"),
     ]
     assert all(set(r) == {"jobId", "targetSongId", "timingMode"} for r in solved)
     assert len({r["jobId"] for r in solved}) == 2
@@ -593,7 +593,7 @@ def test_a_catalog_pass_with_nothing_to_build_warms_the_solver_without_promoting
     (request,) = worker
     assert request["worker"] is runtime().worker
     assert request["songName"] == "A (Hard) by Artist"
-    assert "Timing Mode\tprecise\n" in request["chartText"]
+    assert "Timing Mode\tprecise-60\n" in request["chartText"]
     assert request["promoteTo"] is None
 
 
@@ -614,7 +614,7 @@ def test_a_catalog_pass_goes_past_a_failed_chart_and_yields_to_a_drain(data_root
 
     rebuild.build_missing_catalog_songs()
 
-    assert attempted == [("A by Artist", "non-precise"), ("A by Artist", "precise"), ("B by Artist", "non-precise")]
+    assert attempted == [("A by Artist", "non-precise"), ("A by Artist", "precise-60"), ("B by Artist", "non-precise")]
 
 
 def test_a_data_refresh_builds_every_chart_in_both_modes_and_rereads_the_list(data_root, monkeypatch):
@@ -649,7 +649,7 @@ def test_a_data_refresh_builds_every_chart_in_both_modes_and_rereads_the_list(da
 
     (call,) = seen
     assert call["authorize_destructive_rotation"] is True
-    assert {mode: len(charts) for mode, charts in call["charts_by_mode"].items()} == {"precise": 3, "non-precise": 3}
+    assert {mode: len(charts) for mode, charts in call["charts_by_mode"].items()} == {"precise-60": 3, "non-precise": 3}
     assert built == ["pass"] and len(charts.list_official_songs()) == 3
 
 
@@ -669,7 +669,7 @@ def test_a_data_refresh_prebuilds_a_configured_library(data_root, monkeypatch):
     rebuild._build_frontier_caches()
 
     (call,) = seen
-    assert call["charts_by_mode"] == {"precise": (str(lib_chart),), "non-precise": (str(lib_chart),)}
+    assert call["charts_by_mode"] == {"precise-60": (str(lib_chart),), "non-precise": (str(lib_chart),)}
 
 
 def _lookup_handler(monkeypatch, body: dict, path: str = "/reverse") -> tuple[service.RoBeatsMetaServiceHandler, list]:
@@ -822,8 +822,8 @@ def test_a_rebuild_resolves_every_described_chart_built_or_not(data_root, monkey
 
     assert started["total"] == 4
     assert sorted((r["targetSongId"], r["timingMode"]) for r in solved) == [
-        ("Bad (Hard) by Artist", "non-precise"), ("Bad (Hard) by Artist", "precise"),
-        ("Built by Artist", "non-precise"), ("Built by Artist", "precise"),
+        ("Bad (Hard) by Artist", "non-precise"), ("Bad (Hard) by Artist", "precise-60"),
+        ("Built by Artist", "non-precise"), ("Built by Artist", "precise-60"),
     ]
     # The missing-chart pass names its jobs alike, so a rebuild and that pass over one chart join one solve.
     assert all(

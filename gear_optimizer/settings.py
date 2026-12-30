@@ -29,6 +29,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+FRAME_RATES = {f"precise-{fps}": fps for fps in (60, 144, 240, 360)}
+DEFAULT_PRECISE = "precise-60"
+PRECISE = "precise"  # original theoretical model
+
 ENGINE_ROOT = Path(__file__).resolve().parents[1]
 DIFFICULTIES = ("Easy", "Normal", "Hard")
 
@@ -132,6 +136,7 @@ class RunSettings:
     target_primary: str = "All"
     target_secondary: str = "All"
     loop_forever: bool = False
+    precise_mode: str = DEFAULT_PRECISE
     # [IterationEngine]
     song_repeats: int = 1
     song_queue_limit: int = 0  # the first N solve runs of the queue (0: all)
@@ -144,6 +149,7 @@ class RunSettings:
 # (section, key as configparser lowercases it) -> (RunSettings field, value type)
 _CONFIG_KEYS: dict[tuple[str, str], tuple[str, type]] = {
     ("CalculateSong", "song_name"): ("song_name", str),
+    ("CalculateSong", "precisemode"): ("precise_mode", str),
     ("CalculateSong", "difficulty"): ("difficulty", str),
     ("CalculateSong", "targetprimary"): ("target_primary", str),
     ("CalculateSong", "targetsecondary"): ("target_secondary", str),
@@ -190,6 +196,8 @@ def read_run_settings(path: Path | None = None) -> RunSettings:
                 continue  # an empty text value means the default (e.g. `Difficulty =` is All)
             values[name] = _parse_value(raw, kind, where=f"{config_file}: [{section}] {key}")
     settings = RunSettings(**values)
+    if settings.precise_mode not in (PRECISE, *FRAME_RATES):
+        raise ValueError(f"{config_file}: invalid PreciseMode {settings.precise_mode!r}")
     if settings.song_repeats < 1 or min(settings.song_queue_limit, settings.workers, settings.gpu_leases) < 0:
         raise ValueError(f"{config_file}: SongRepeats must be >= 1, SongQueueLimit, Workers and GpuLeases >= 0")
     return settings

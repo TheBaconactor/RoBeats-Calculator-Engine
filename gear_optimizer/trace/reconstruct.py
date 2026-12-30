@@ -133,7 +133,8 @@ def _centered_hit_window_for_exit(
 
 
 def _stored_section(
-    table: _SectionTable, index: int, context: SectionContext, witness_tpl: SongWitnessTemplate | None = None
+    table: _SectionTable, index: int, context: SectionContext, witness_tpl: SongWitnessTemplate | None = None,
+    margin_seconds: float = 0.0,
 ) -> dict[str, Any]:
     """An accepted option as a stored trace section: with its centered activation witness and exact schedule."""
     k, next_state, activation_idx, late_great, run_start, run_count, early_great_start, early_great_end, target_end, \
@@ -146,6 +147,8 @@ def _stored_section(
         n, activation_idx, legal_lo, legal_hi, real_fever_time, target_end, context.perfect_floor_timestamps,
         context.exit_ceiling_timestamps if early_exit else None,
     )
+    # Search reserves the worst update delay. Replay and persisted cutoffs use the full duration.
+    real_fever_time += margin_seconds
     run_end = min(n, run_start + run_count)
     preactivation_event_count = activation_idx - section_start
     preactivation_great_count = max(0, min(activation_idx, run_end) - max(section_start, run_start))
@@ -240,7 +243,7 @@ def reconstruct_force_greats_response_trace(
     n = len(inputs.timestamps)
     if n <= 0 or target_surface == _EMPTY_SURFACE:
         return ()
-    raw_fever_fill, real_fever_time = float(raw_fever_fill), float(real_fever_time)
+    raw_fever_fill, real_fever_time = float(raw_fever_fill), float(real_fever_time) - inputs.margin_seconds
     use_forced_great_timing = bool(inputs.use_forced_great_timing)
     # The ordered edge list and validated song witness template are independent of the target surface, so the up-to-51
     # surfaces of one song reuse them.
@@ -263,6 +266,8 @@ def reconstruct_force_greats_response_trace(
             great_floor_timestamps=great_floor_0,
             great_candidate_timestamps=great_0,
             lanes=lane_0,
+            note_types=inputs.note_types,
+            margin_ms=inputs.margin_seconds * 1000.0,
         )
         no_early_exit = np.full_like(exit_0, -np.inf)
         shared_tables.song_prep = (prep_arrays, parsed_arrays, min_fill, witness_tpl, no_early_exit)
@@ -308,7 +313,7 @@ def reconstruct_force_greats_response_trace(
                     continue
             try:
                 # The centered witness is computed only here, for sections accepted into the final trace.
-                return (_stored_section(table, index, context, witness_tpl), *tail)
+                return (_stored_section(table, index, context, witness_tpl, inputs.margin_seconds), *tail)
             except UnplayableTrace as exc:  # no hit plays this section: the next option may price the same surface
                 unplayable.append(exc)
         memo.add(key)

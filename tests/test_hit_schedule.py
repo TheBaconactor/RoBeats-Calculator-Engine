@@ -66,6 +66,55 @@ def test_a_pair_just_a_fastest_frame_apart_has_a_plan():
     assert _press(graph[4]) > _press(graph[3])
 
 
+@pytest.mark.parametrize("fps", [60, 144, 240, 360])
+def test_frame_safe_rejects_the_subframe_chord_and_preserves_a_playable_one(fps):
+    mode = f"precise-{fps}"
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _plan(*_late_activation_chord(1110, 9165), timing_mode=mode)
+
+    times, lanes, trace = _late_activation_chord(1110, 9110)
+    plan = _plan(times, lanes, trace, timing_mode=mode)
+    # Poll on the next update, across ten thousand possible phases of the same clock.
+    step = 1000.0 / fps
+    phase = np.arange(10000)[:, None] * step / 10000
+    presses = np.array([_press(note) for note in plan])
+    frames = np.ceil((presses - phase) / step)
+    judged = phase + frames * step
+    delta = judged - times
+    assert np.all(frames[:, 3] < frames[:, 4])
+    assert np.all((40 < delta[:, 2:4]) & (delta[:, 2:4] <= 190))
+    perfect = delta[:, [0, 1, 4, 5, 6, 7, 8]]
+    assert np.all((-20 < perfect) & (perfect <= 40))
+    elapsed = np.floor(judged) - np.floor(judged[:, 2:3])
+    assert np.all(elapsed[:, 6] < 8000)
+    assert np.all(elapsed[:, 7] > 8000)
+
+
+def test_frame_safe_caps_a_widened_perfect_release_at_removal():
+    from gear_optimizer.trace.hit_schedule import build_schedule_inputs, schedule_hits
+    from gear_optimizer.trace.note_graph import _tap_and_tail_bands
+
+    chart = np.array([1000., 2000.])
+    off = np.zeros(2, dtype=bool)
+    bands = _tap_and_tail_bands(160)
+    assert bands[1, 0, 1] > 200
+    inputs = build_schedule_inputs(
+        (chart, np.array([False, True]), np.array([1, 1]), off, np.array([True, False]), off),
+        np.arange(2), bands, np.array([0]), True,
+    )
+    # Even the earliest possible activation forces the exit release past its removal.
+    stopped, _ = schedule_hits(inputs, np.array([[0., 2., 1280.]]), np.array([False]), FRAME_MARGIN_MS)
+    assert stopped == 1
+
+
+def test_frame_safe_uses_the_requested_rate():
+    chart = _late_activation_chord(1110, 9150)
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _plan(*chart, timing_mode="precise-60")
+    plan = _plan(*chart, timing_mode="precise-240")
+    assert _press(plan[4]) - _press(plan[3]) >= 1000 / 240
+
+
 def test_one_tight_place_costs_only_its_own_inputs():
     # Notes 2 and 3 share lane 3 far from the tight chord: they are 20 ms apart and keep a frame margin.
     times, lanes, trace = _late_activation_chord(1110, 9150)

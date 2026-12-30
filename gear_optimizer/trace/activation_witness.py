@@ -13,7 +13,7 @@ import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.core.time_quantize import quantize_to_int_ms
-from gear_optimizer.domain.timing_envelope import HELD_TAIL_WINDOW_SCALE, judgment_bounds
+from gear_optimizer.domain.timing_envelope import HELD_TAIL_TYPE, HELD_TAIL_WINDOW_SCALE, judgment_bounds, precise_envelopes
 
 # The combo ramp: these first notes keep chart order, because their combo position is score-bearing.
 _HEAD_NOTES = 100
@@ -68,6 +68,8 @@ def song_witness_template(
     great_floor_timestamps: Sequence[float] | np.ndarray,
     great_candidate_timestamps: Sequence[float] | np.ndarray,
     lanes: Sequence[int] | np.ndarray | None = None,
+    note_types: np.ndarray | None = None,
+    margin_ms: float = 0.0,
 ) -> SongWitnessTemplate:
     """Validate a song's hit-window envelopes once and precompute its per-note intervals and lane tables."""
     chart = np.asarray(timestamps, dtype=np.float32).reshape(-1)
@@ -106,27 +108,37 @@ def song_witness_template(
     chart_ms = np.asarray(quantize_to_int_ms(chart), dtype=np.int64)
     perfect_upper_ms = np.rint(np.asarray(perfect_high, dtype=np.float64) * 1000.0).astype(np.int64) - chart_ms
     tap, tail = judgment_bounds(1), judgment_bounds(HELD_TAIL_WINDOW_SCALE)
-    if not np.isin(perfect_upper_ms, (tap.perfect.latest, tail.perfect.latest)).all():
-        raise ValueError("Perfect candidate envelope must use Precise's exact latest Perfect offsets")
-    is_tail = perfect_upper_ms == tail.perfect.latest
+    if margin_ms:
+        if note_types is None or lanes is None:
+            raise ValueError("frame-safe reconstruction requires note types and lanes")
+        expected = precise_envelopes(chart, note_types, margin_ms=margin_ms, lanes=np.asarray(lanes))
+        if not all(np.array_equal(a, b) for a, b in zip(
+            (perfect_high, perfect_floor, great_floor, great_high), expected[:4], strict=True
+        )):
+            raise ValueError("frame-safe hit envelopes disagree with the chart")
+        is_tail = np.asarray(note_types) == HELD_TAIL_TYPE
+    else:
+        if not np.isin(perfect_upper_ms, (tap.perfect.latest, tail.perfect.latest)).all():
+            raise ValueError("Perfect candidate envelope must use Precise's exact latest Perfect offsets")
+        is_tail = perfect_upper_ms == tail.perfect.latest
 
     def offsets_ms(tap_ms: int, tail_ms: int) -> np.ndarray:
         return chart_ms + np.where(is_tail, tail_ms, tap_ms).astype(np.int64)
 
     perfect_low_ms = offsets_ms(tap.perfect.earliest, tail.perfect.earliest)
     great_early_low_ms = offsets_ms(tap.early_great.earliest, tail.early_great.earliest)
-    great_early_high_ms = offsets_ms(tap.early_great.latest, tail.early_great.latest)
+    great_early_high_ms = offsets_ms(tap.early_great.latest, tail.early_great.latest) - int(np.ceil(margin_ms))
     great_late_low_ms = offsets_ms(tap.late_great.earliest, tail.late_great.earliest)
-    expected_great_high_ms = offsets_ms(tap.late_great.latest, tail.late_great.latest)
+    expected_great_high_ms = offsets_ms(tap.late_great.latest, tail.late_great.latest) - int(np.ceil(margin_ms))
     actual_great_high_ms = np.rint(np.asarray(great_high, dtype=np.float64) * 1000.0).astype(np.int64)
     if not bool(np.array_equal(actual_great_high_ms, expected_great_high_ms)):
         raise ValueError("Great candidate envelope must use the mode's exact latest late-Great offsets")
 
     raw_perfect_low = perfect_low_ms.astype(np.float32) * np.float32(0.001)
     raw_great_low = great_early_low_ms.astype(np.float32) * np.float32(0.001)
-    if not bool(np.array_equal(perfect_floor, np.maximum.accumulate(raw_perfect_low.copy()))):
+    if not margin_ms and not bool(np.array_equal(perfect_floor, np.maximum.accumulate(raw_perfect_low.copy()))):
         raise ValueError("Perfect floor must be the exact prefix-max raw Perfect-lower envelope")
-    if not bool(np.array_equal(great_floor, np.maximum.accumulate(raw_great_low.copy()))):
+    if not margin_ms and not bool(np.array_equal(great_floor, np.maximum.accumulate(raw_great_low.copy()))):
         raise ValueError("Great floor must be the exact prefix-max raw Great-lower envelope")
 
     great_early_high = great_early_high_ms.astype(np.float32) * np.float32(0.001)

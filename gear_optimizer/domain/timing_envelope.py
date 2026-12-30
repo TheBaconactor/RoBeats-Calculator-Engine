@@ -19,7 +19,7 @@ from typing import NamedTuple
 import numpy as np
 from cachetools import LRUCache
 
-from ..core.timing_modes import TIMING_MODES
+from ..core.timing_modes import DEFAULT_PRECISE, TIMING_MODES, frame_margin_ms
 from ..chart import Chart
 from ..core.array_signature import array_sig16
 from ..core.time_quantize import quantize_to_int_ms
@@ -33,7 +33,7 @@ NOTE_REMOVE_LATE_CAP_MS = 200
 GREAT_LOWER_EXTRA_MS, GREAT_UPPER_EXTRA_MS = -75, 150
 OKAY_LOWER_EXTRA_MS, OKAY_UPPER_EXTRA_MS = -140, 240
 HELD_TAIL_TYPE, HELD_TAIL_WINDOW_SCALE = 3, 2
-FRAME_MARGIN_MS = 1000.0 / 60.0 + 1.0
+FRAME_MARGIN_MS = frame_margin_ms(DEFAULT_PRECISE)
 
 
 class Band(NamedTuple):
@@ -111,11 +111,14 @@ def _envelope_sec(timestamps: np.ndarray, offset_ms: np.ndarray, *, prefix_max: 
 
 
 def precise_envelopes(
-    timestamps: np.ndarray, note_types: np.ndarray
+    timestamps: np.ndarray, note_types: np.ndarray, *, margin_ms: float = 0.0, lanes: np.ndarray | None = None
 ) -> Envelopes:
     """The six hit envelopes of a chart in a windowed mode (timestamps in float32 seconds, chart order)."""
     ts = np.asarray(timestamps, dtype=np.float32)
-    perfect_low, perfect_high, great_low, great_high, _ = judgment_windows_ms(note_types)
+    perfect_low, perfect_high, great_low, great_high, late_low = judgment_windows_ms(note_types)
+    if margin_ms:
+        perfect_high = perfect_high - math.ceil(margin_ms)
+        great_high = great_high - math.ceil(margin_ms)
     # The judge compares the decoded hit with the float32 chart time in float64, so the integer-ms edge encoded as
     # float32 seconds can round one step past Perfect (#161): cap each latest Perfect hit at the latest float32 still
     # inside its hard edge.
@@ -128,13 +131,43 @@ def precise_envelopes(
     great_floor = _envelope_sec(ts, great_low, prefix_max=True)
     great_candidates = _envelope_sec(ts, great_high)
     late_great_floor = perfect_candidates + np.float32(0.001)
+    if margin_ms:
+        if lanes is None:
+            raise ValueError("frame-safe timing requires lanes")
+        # A release can share its head's frame. A subsequent press needs its own update.
+        last = {}
+        gap = margin_ms / 1000.0
+        for i, lane in enumerate(lanes):
+            if i:
+                perfect_floor[i] = max(perfect_floor[i], perfect_floor[i - 1])
+                great_floor[i] = max(great_floor[i], great_floor[i - 1])
+            if lane in last and note_types[i] != HELD_TAIL_TYPE:
+                j = last[lane]
+                perfect_floor[i] = max(perfect_floor[i], float(perfect_floor[j]) + gap)
+                great_floor[i] = max(great_floor[i], float(great_floor[j]) + gap)
+            last[lane] = i
+        last.clear()
+        for i in range(len(ts) - 1, -1, -1):
+            lane = lanes[i]
+            if i + 1 < len(ts):
+                perfect_candidates[i] = min(perfect_candidates[i], perfect_candidates[i + 1])
+            if lane in last and note_types[last[lane]] != HELD_TAIL_TYPE:
+                perfect_candidates[i] = min(perfect_candidates[i], float(perfect_candidates[last[lane]]) - gap)
+            last[lane] = i
+        if np.any(perfect_floor > perfect_candidates):
+            raise ValueError("frame-safe lane spacing leaves no all-Perfect schedule at base Perfect Time")
+        late_great_floor = _envelope_sec(ts, late_low)
+    exit_ceiling = np.ascontiguousarray(np.minimum.accumulate(perfect_candidates[::-1])[::-1])
+    if margin_ms:
+        # Search uses duration - margin. The first outside hit needs duration + margin.
+        exit_ceiling -= 2.0 * margin_ms / 1000.0
     return Envelopes(
         perfect_candidates=perfect_candidates,
         perfect_floor=perfect_floor,
         great_floor=great_floor,
         great_candidates=great_candidates,
         late_great_floor=late_great_floor,
-        exit_ceiling=np.ascontiguousarray(np.minimum.accumulate(perfect_candidates[::-1])[::-1]),
+        exit_ceiling=exit_ceiling,
     )
 
 
@@ -316,7 +349,7 @@ def time_song(chart: Chart, mode: str, baseline_offset: np.ndarray | None = None
             mode=mode,
             baseline_hash="",
             hit_timestamps=chart_ts,
-            **precise_envelopes(chart_ts, chart.note_types)._asdict(),
+            **precise_envelopes(chart_ts, chart.note_types, margin_ms=frame_margin_ms(mode), lanes=chart.lanes)._asdict(),
         )
     with _TIMED_SONG_CACHE_LOCK:
         _TIMED_SONG_CACHE[cache_key] = song

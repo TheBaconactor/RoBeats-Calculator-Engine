@@ -9,7 +9,8 @@ what is left is a system of difference constraints over them, in input order:
     different judgments score in another order through the combo ramp or at an activation or a wasted note;
   * a window's last fever input stays a frame margin inside its activation + duration and its wasted note one outside.
 
-A Great is late unless the inputs after it leave it no late hit and its early band is open. Every margin starts at
+A Great is late unless the inputs after it leave it no late hit and its early band is open. Frame-safe modes reserve their full margin or reject the plan.
+In the other modes each margin starts at
 FRAME_MARGIN_MS, where the plan holds at every frame timing of any rate >= 60 fps. Where the constraints leave less, the
 margins along that path share what there is, so one tight place costs only its own inputs. Each activation with an offset
 then sits in the middle of its free range, and every other hit as near its chart time as the constraints allow. A plan
@@ -26,7 +27,7 @@ import numpy as np
 
 from gear_optimizer.core.jit_setup import jit
 from gear_optimizer.score import HEAD_NOTES
-from gear_optimizer.domain.timing_envelope import FRAME_MARGIN_MS
+from gear_optimizer.domain.timing_envelope import FRAME_MARGIN_MS, NOTE_REMOVE_LATE_CAP_MS
 
 # The fastest rate the site offers.
 _FASTEST_FRAME_MS = 1000.0 / 360.0
@@ -618,11 +619,29 @@ def _hits(links, inputs, low_ms, margin, ceiling_ms, sections, middle):
 
 
 @jit(nopython=True, cache=True, nogil=True)
-def schedule_hits(inputs, sections, middle):
-    """Returns (the first input with no frame of its own at the fastest rate or -1, the hits). `middle`: per fever section,
+def schedule_hits(inputs, sections, middle, required_margin_ms=0.0):
+    """Returns the first infeasible input or -1, and the hits. `middle`: per fever section,
     whether its activation sits in the middle of its free range."""
     n = inputs.chart_ms.shape[0]
     links = _links_of(inputs, sections)
+    if required_margin_ms > 0.0:
+        low, high = _pick_bands(links, inputs, required_margin_ms)
+        # Perfect Time gear can extend a hold release judgment beyond the removal sweep.
+        ceiling = np.minimum(high, inputs.chart_ms + NOTE_REMOVE_LATE_CAP_MS) - required_margin_ms
+        margin = np.full(len(links.before), required_margin_ms)
+        earliest = np.empty(n, np.float64)
+        stopped = _earliest(links, margin, low, ceiling, earliest, np.empty(n, np.int64))
+        if stopped >= 0:
+            return stopped, earliest
+        hits = _hits(links, inputs, low, margin, ceiling, sections, middle)
+        # Check the actual witness, including backward links from the last fever hit to activation.
+        for k in range(n):
+            if hits[k] < low[k] - _SLACK_MS or hits[k] > ceiling[k] + _SLACK_MS or (k and hits[k] < hits[k - 1] - _SLACK_MS):
+                return k, hits
+        for i in range(len(margin)):
+            if hits[links.after[i]] + _SLACK_MS < hits[links.before[i]] + links.fixed[i] + margin[i]:
+                return links.after[i], hits
+        return -1, hits
     # The game counts a window in whole ms between floored frame times, so a wasted note needs a whole ms past it.
     whole_ms = np.ceil(links.fixed) - links.fixed + _STRICT_MS
     margin = np.where(links.fixed == 0.0, _FASTEST_FRAME_MS, np.where(links.fixed > 0.0, whole_ms, 0.0))

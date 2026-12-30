@@ -288,7 +288,7 @@ def build_team_buff_tier_db_batches(
             (
                 tier,
                 _tier_fixed_stats(song_stats, tier, base_color, target_color),
-                song.mode == "precise" and tier == OPTIMIZER_BASELINE_TEAM_BUFF and base_color == target_color,
+                song.mode != "non-precise" and tier == OPTIMIZER_BASELINE_TEAM_BUFF and base_color == target_color,
             )
             for tier in normalize_team_buff_sequence(tiers, default=DEFAULT_TEAM_BUFF_REPLAY_TIERS)
         ]

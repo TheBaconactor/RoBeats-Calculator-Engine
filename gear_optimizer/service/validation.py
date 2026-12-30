@@ -12,7 +12,7 @@ from typing import Any
 import msgspec
 from gear_optimizer.gamedata import GEAR_SLOTS
 
-from gear_optimizer.core.timing_modes import TIMING_MODES
+from gear_optimizer.core.timing_modes import DEFAULT_PRECISE, TIMING_MODES
 from gear_optimizer.data.game_export import CUSTOM_GEAR_STATS, CUSTOM_MINI_STATS, load_catalog
 from gear_optimizer.settings import paths
 
@@ -163,7 +163,7 @@ def parse_request(request: dict[str, Any]) -> SolveRequest:
         chart_text, song_name = read_official_chart_text(song_id), song_id
     else:
         raise RequestError("request must include targetSongId or chartText")
-    timing_mode = str(request.get("timingMode") or "non-precise").strip().lower()
+    timing_mode = str(request.get("timingMode") or DEFAULT_PRECISE).strip().lower()
     if timing_mode not in TIMING_MODES:
         raise RequestError(f"unknown timingMode {request.get('timingMode')!r}")
     pool = _custom_pool(request)

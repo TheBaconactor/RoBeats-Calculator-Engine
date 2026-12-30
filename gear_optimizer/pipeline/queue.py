@@ -15,21 +15,21 @@ from pathlib import Path
 
 from gear_optimizer import settings
 from gear_optimizer.chart import Chart, parse_chart, read_header
-from gear_optimizer.core.timing_modes import NON_PRECISE, PRECISE
+from gear_optimizer.core.timing_modes import NON_PRECISE, TIMING_MODES
 from gear_optimizer.domain.jobs import SharedRunContext, SongTask
 from gear_optimizer.settings import DIFFICULTIES, RunSettings
 from gear_optimizer.store import db, schema
 
 logger = logging.getLogger(__name__)
 
-_SOLVE_ORDER = (PRECISE, NON_PRECISE)
+_SOLVE_ORDER = tuple(mode for mode in TIMING_MODES if mode != NON_PRECISE) + (NON_PRECISE,)
 
 
 def build_queue(run: RunSettings, context: SharedRunContext) -> list[SongTask]:
     """The run's solves in queue order, each SongRepeats run a task."""
     charts = [chart for difficulty in _difficulties(run) for chart in _charts(difficulty, run)]
     last_solved = _last_solved(charts)
-    solves = [(chart, mode) for chart in charts for mode in _modes(chart)]
+    solves = [(chart, mode) for chart in charts for mode in _modes(chart, run)]
     solves.sort(key=lambda solve: _queue_key(solve, last_solved))
     tasks = _tasks(solves, run, context)
     if run.song_queue_limit:
@@ -43,7 +43,7 @@ def build_queue(run: RunSettings, context: SharedRunContext) -> list[SongTask]:
 def chart_tasks(path: Path, run: RunSettings, context: SharedRunContext) -> list[SongTask]:
     """One chart's solves, for a caller that picks the chart itself (the service)."""
     chart = _Chart(path, "Hard", read_header(path))
-    return _tasks([(chart, mode) for mode in _modes(chart)], run, context)
+    return _tasks([(chart, mode) for mode in _modes(chart, run)], run, context)
 
 
 def chart_tasks_from_text(
@@ -52,7 +52,7 @@ def chart_tasks_from_text(
     """One in-memory chart's solves without touching disk (the service worker's hot path)."""
     parsed = parse_chart(chart_text, source=source)
     chart = _Chart(source, "Hard", parsed.header, parsed=parsed)
-    return _tasks([(chart, mode) for mode in _modes(chart)], run, context)
+    return _tasks([(chart, mode) for mode in _modes(chart, run)], run, context)
 
 
 class _Chart:
@@ -92,10 +92,10 @@ def _charts(difficulty: str, run: RunSettings) -> list[_Chart]:
     return out
 
 
-def _modes(chart: _Chart) -> tuple[str, ...]:
+def _modes(chart: _Chart, run: RunSettings) -> tuple[str, ...]:
     """The timing modes a chart is solved in: its Timing Mode header's (a custom solve's), else both."""
     mode = chart.header.get("Timing Mode", "").strip().lower()
-    return (mode,) if mode else _SOLVE_ORDER
+    return (mode,) if mode else (run.precise_mode, NON_PRECISE)
 
 
 def _last_solved(charts: list[_Chart]) -> dict[tuple[str, str], float]:

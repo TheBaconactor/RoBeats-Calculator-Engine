@@ -11,8 +11,8 @@ Two plans per loadout, rebuilt from the persisted frontier trace, so nothing per
 base_note_graph draws a fever mask with every hit on its chart time, for a Base row that has no trace.
 
 The trace decides each note's judgment and the order that matters; hit_schedule times the inputs, at the hit windows of
-the build's Perfect Time (the frontier behind them used the base ones). The timing mode decides how far: on "precise" every
-hit may move, on "non-precise" Perfects stay on time. A plan no frame timing plays raises UnplayableTrace.
+the build's Perfect Time (the frontier behind them used the base ones). The timing mode decides how far: Precise may move every hit,
+frame-safe modes require full clearance, and Non-Precise keeps Perfects on time. Infeasible plans raise UnplayableTrace.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from typing import Any, Mapping, NamedTuple, Sequence
 
 import numpy as np
 
+from gear_optimizer.core.timing_modes import frame_margin_ms
 from gear_optimizer.trace.hit_schedule import (
     build_schedule_inputs,
     early_greats_kernel,
@@ -129,6 +130,7 @@ class NotePlan:
     lanes: np.ndarray | None = None
     _tap_tail_bands: np.ndarray | None = None
     precise: bool = False
+    required_margin_ms: float = 0.0
 
     @property
     def band_ms(self) -> np.ndarray | None:
@@ -213,6 +215,7 @@ def _new_plan(
         lanes=lane_ids,
         _tap_tail_bands=_tap_and_tail_bands(perfect_time),
         precise=timing_mode != "non-precise",
+        required_margin_ms=frame_margin_ms(timing_mode),
     )
 
 
@@ -269,8 +272,13 @@ def _schedule_hits(plan: NotePlan, order: np.ndarray, sections: Sequence[_Sectio
             dtype=np.float64,
         ).reshape(-1, 3),
         np.array([plan.precise and (sec.judgment == "late_great" or sec.hit_offset_ms != 0.0) for sec in sections], dtype=bool),
+        plan.required_margin_ms,
     )
     if stopped >= 0:
+        if plan.required_margin_ms:
+            raise UnplayableTrace(
+                f"note_graph: note {order[stopped]} cannot keep {plan.required_margin_ms:.3f} ms of frame clearance"
+            )
         raise UnplayableTrace(f"note_graph: note {order[stopped]}'s input has no frame of its own at any rate")
     plan.delta[order] = hits - inputs.chart_ms
     if plan.precise:

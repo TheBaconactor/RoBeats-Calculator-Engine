@@ -73,6 +73,14 @@ _EXACT_COMPATIBLE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
         "fg-response-frontier-visible-first-v32+logic-14c56cb38e4e",
         "fg-response-frontier-visible-first-v32+logic-d4d4a2f1c587",
     ),
+    # Frame-safe modes have distinct keys. Both existing modes matched df233e87 across the catalog
+    # for timing inputs and on the 16 gate charts for persisted arrays (five FT/FF cells per chart).
+    "fg-response-frontier-visible-first-v32+logic-a4da06e4bb30": (
+        "fg-response-frontier-visible-first-v32+logic-61e2981955fe",
+        "fg-response-frontier-visible-first-v32+logic-f50e6226ab41",
+        "fg-response-frontier-visible-first-v32+logic-14c56cb38e4e",
+        "fg-response-frontier-visible-first-v32+logic-d4d4a2f1c587",
+    ),
 }
 
 

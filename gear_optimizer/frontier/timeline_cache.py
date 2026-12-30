@@ -99,6 +99,14 @@ _EXACT_COMPATIBLE_TIMELINE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
         "exact-frontier-v12+logic-ee8cdeed4425",
         "exact-frontier-v12+logic-82c968dfb744",
     ),
+    # Frame-safe modes have distinct keys. Both existing modes matched df233e87 across the catalog
+    # for timing inputs and on the 16 gate charts for persisted arrays (full timeline grids).
+    "exact-frontier-v12+logic-292266bfca3a": (
+        "exact-frontier-v12+logic-8669648e50cd",
+        "exact-frontier-v12+logic-ef490b1cc68f",
+        "exact-frontier-v12+logic-ee8cdeed4425",
+        "exact-frontier-v12+logic-82c968dfb744",
+    ),
 }
 
 
@@ -253,7 +261,7 @@ def build_timeline_payload(song: TimedSong, curves: StatCurves) -> TimelineFront
         perfect_floor_timestamps=song.perfect_floor,
         exit_ceiling_timestamps=song.exit_ceiling,
         lanes=chart.lanes,
-        fever_times=fever_durations,
+        fever_times=fever_durations - song.fg_inputs.margin_seconds,
         fever_fills=fill_thresholds,
     )
 

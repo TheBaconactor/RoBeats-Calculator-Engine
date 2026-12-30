@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from gear_optimizer.core.macos_background import make_process_background_only
-from gear_optimizer.core.timing_modes import PRECISE, TIMING_MODES
+from gear_optimizer.core.timing_modes import DEFAULT_PRECISE, CATALOG_MODES
 from gear_optimizer.data.game_export import game_song_names
 from gear_optimizer.settings import paths
 from gear_optimizer.store import schema
@@ -44,10 +44,10 @@ def unbuilt_catalog_songs() -> list[tuple[str, str]]:
     """(song, timing mode) of each official chart the game export describes that evolution.db has no build for."""
     candidates = _described_charts()
     if not paths().database.exists():
-        return sorted((song, mode) for song in candidates for mode in TIMING_MODES)
+        return sorted((song, mode) for song in candidates for mode in CATALOG_MODES)
     conn = schema.connect(paths().database)
     try:
-        return sorted((song, mode) for mode in TIMING_MODES for song in candidates - present_songs(conn, mode, candidates))
+        return sorted((song, mode) for mode in CATALOG_MODES for song in candidates - present_songs(conn, mode, candidates))
     finally:
         conn.close()
 
@@ -79,7 +79,7 @@ def build_missing_catalog_songs() -> None:
     if not missing:
         # One official chart solved for nothing: no job waits for a cold worker (12 s, a minute under load).
         song = min(_official_charts().paths_by_song_id)
-        warmup = parse_request({"jobId": "warmup", "targetSongId": song, "timingMode": PRECISE})
+        warmup = parse_request({"jobId": "warmup", "targetSongId": song, "timingMode": DEFAULT_PRECISE})
         with contextlib.suppress(ServiceNotReady):
             _run_solve(replace(warmup, promotes=False))
             print(f"[robeatsmeta-service] solver warm ({song})", flush=True)
@@ -112,7 +112,7 @@ def start_catalog_rebuild() -> dict[str, Any]:
     """Start a rebuild unless one runs; either way, the rebuild's status."""
     with runtime().rebuild_lock:
         if not runtime().rebuild["running"]:
-            entries = sorted((song, mode) for song in _described_charts() for mode in TIMING_MODES)
+            entries = sorted((song, mode) for song in _described_charts() for mode in CATALOG_MODES)
             runtime().rebuild.update(running=True, total=len(entries), built=0, failed=0, startedAt=time.time(),
                             finishedAt=None, stopped=False)
             threading.Thread(target=_rebuild_catalog, args=(entries,), name="catalog-rebuild", daemon=True).start()
@@ -127,7 +127,7 @@ def _build_frontier_caches() -> None:
     charts = tuple(
         str(chart) for _difficulty, folder in _official_song_directories() for chart in sorted(folder.glob("*.txt"))
     )
-    run_startup_cpu_work(charts_by_mode={mode: charts for mode in TIMING_MODES}, curves=stat_curves(),
+    run_startup_cpu_work(charts_by_mode={mode: charts for mode in CATALOG_MODES}, curves=stat_curves(),
                          authorize_destructive_rotation=True)
 
 

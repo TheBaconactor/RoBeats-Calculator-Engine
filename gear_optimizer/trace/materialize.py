@@ -52,6 +52,7 @@ def materialize_force_payload_from_response_frontier(
     # denominator), so loadouts with different Perfect Time share one raw trace while each distinct replay geometry
     # runs its own physical validation once before entering `traces`.
     raw_key = (
+        song.mode,
         result.non_fever_base,
         tuple(surface),
         result.raw_fever_fill,

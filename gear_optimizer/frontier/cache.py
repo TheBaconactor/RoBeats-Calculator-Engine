@@ -55,6 +55,7 @@ _FRONTIER = Path(__file__).resolve().parent
 FRONTIER_PRODUCER_SOURCES = (
     _FRONTIER.parent / "rules.py",
     _FRONTIER.parent / "core" / "time_quantize.py",
+    _FRONTIER.parent / "core" / "timing_modes.py",
     _FRONTIER.parent / "domain" / "timing_envelope.py",
     _FRONTIER / "fill_crossing.py",
     _FRONTIER.parent / "domain" / "frontier_types.py",

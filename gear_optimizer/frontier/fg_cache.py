@@ -148,8 +148,9 @@ def _build_response_frontier_cache_payload(
     region-core-table admission and reduction, and every song-invariant input is built exactly once per song."""
     _assert_head_dominance_box_covers(curves)
     song_inputs, raw_fill_by_ff, non_fever_base_by_ff, real_time_by_ft = response_axes(song, curves)
+    search_times = real_time_by_ft - song_inputs.margin_seconds
     geometry_of = {
-        (ft_stat, ff_stat): (float(raw_fill_by_ff[ff_stat]), int(non_fever_base_by_ff[ff_stat]), float(real_time_by_ft[ft_stat]))
+        (ft_stat, ff_stat): (float(raw_fill_by_ff[ff_stat]), int(non_fever_base_by_ff[ff_stat]), float(search_times[ft_stat]))
         for ft_stat, ff_stat in stat_keys.tolist()
     }
     geometries = tuple(dict.fromkeys(geometry_of.values()))
