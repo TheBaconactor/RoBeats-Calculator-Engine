@@ -13,9 +13,10 @@ def test_a_service_request_keeps_each_supported_mode():
     def mode_of(value):
         return robeatsmeta_service.parse_request({"chartText": "Song Data\n", "timingMode": value}).timing_mode
 
-    assert mode_of(None) == "precise-60"
+    assert mode_of(None) == "precise"
     for fps in (60, 144, 240, 360):
-        assert mode_of(f"precise-{fps}") == f"precise-{fps}"
+        with pytest.raises(robeatsmeta_service.RequestError):
+            mode_of(f"precise-{fps}")
     assert mode_of("precise") == "precise"
     assert mode_of("non-precise") == "non-precise"
     for mode in ("bogus", "perfect_window", "zero_ms", "frame_robust"):

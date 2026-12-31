@@ -65,7 +65,7 @@ def test_section_prefix_witness_matches_chart_prefix_witness_across_modes_and_bo
 
     rng = np.random.default_rng(77)
     found = 0
-    for trial in range(1200):
+    for trial in range(3000):  # Include infeasible bursts and retain at least 150 playable witnesses.
         n = int(rng.integers(2, 145))
         ts = (np.cumsum(rng.choice([0, 0, 5, 15, 45, 120], size=n)) * 0.001 + 1.0).astype(np.float32)
         lanes = rng.integers(1, 5, size=n, dtype=np.int32)
@@ -79,6 +79,25 @@ def test_section_prefix_witness_matches_chart_prefix_witness_across_modes_and_bo
             float(ts[-1]),
             int((ntypes != 1).sum()),
         )
+        # Keep dense chord coverage. Reject infeasible single-lane bursts independently.
+        if mode == "precise":
+            last = {}
+            earliest = -np.inf
+            possible = True
+            for t, lane, kind in zip(np.rint(ts * 1000), lanes, ntypes, strict=True):
+                tail = kind == HELD_TAIL_TYPE
+                earliest = max(earliest, float(t) - (39 if tail else 19))
+                if not tail and lane in last:
+                    earliest = max(earliest, last[lane] + 1000 / 60 + 1)
+                last[lane] = earliest
+                if earliest > float(t) + (62 if tail else 22) + 0.001:
+                    possible = False
+                    break
+            if not possible:
+                import pytest
+                with pytest.raises(ValueError, match="lane spacing"):
+                    time_song(chart, mode)
+                continue
         fg_in = time_song(chart, mode).fg_inputs
         ts_0, perfect_0, great_0, floor_0, great_floor_0, _, _, lane_0 = song_arrays(
             fg_in.timestamps,
@@ -99,7 +118,7 @@ def test_section_prefix_witness_matches_chart_prefix_witness_across_modes_and_bo
             perfect_candidate_timestamps=perfect_0,
             great_floor_timestamps=great_floor_0,
             great_candidate_timestamps=great_0,
-            lanes=lane_0,
+            lanes=lane_0, note_types=ntypes, margin_ms=fg_in.margin_seconds * 1000,
         )
         start = int(rng.integers(0, m))
         a = int(rng.integers(start, m))
@@ -120,14 +139,27 @@ def test_section_prefix_witness_matches_chart_prefix_witness_across_modes_and_bo
             else float(np.float32(float(ts_0[a]) + float(rng.uniform(-0.08, 0.08))))
         )
         pred = None if start == 0 else float(floor_0[start - 1])
-        labels = exact_label_hit_intervals(
-            is_great=is_great,
-            timestamps=ts_0,
-            perfect_floor_timestamps=floor_0,
-            perfect_candidate_timestamps=perfect_0,
-            great_floor_timestamps=great_floor_0,
-            great_candidate_timestamps=great_0,
-        )
+        if mode == "precise":
+            # SPUtil descending comparisons, integer milliseconds and 18 ms late clearance.
+            ms = np.rint(ts_0 * 1000)
+            scale = np.where(ntypes == HELD_TAIL_TYPE, 2, 1)
+            sec = lambda offsets: (ms + offsets).astype(np.float32) * np.float32(0.001)
+            labels = LabelHitIntervals(
+                is_great,
+                sec(np.where(is_great, -95, -20) * scale + 1),
+                np.where(is_great, sec(-20 * scale - 18), perfect_0),
+                np.where(is_great, sec(40 * scale + 1), np.float32(np.inf)),
+                np.where(is_great, sec(np.minimum(190 * scale, 200) - 18), np.float32(-np.inf)),
+            )
+        else:
+            labels = exact_label_hit_intervals(
+                is_great=is_great,
+                timestamps=ts_0,
+                perfect_floor_timestamps=floor_0,
+                perfect_candidate_timestamps=perfect_0,
+                great_floor_timestamps=great_floor_0,
+                great_candidate_timestamps=great_0,
+            )
         w_ref = chart_prefix_witness(
             labels=labels,
             lanes=lane_0,

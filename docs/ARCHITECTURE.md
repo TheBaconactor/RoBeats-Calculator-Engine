@@ -152,12 +152,11 @@ on the CPU threads to avoid a Windows loader deadlock.
 - `gear_optimizer/frontier/timeline_producer.py` constructs exact,
   non-dominated timing surfaces.
 - `gear_optimizer/domain/timing_envelope.py` applies the selected timing model:
-  `non-precise` fixes Perfects at chart time and `precise` retains the original theoretical windows.
-  The four frame-safe modes reserve one update plus 1 ms. Search narrows the latest legal hits,
+  `non-precise` fixes Perfects at chart time and `precise` reserves one 60 FPS update plus 1 ms.
+  Search narrows the latest legal hits,
   shortens fever reach by the margin and reserves the same margin after expiry. Reconstruction restores
   the real duration for server replay. The hit scheduler enforces the full margin on judgment ceilings,
   lane spacing, score-sensitive input order and fever boundaries, rejecting infeasible witnesses.
-  Catalog solves use `precise-60` and `non-precise` by default. Each mode has a separate cache and database key.
   Uploaded charts stay isolated. See the [timing settings](../README.md#timing-modes).
 
 CPU exact scoring is a production canonicalization boundary as well as a parity

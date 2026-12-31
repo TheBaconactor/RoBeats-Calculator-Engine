@@ -182,4 +182,4 @@ def test_cache_context_is_inert_at_zero_t_lossless():
     """The per-note ``T`` hash lives in the timing-context reserved slots: at ``T == 0`` they are empty, so the key
     names only the timing mode -- if a future edit leaks a non-empty hash at ``T == 0``, this fails."""
     assert _song().timeline_key[-4:] == ("TIMING_ENVELOPE", "non-precise", "", 0)
-    assert _song(mode="precise").timeline_key[-4:] == ("TIMING_ENVELOPE", "precise", "", 0)
+    assert _song(mode="precise").timeline_key[-4:] == ("FRAME_ENVELOPE", "precise", "", 0)

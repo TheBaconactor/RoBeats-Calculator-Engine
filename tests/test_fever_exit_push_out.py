@@ -80,7 +80,7 @@ def test_held_tail_exit_note_uses_the_wider_bound():
 
 def test_a_window_whose_exit_note_lands_inside_it_has_no_plan():
     # Note 5 (500 ms) ends a window that lasts 440 ms from note 2 (200 ms): every Perfect of note 5 lands inside it.
-    with pytest.raises(UnplayableTrace, match="no frame of its own"):
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
         _graph([1] * 12, cutoff_ms=640.0, fever_end_index=5)
 
 

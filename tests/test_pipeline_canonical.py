@@ -175,7 +175,22 @@ def test_an_fg_result_without_a_replay_trace_is_rejected():
         canonical._fg_trace(_fg(1500, trace={"raw_fever_fill": 1.0}), solve.timed)
 
 
-def test_real_song_base_result_is_the_exhaustive_gem_optimum_scored_by_exact_replay():
+def test_real_song_base_result_is_the_exhaustive_gem_optimum_scored_by_exact_replay(theoretical_windows):
+    x, base = _be_right_there()
+    assert x.score == base["expected_score"] == 47192170
+    allocation = dict(zip(GEM_KINDS, x.meta.gems))
+    assert (allocation["Fever Multiplier"], allocation["Element"], allocation["Fever Fill Rate"]) == (13, 64, 13)
+    assert dict(zip(STATS, x.meta.stats)) == base["details"]["Stats"]
+
+
+def test_be_right_there_precise_reallocates_gems_for_frame_clearance():
+    x, _ = _be_right_there()
+    assert x.score == 47_087_999
+    assert x.meta.gems == (0, 0, 13, 1, 14, 62)
+    assert x.meta.stats == (107, 65, 74, 57, 39, 5, 3, 738, 18, 96)
+
+
+def _be_right_there():
     """Be Right There (Hard), T5: the canonical meta result of a frozen loadout (the old persistence contract)."""
     from gear_optimizer.chart import load_chart
     from gear_optimizer.domain.timing_envelope import time_song
@@ -195,11 +210,8 @@ def test_real_song_base_result_is_the_exhaustive_gem_optimum_scored_by_exact_rep
     loadout = SolvedLoadout(tuple(base["gear"]), tuple(base["minis"]), gem_solve.gems, gem_solve.stats, gem_solve.score)
     (row,) = canonical_rows(SongSolve(song.chart.name, "T5", song, curves, (loadout,), ()), catalog.gears, catalog.minis)
     x = row.loadout
-    assert x.score == base["expected_score"] == 47192170
     assert (x.fg, x.fg_score) == (None, None)
-    allocation = dict(zip(GEM_KINDS, x.meta.gems))
-    assert (allocation["Fever Multiplier"], allocation["Element"], allocation["Fever Fill Rate"]) == (13, 64, 13)
-    assert dict(zip(STATS, x.meta.stats)) == base["details"]["Stats"]
     trace = decode_trace(row.meta_trace)
     assert trace["activation_judgment"] == "perfect"
     assert trace["frontier_trace"] and all(r["activation_judgment"] == "perfect" for r in trace["frontier_trace"])
+    return x, base

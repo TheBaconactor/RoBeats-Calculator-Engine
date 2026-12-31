@@ -1,12 +1,12 @@
-"""Stable mode identifiers shared by requests, caches and stored results."""
-
-from ..settings import DEFAULT_PRECISE, FRAME_RATES, PRECISE
+"""The engine's timing models: Non-Precise scores every hit at its chart time, Precise at the best legal offset."""
 
 NON_PRECISE = "non-precise"
-CATALOG_MODES = (DEFAULT_PRECISE, NON_PRECISE)
-TIMING_MODES = (NON_PRECISE, PRECISE, *FRAME_RATES)
+PRECISE = "precise"
+TIMING_MODES = (NON_PRECISE, PRECISE)
+
+# One update at 60 FPS plus one millisecond for timestamp flooring.
+FRAME_MARGIN_MS = 1000.0 / 60.0 + 1.0
 
 
 def frame_margin_ms(mode: str) -> float:
-    """One update plus one millisecond for event timestamp flooring."""
-    return 0.0 if mode in (NON_PRECISE, PRECISE) else 1000.0 / FRAME_RATES[mode] + 1.0
+    return FRAME_MARGIN_MS if mode == PRECISE else 0.0

@@ -107,6 +107,15 @@ _EXACT_COMPATIBLE_TIMELINE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
         "exact-frontier-v12+logic-ee8cdeed4425",
         "exact-frontier-v12+logic-82c968dfb744",
     ),
+    # Precise has new keys (frame envelope / narrowed FG inputs). Non-Precise matched
+    # 6d9e27b8 on 2,313 charts and the 16-chart array gate (five FG cells per chart).
+    "exact-frontier-v12+logic-6a7bc93c6208": (
+        "exact-frontier-v12+logic-292266bfca3a",
+        "exact-frontier-v12+logic-8669648e50cd",
+        "exact-frontier-v12+logic-ef490b1cc68f",
+        "exact-frontier-v12+logic-ee8cdeed4425",
+        "exact-frontier-v12+logic-82c968dfb744",
+    ),
 }
 
 

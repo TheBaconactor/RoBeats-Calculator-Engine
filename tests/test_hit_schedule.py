@@ -9,7 +9,6 @@ from gear_optimizer.trace.reconstruct import UnplayableTrace
 from tests.trace_support import force_greats_note_graph
 
 
-_FASTEST_FRAME_MS = 1000.0 / 360.0
 
 
 def _press(note):
@@ -41,34 +40,17 @@ def _late_activation_chord(follower_ms, last_fever_ms):
     return times, lanes, trace
 
 
-def test_a_tie_on_one_lane_shares_the_room_its_bands_leave():
-    # The activation lands no earlier than 1,132 for the last fever note, and the next Perfect of lane 3 no later than
-    # 1,150: the Great before it and that Perfect share those 18 ms.
-    times, lanes, trace = _late_activation_chord(1110, 9150)
-    graph = _plan(times, lanes, trace)
-
-    great, perfect = graph[3], graph[4]
-    assert great["input_order"] < perfect["input_order"]
-    assert _press(perfect) - _press(great) >= _FASTEST_FRAME_MS
-    assert 1150.0 - _press(perfect) >= _FASTEST_FRAME_MS
-
-
-def test_inputs_with_no_frame_of_their_own_have_no_plan():
-    # The same, with 1 ms between the activation's earliest hit and the Perfect's latest.
-    times, lanes, trace = _late_activation_chord(1110, 9167)
-    with pytest.raises(UnplayableTrace, match="no frame of its own"):
-        _plan(times, lanes, trace)
-
-
-def test_a_pair_just_a_fastest_frame_apart_has_a_plan():
-    times, lanes, trace = _late_activation_chord(1110, 9165)
-    graph = _plan(times, lanes, trace)
-    assert _press(graph[4]) > _press(graph[3])
+@pytest.mark.parametrize("last", [9150, 9165, 9167])
+def test_ties_with_only_18_3_or_1_ms_left_cannot_fit_two_frame_margins(last):
+    # The last Fever hit forces the activation to at least last - 8018.
+    # The following same-lane Perfect must land by 1150, including its own margin.
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _plan(*_late_activation_chord(1110, last))
 
 
 @pytest.mark.parametrize("fps", [60, 144, 240, 360])
 def test_frame_safe_rejects_the_subframe_chord_and_preserves_a_playable_one(fps):
-    mode = f"precise-{fps}"
+    mode = "precise"
     with pytest.raises(UnplayableTrace, match="frame clearance"):
         _plan(*_late_activation_chord(1110, 9165), timing_mode=mode)
 
@@ -107,24 +89,19 @@ def test_frame_safe_caps_a_widened_perfect_release_at_removal():
     assert stopped == 1
 
 
-def test_frame_safe_uses_the_requested_rate():
-    chart = _late_activation_chord(1110, 9150)
-    with pytest.raises(UnplayableTrace, match="frame clearance"):
-        _plan(*chart, timing_mode="precise-60")
-    plan = _plan(*chart, timing_mode="precise-240")
-    assert _press(plan[4]) - _press(plan[3]) >= 1000 / 240
-
-
-def test_one_tight_place_costs_only_its_own_inputs():
-    # Notes 2 and 3 share lane 3 far from the tight chord: they are 20 ms apart and keep a frame margin.
-    times, lanes, trace = _late_activation_chord(1110, 9150)
+@pytest.mark.parametrize("last", [9110, 9150])
+def test_tight_chord_cannot_borrow_clearance_from_a_distant_pair(last):
+    times, lanes, trace = _late_activation_chord(1110, last)
     times = [0, 500, *times[2:6], 5000, 5020, *times[6:]]
     lanes = [1, 2, *lanes[2:6], 3, 3, *lanes[6:]]
     trace[0]["fever_end_index"] += 2
+    if last == 9150:
+        with pytest.raises(UnplayableTrace, match="frame clearance"):
+            _plan(times, lanes, trace)
+        return
     graph = _plan(times, lanes, trace)
-
     assert _press(graph[7]) - _press(graph[6]) >= FRAME_MARGIN_MS
-    assert _press(graph[4]) - _press(graph[3]) < FRAME_MARGIN_MS
+    assert _press(graph[4]) - _press(graph[3]) >= FRAME_MARGIN_MS - 1e-6
 
 
 def test_a_window_keeps_a_frame_margin_on_both_sides_of_its_cutoff():

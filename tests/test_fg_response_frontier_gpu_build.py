@@ -2200,16 +2200,13 @@ def test_fg_response_retaliation_first_frontier_surfaces_reconstruct() -> None:
     non_fever_base = int(non_fever_base_by_ff[67])
     real_fever_time = float(real_time_by_ft[51])
 
-    frontier = _build_frontiers(
-        timestamps=song_inputs.timestamps,
-        perfect_candidate_timestamps=song_inputs.perfect_candidates,
-        great_candidate_timestamps=song_inputs.great_candidates,
-        perfect_floor_timestamps=song_inputs.perfect_floor,
-        great_floor_timestamps=song_inputs.great_floor,
-        lanes=song_inputs.lanes,
-        geometries=((raw_fever_fill, non_fever_base, real_fever_time),),
-        use_forced_great_timing=song_inputs.use_forced_great_timing,
-    )[0]
+    # Use the stored FF/FT cell so the producer receives the same lane and
+    # exit envelopes as reconstruction. Replay still uses the real duration.
+    from gear_optimizer.frontier.fg_cache import _build_response_frontier_cache_payload
+
+    bundle = _build_response_frontier_cache_payload(song, curves, np.array([[51, 67]], dtype=np.int32))
+    frontier = bundle.frontier_by_key[51, 67]
+    assert frontier.non_fever_base == non_fever_base
 
     # Every late-Great candidate must respect the engine's note-removal
     # deliverability cap (+200ms, Constants.lua:19) — the classification

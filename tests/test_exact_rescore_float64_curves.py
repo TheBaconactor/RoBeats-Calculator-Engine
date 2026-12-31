@@ -66,7 +66,17 @@ def test_score_stats_exact_scores_with_the_float64_curves():
     assert exact != rounded
 
 
+def test_full_window_timing_frontier(theoretical_windows):
+    _check_timing_frontier(80336)
+
+
 def test_score_stats_exact_uses_legal_timing_frontier_not_fixed_chart_replay():
+    # 450 ms duration. With 17.667 ms clearance, the first window reaches
+    # notes [33,55) and the second [89,101). The fixed schedule wastes a later note.
+    _check_timing_frontier(79824)
+
+
+def _check_timing_frontier(expected):
     from gear_optimizer.rules import MAX_STAT
     from gear_optimizer.trace.timeline import score_stats_exact_with_timeline_trace
     from gear_optimizer.solver.scoring.exact_rescore import (
@@ -100,9 +110,9 @@ def test_score_stats_exact_uses_legal_timing_frontier_not_fixed_chart_replay():
     assert int(fixed_chart) == 79568
     # The legal Perfect-window timing frontier scores strictly higher than the fixed chart replay: its optimum ends
     # the first fever early (activation at its earliest Perfect hit), so the second one starts sooner.
-    assert int(fixed_chart) < int(score_stats_exact(stats, song, curves)) == 80336
+    assert int(fixed_chart) < int(score_stats_exact(stats, song, curves)) == expected
     replay = score_stats_exact_with_timeline_trace(stats, song, curves, perfect_time=0)
-    assert int(replay["score"]) == 80336
+    assert int(replay["score"]) == expected
     trace = replay["TimelineFrontier"]["frontier_trace"]
     assert trace
     assert all(row["activation_judgment"] == "perfect" for row in trace)

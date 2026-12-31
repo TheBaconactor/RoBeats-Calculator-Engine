@@ -182,7 +182,7 @@ def test_response_frontier_best_score_matches_exact_replay_final_score(tmp_path,
     assert int(exact_score) == int(result.best_score)
 
 
-def test_all_right_there_current_duration_fixed_cell_replays_bit_exact(tmp_path, monkeypatch):
+def test_all_right_there_current_duration_fixed_cell_replays_bit_exact(tmp_path, monkeypatch, theoretical_windows):
     """Pin the current event-time fever duration, not the retired extra-1/60 duration."""
     from gear_optimizer.chart import load_chart
     from gear_optimizer.gamedata import stat_curves
@@ -290,7 +290,7 @@ def test_response_frontier_many_matches_individual_exact_solves(tmp_path, monkey
     ]
 
 
-def test_aurora_served_fixed_cell_beats_phantom_and_replays_bit_exact(tmp_path, monkeypatch):
+def test_aurora_served_fixed_cell_beats_phantom_and_replays_bit_exact(tmp_path, monkeypatch, theoretical_windows):
     """Aurora (Hard) by Creo, served #1 loadout cell (FT=55, FF=58) -- the motivating over-report.
 
     The served DB row carried 47,476,966, which the input engine cannot play (chord-activation
@@ -302,6 +302,14 @@ def test_aurora_served_fixed_cell_beats_phantom_and_replays_bit_exact(tmp_path, 
     matching, +200ms despawn, frame-granular fever) -- exact == physical is the definitive gate
     for every surface this producer emits.
     """
+    _check_aurora(tmp_path, monkeypatch, 47_502_676, (0, 0, 0, 0, 4095, 0, 0, 0, 1361, 5, 5), 17)
+
+
+def test_aurora_frame_safe_cell_matches_input_engine(tmp_path, monkeypatch):
+    _check_aurora(tmp_path, monkeypatch, 47_454_356, (0, 0, 0, 0, 0, 0, 0, 0, 1359, 12, 4), 12)
+
+
+def _check_aurora(tmp_path, monkeypatch, score, surface, greats):
     from gear_optimizer.chart import load_chart
     from gear_optimizer.gamedata import stat_curves
     from gear_optimizer.solver.fg_scoring import fg_solve_results
@@ -330,8 +338,8 @@ def test_aurora_served_fixed_cell_beats_phantom_and_replays_bit_exact(tmp_path, 
     result = fg_solve_results([final_stats], song=song, curves=curves, selected_color="Chill",
                               scoring_bundle=scoring_bundle, budget=0)[0]
 
-    assert int(result.best_score) == 47_502_676  # legal max; > the unreachable served 47,476,966
-    assert tuple(map(int, result.surface)) == (0, 0, 0, 0, 4095, 0, 0, 0, 1361, 5, 5)
+    assert int(result.best_score) == score
+    assert tuple(map(int, result.surface)) == surface
 
     replay = _replay_response_result_through_input_engine(
         song=song,
@@ -340,6 +348,6 @@ def test_aurora_served_fixed_cell_beats_phantom_and_replays_bit_exact(tmp_path, 
         result=result,
     )
 
-    assert int(replay.score) == 47_502_676  # physical == exact, full combo, no okays/misses
-    assert replay.tally == {"perfect": 1692, "great": 17, "okay": 0, "miss": 0}
+    assert int(replay.score) == score  # physical == exact, full combo, no okays/misses
+    assert replay.tally == {"perfect": 1709 - greats, "great": greats, "okay": 0, "miss": 0}
     assert int(replay.max_combo) == 1709

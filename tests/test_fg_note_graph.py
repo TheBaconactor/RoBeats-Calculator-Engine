@@ -74,7 +74,7 @@ def _build_options(n, non_fever_base, real_fever_time):
     )
 
 
-def test_fg_note_graph_reconciles_with_surface_head_and_body():
+def test_fg_note_graph_reconciles_with_surface_head_and_body(theoretical_windows):
     from gear_optimizer.trace.reconstruct import (
         FgTraceEdgeOptionsCache,
         reconstruct_force_greats_response_trace,
@@ -497,7 +497,16 @@ def test_mopemope_wasted_boundary_reconstructs_exact_cross_lane_body_order():
     assert replay.event_order.index(141) < replay.event_order.index(143) < replay.event_order.index(142)
 
 
-def test_alice_same_time_boundary_reconstructs_exact_judgments_and_order():
+def test_alice_same_time_boundary_reconstructs_exact_judgments_and_order(theoretical_windows):
+    _alice_same_time_boundary_reconstructs_exact_judgments_and_order()
+
+
+def test_precise_rejects_tight_alice_same_time_boundary_reconstructs_exact_judgments_and_order():
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _alice_same_time_boundary_reconstructs_exact_judgments_and_order()
+
+
+def _alice_same_time_boundary_reconstructs_exact_judgments_and_order():
     from gear_optimizer.trace.physical_replay import (
         validate_force_greats_physical_replay,
     )
@@ -539,7 +548,16 @@ def test_alice_same_time_boundary_reconstructs_exact_judgments_and_order():
     assert [replay.fever_mask[index] for index in cluster] == [True, False, False, False, False]
 
 
-def test_light_it_up_late_great_cluster_reconstructs_exact_judgments_and_order():
+def test_light_it_up_late_great_cluster_reconstructs_exact_judgments_and_order(theoretical_windows):
+    _light_it_up_late_great_cluster_reconstructs_exact_judgments_and_order()
+
+
+def test_precise_rejects_tight_light_it_up_late_great_cluster_reconstructs_exact_judgments_and_order():
+    with pytest.raises(ValueError, match="could not reconstruct FG response surface"):
+        _light_it_up_late_great_cluster_reconstructs_exact_judgments_and_order()
+
+
+def _light_it_up_late_great_cluster_reconstructs_exact_judgments_and_order():
     from gear_optimizer.trace.physical_replay import (
         validate_force_greats_physical_replay,
     )
@@ -717,7 +735,7 @@ def test_a_late_activation_before_a_perfect_of_its_chord_has_no_plan():
         }
     ]
 
-    with pytest.raises(UnplayableTrace, match="no frame of its own"):
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
         _exact_force_greats_note_graph(
             frontier_trace=trace,
             total_notes=n,
@@ -915,7 +933,16 @@ def test_fg_note_graph_marks_fever_end_witness():
     assert all("contributes_to_max_score" not in x for x in g)
 
 
-def test_note_graph_shows_endpoint_early_hit_on_pulled_in_note():
+def test_note_graph_shows_endpoint_early_hit_on_pulled_in_note(theoretical_windows):
+    _note_graph_shows_endpoint_early_hit_on_pulled_in_note()
+
+
+def test_precise_rejects_tight_note_graph_shows_endpoint_early_hit_on_pulled_in_note():
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _note_graph_shows_endpoint_early_hit_on_pulled_in_note()
+
+
+def _note_graph_shows_endpoint_early_hit_on_pulled_in_note():
     """Issue #42: a fever note past the cutoff of an on-time activation is in fever by hitting it early: the plan keeps it
     inside the window, at a legal Perfect, and leaves the notes well inside on their chart times."""
     n = 10
@@ -962,9 +989,16 @@ def test_endpoint_early_delta_never_below_legal_lower_bound():
         "activation_hit_offset_ms": 40.0, "fever_window_end_ms": 1000.0,
     }]
 
-    with pytest.raises(UnplayableTrace, match="no frame of its own"):
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
         _exact_force_greats_note_graph(frontier_trace=fg_trace, total_notes=n, timestamps=ts, note_types=[1, 1, 1, 1, 1])
 
+    # With clearance the latest activation is +22.33 ms and Fever must
+    # cover the endpoint by 17.67 ms. At 990 ms only a tail can reach it.
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _exact_force_greats_note_graph(frontier_trace=fg_trace, total_notes=n, timestamps=ts, note_types=[1, 1, 1, 3, 1])
+    ts[3] = 0.990
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _exact_force_greats_note_graph(frontier_trace=fg_trace, total_notes=n, timestamps=ts, note_types=[1] * n)
     nt = [1, 1, 1, 3, 1]
     for g in (
         _exact_force_greats_note_graph(frontier_trace=fg_trace, total_notes=n, timestamps=ts, note_types=nt),
@@ -974,7 +1008,16 @@ def test_endpoint_early_delta_never_below_legal_lower_bound():
         assert _press(g[3]) < _press(g[0]) + 960.0
 
 
-def test_notes_past_the_cutoff_land_inside_it_in_order():
+def test_notes_past_the_cutoff_land_inside_it_in_order(theoretical_windows):
+    _notes_past_the_cutoff_land_inside_it_in_order()
+
+
+def test_precise_rejects_tight_notes_past_the_cutoff_land_inside_it_in_order():
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _notes_past_the_cutoff_land_inside_it_in_order()
+
+
+def _notes_past_the_cutoff_land_inside_it_in_order():
     """Issue #42: notes clawed in past the cutoff stay legal, in fever and in order, and the activation stays a witness."""
     n = 7
     ts = np.asarray([0.0, 0.1, 0.2, 0.3, 1.0, 1.410, 1.6], dtype=np.float32)
@@ -1202,7 +1245,16 @@ def test_fever_end_cluster_barely_inside_decoy_delta():
         assert _press(g[i]) <= _press(g[0]) + cutoff - FRAME_MARGIN_MS + 1e-6
 
 
-def test_note_graph_displays_early_great_fever_end_tail():
+def test_note_graph_displays_early_great_fever_end_tail(theoretical_windows):
+    _note_graph_displays_early_great_fever_end_tail()
+
+
+def test_precise_rejects_tight_note_graph_displays_early_great_fever_end_tail():
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _note_graph_displays_early_great_fever_end_tail()
+
+
+def _note_graph_displays_early_great_fever_end_tail():
     """Issue #68: Great-only fever-end claw-in must not collapse to Perfect-low."""
     from tests.trace_support import force_greats_note_graph
 
@@ -1320,11 +1372,20 @@ def test_note_graph_early_great_fever_end_fails_loud_beyond_floor():
         }
     ]
 
-    with pytest.raises(UnplayableTrace, match="no frame of its own"):
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
         _exact_force_greats_note_graph(frontier_trace=trace, total_notes=n, timestamps=ts, note_types=nt)
 
 
-def test_early_great_tail_uses_prior_perfect_endpoint_delta_for_monotonicity():
+def test_early_great_tail_uses_prior_perfect_endpoint_delta_for_monotonicity(theoretical_windows):
+    _early_great_tail_uses_prior_perfect_endpoint_delta_for_monotonicity()
+
+
+def test_precise_rejects_tight_early_great_tail_uses_prior_perfect_endpoint_delta_for_monotonicity():
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _early_great_tail_uses_prior_perfect_endpoint_delta_for_monotonicity()
+
+
+def _early_great_tail_uses_prior_perfect_endpoint_delta_for_monotonicity():
     from tests.trace_support import force_greats_note_graph
 
     n = 3
@@ -1507,7 +1568,16 @@ def test_fever_end_cluster_held_tail_intersection():
 
 
 
-def test_fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever():
+def test_fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever(theoretical_windows):
+    _fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever()
+
+
+def test_precise_rejects_tight_fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever():
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever()
+
+
+def _fever_end_decoy_replay_at_cluster_delta_keeps_sequential_fever():
     from gear_optimizer.chart import load_chart
     from tests.trace_support import phase_replays
     from tools.verify.game_sim import NoteChart, Press, _fever_decay_rate, replay_schedule
@@ -1628,7 +1698,16 @@ def test_persisted_activation_schedule_orders_cross_lane_followers_after_activat
     assert _press(graph[1]) >= _press(graph[0]) + FRAME_MARGIN_MS
 
 
-def test_persisted_activation_schedule_jointly_fits_same_time_boundary_and_prefix():
+def test_persisted_activation_schedule_jointly_fits_same_time_boundary_and_prefix(theoretical_windows):
+    _persisted_activation_schedule_jointly_fits_same_time_boundary_and_prefix()
+
+
+def test_precise_rejects_tight_persisted_activation_schedule_jointly_fits_same_time_boundary_and_prefix():
+    with pytest.raises(UnplayableTrace, match="frame clearance"):
+        _persisted_activation_schedule_jointly_fits_same_time_boundary_and_prefix()
+
+
+def _persisted_activation_schedule_jointly_fits_same_time_boundary_and_prefix():
     trace = [{"section": 1, "activation_index": 3, "fever_end_index": 4, "forced_start_index": 1,
               "forced_run_start_index": 1, "forced_run_count": 1, "preactivation_order": [1, 2],
               "activation_judgment": "perfect", "activation_hit_offset_ms": 0.0}]

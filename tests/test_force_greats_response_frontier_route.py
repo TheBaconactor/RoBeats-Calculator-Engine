@@ -364,7 +364,7 @@ def test_force_payload_reconstructs_counts_without_state_frontiers(monkeypatch):
     assert payload["Score"] == 1230
 
 
-def test_force_payload_emits_compact_trace_from_slim_frontier(monkeypatch):
+def test_force_payload_emits_compact_trace_from_slim_frontier(monkeypatch, theoretical_windows):
     from gear_optimizer.trace.materialize import (
         FgTraceMaterializationCache,
         materialize_force_payload_from_response_frontier,

@@ -81,6 +81,15 @@ _EXACT_COMPATIBLE_PREDECESSOR_VERSIONS: dict[str, tuple[str, ...]] = {
         "fg-response-frontier-visible-first-v32+logic-14c56cb38e4e",
         "fg-response-frontier-visible-first-v32+logic-d4d4a2f1c587",
     ),
+    # Precise has new keys (frame envelope / narrowed FG inputs). Non-Precise matched
+    # 6d9e27b8 on 2,313 charts and the 16-chart array gate (five FG cells per chart).
+    "fg-response-frontier-visible-first-v32+logic-0d9260c55791": (
+        "fg-response-frontier-visible-first-v32+logic-a4da06e4bb30",
+        "fg-response-frontier-visible-first-v32+logic-61e2981955fe",
+        "fg-response-frontier-visible-first-v32+logic-f50e6226ab41",
+        "fg-response-frontier-visible-first-v32+logic-14c56cb38e4e",
+        "fg-response-frontier-visible-first-v32+logic-d4d4a2f1c587",
+    ),
 }
 
 

@@ -12,9 +12,18 @@ def _gems(allocation) -> tuple[int, ...]:
     return tuple(allocation[k] for k in GEM_KINDS)
 
 
-def test_real_song_gem_search_finds_the_exact_optimum_past_a_float32_near_tie():
+def test_real_song_gem_search_finds_the_exact_optimum_past_a_float32_near_tie(theoretical_windows):
     """Kanpai (Hard), baseline T5: a float32 ranking prefers 7 FM / 19 FF / 64 element (float32 66,025,156, exact
     66,023,473); the exact optimum moves one element gem to Fever Fill Rate (66,024,847)."""
+    _check_kanpai(gems(fm=7, ff=20, element=63), 66024847)
+
+
+def test_kanpai_with_frame_clearance():
+    # The former runner-up wins once the 20-FF plan loses its tight cutoff.
+    _check_kanpai(gems(fm=7, ff=19, element=64), 66023473)
+
+
+def _check_kanpai(best, score):
     from gear_optimizer.chart import load_chart
     from gear_optimizer.domain.timing_envelope import time_song
     from gear_optimizer.frontier.timeline_cache import build_or_load_timeline_frontier_payload
@@ -36,5 +45,4 @@ def test_real_song_gem_search_finds_the_exact_optimum_past_a_float32_near_tie():
     minis = ("Electroman", "Ringmaster Roxie", "Kagi")
     pre_gem = total(baseline_fixed_stats(song.chart), *(gears[n].stats for n in gear), *(view[n].stats for n in minis))
     (result,) = solve_best_fever_combination_batch([pre_gem], song, curves, selected_color="Vibe")
-    best = gems(fm=7, ff=20, element=63)
-    assert (result.gems, result.score, result.stats) == (_gems(best), 66024847, apply_gems(pre_gem, best, "Vibe"))
+    assert (result.gems, result.score, result.stats) == (_gems(best), score, apply_gems(pre_gem, best, "Vibe"))

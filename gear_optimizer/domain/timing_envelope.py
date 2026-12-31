@@ -19,7 +19,7 @@ from typing import NamedTuple
 import numpy as np
 from cachetools import LRUCache
 
-from ..core.timing_modes import DEFAULT_PRECISE, TIMING_MODES, frame_margin_ms
+from ..core.timing_modes import FRAME_MARGIN_MS, TIMING_MODES
 from ..chart import Chart
 from ..core.array_signature import array_sig16
 from ..core.time_quantize import quantize_to_int_ms
@@ -33,7 +33,6 @@ NOTE_REMOVE_LATE_CAP_MS = 200
 GREAT_LOWER_EXTRA_MS, GREAT_UPPER_EXTRA_MS = -75, 150
 OKAY_LOWER_EXTRA_MS, OKAY_UPPER_EXTRA_MS = -140, 240
 HELD_TAIL_TYPE, HELD_TAIL_WINDOW_SCALE = 3, 2
-FRAME_MARGIN_MS = frame_margin_ms(DEFAULT_PRECISE)
 
 
 class Band(NamedTuple):
@@ -306,7 +305,7 @@ class TimedSong:
             bytes(ts_sig),
             bytes(nt_sig),
             bytes(lane_sig),
-            "TIMING_ENVELOPE",
+            "TIMING_ENVELOPE" if self.mode == "non-precise" else "FRAME_ENVELOPE",
             self.mode,
             self.baseline_hash,
             0,
@@ -349,7 +348,7 @@ def time_song(chart: Chart, mode: str, baseline_offset: np.ndarray | None = None
             mode=mode,
             baseline_hash="",
             hit_timestamps=chart_ts,
-            **precise_envelopes(chart_ts, chart.note_types, margin_ms=frame_margin_ms(mode), lanes=chart.lanes)._asdict(),
+            **precise_envelopes(chart_ts, chart.note_types, margin_ms=FRAME_MARGIN_MS, lanes=chart.lanes)._asdict(),
         )
     with _TIMED_SONG_CACHE_LOCK:
         _TIMED_SONG_CACHE[cache_key] = song

@@ -103,3 +103,23 @@ def _taichi_module_isolation(request):
         yield
     finally:
         _reset_if_loaded("teardown")
+
+
+@pytest.fixture
+def theoretical_windows(monkeypatch):
+    """Replay pre-60-FPS regression vectors with the full judgment bands they were recorded against.
+
+    Keep the old score and event-order oracles independent of the new Precise contract.
+    This fixture only changes test inputs and never adds a production mode.
+    """
+    from gear_optimizer.domain import timing_envelope, fg_policy
+    from gear_optimizer.trace import note_graph
+
+    monkeypatch.setattr(timing_envelope, "FRAME_MARGIN_MS", 0.0)
+    monkeypatch.setattr(fg_policy, "frame_margin_ms", lambda mode: 0.0)
+    monkeypatch.setattr(note_graph, "frame_margin_ms", lambda mode: 0.0)
+    from gear_optimizer.frontier.cache_scope import ephemeral_memory_frontier_scope
+
+    monkeypatch.setattr(timing_envelope, "_TIMED_SONG_CACHE", {})
+    with ephemeral_memory_frontier_scope():
+        yield

@@ -1,6 +1,6 @@
 import pytest
 
-from gear_optimizer.core.timing_modes import NON_PRECISE, DEFAULT_PRECISE
+from gear_optimizer.core.timing_modes import NON_PRECISE, PRECISE
 from gear_optimizer.domain.jobs import SharedRunContext
 from gear_optimizer.pipeline.queue import build_queue
 from gear_optimizer.settings import RunSettings
@@ -42,37 +42,22 @@ def _solves(tasks):
 def test_unstored_solves_come_first_by_chart_then_the_least_recently_solved(data):
     for name in ("C", "A", "B", "D"):
         _chart(data, "Hard", name)
-    _stored(data, "A", DEFAULT_PRECISE, 300.0)
+    _stored(data, "A", PRECISE, 300.0)
     _stored(data, "A", NON_PRECISE, 100.0)
-    _stored(data, "B", DEFAULT_PRECISE, 200.0)
+    _stored(data, "B", PRECISE, 200.0)
     tasks = build_queue(RunSettings(), CONTEXT)
     assert _solves(tasks) == [
-        ("B", NON_PRECISE), ("C", DEFAULT_PRECISE), ("C", NON_PRECISE), ("D", DEFAULT_PRECISE), ("D", NON_PRECISE),
-        ("A", NON_PRECISE), ("B", DEFAULT_PRECISE), ("A", DEFAULT_PRECISE),
+        ("B", NON_PRECISE), ("C", PRECISE), ("C", NON_PRECISE), ("D", PRECISE), ("D", NON_PRECISE),
+        ("A", NON_PRECISE), ("B", PRECISE), ("A", PRECISE),
     ]
-
-
-def test_config_selects_precise_rate_without_changing_pinned_charts(data):
-    from gear_optimizer.settings import read_run_settings
-
-    _chart(data, "Hard", "A")
-    _chart(data, "Hard", "B", mode="precise")
-    config = data / "config.ini"
-    config.write_text("[CalculateSong]\nPreciseMode = precise-144\n")
-    assert _solves(build_queue(read_run_settings(config), CONTEXT)) == [
-        ("A", "precise-144"), ("A", NON_PRECISE), ("B", "precise")
-    ]
-    config.write_text("[CalculateSong]\nPreciseMode = precise-59\n")
-    with pytest.raises(ValueError, match="PreciseMode"):
-        read_run_settings(config)
 
 
 def test_the_queue_limit_counts_solve_runs(data):
     for name in ("A", "B"):
         _chart(data, "Hard", name)
-    _stored(data, "A", DEFAULT_PRECISE, 100.0)
+    _stored(data, "A", PRECISE, 100.0)
     assert _solves(build_queue(RunSettings(song_queue_limit=3), CONTEXT)) == [
-        ("A", NON_PRECISE), ("B", DEFAULT_PRECISE), ("B", NON_PRECISE)
+        ("A", NON_PRECISE), ("B", PRECISE), ("B", NON_PRECISE)
     ]
 
 
@@ -106,7 +91,7 @@ def test_repeated_solves_keep_their_queue_order_and_labels(data):
     tasks = build_queue(RunSettings(song_repeats=2), CONTEXT)
     assert [(t.song_name, t.mode, t.repeat_index, t.repeat_total) for t in tasks] == [
         (song, mode, run, 2)
-        for song, mode in (("A", DEFAULT_PRECISE), ("A", NON_PRECISE), ("Pinned", NON_PRECISE))
+        for song, mode in (("A", PRECISE), ("A", NON_PRECISE), ("Pinned", NON_PRECISE))
         for run in (1, 2)
     ]
-    assert [t.label for t in tasks[:2]] == ["A (precise-60, Run 1/2)", "A (precise-60, Run 2/2)"]
+    assert [t.label for t in tasks[:2]] == ["A (precise, Run 1/2)", "A (precise, Run 2/2)"]

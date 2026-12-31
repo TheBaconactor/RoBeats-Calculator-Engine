@@ -14,10 +14,11 @@ from gear_optimizer.core.team_buff import (
     team_buff_display_label,
     team_buff_effect,
 )
+from gear_optimizer.core.timing_modes import PRECISE
 from gear_optimizer.data.game_export import Catalog, load_catalog
 from gear_optimizer.data.loadout_equivalence import representative_mini_names
 from gear_optimizer.gamedata import Mini
-from gear_optimizer.settings import paths, read_run_settings
+from gear_optimizer.settings import paths
 from gear_optimizer.stats import GEM_KINDS
 from gear_optimizer.store.boards import Boards
 from gear_optimizer.store.db import iter_board, load_boards
@@ -64,7 +65,7 @@ def _song_rows(conn: sqlite3.Connection, song_name: str) -> list[Row]:
     host application re-solves a tier's gems on demand when a user opens it. Real per-tier gems at build time would
     need the timeline + FG response frontier caches and ``build_team_buff_tier_db_batches`` per tier.
     """
-    return _rows_from_boards(load_boards(conn, read_run_settings().precise_mode, song_name, OPTIMIZER_BASELINE_TEAM_BUFF))
+    return _rows_from_boards(load_boards(conn, PRECISE, song_name, OPTIMIZER_BASELINE_TEAM_BUFF))
 
 
 def _known_mini_names(ranked: RankedSet, minis_by_name: Mapping[str, Mini]) -> list[str]:
@@ -155,12 +156,11 @@ def run_general_meta(database: Path) -> dict:
 
     canonical = [(p, s) for p in ELEMENT_ORDER for s in ELEMENT_ORDER]
     extra = sorted(set(songs_by_colors) - set(canonical))
-    mode = read_run_settings().precise_mode
     with contextlib.closing(connect(database)) as conn:
         boards_by_song: dict[str, tuple[list[Loadout], list[Loadout]]] = {}
-        for loadout in iter_board(conn, "meta", mode=mode, tier=OPTIMIZER_BASELINE_TEAM_BUFF):
+        for loadout in iter_board(conn, "meta", mode=PRECISE, tier=OPTIMIZER_BASELINE_TEAM_BUFF):
             boards_by_song.setdefault(loadout.song, ([], []))[0].append(loadout)
-        for loadout in iter_board(conn, "fg", mode=mode, tier=OPTIMIZER_BASELINE_TEAM_BUFF):
+        for loadout in iter_board(conn, "fg", mode=PRECISE, tier=OPTIMIZER_BASELINE_TEAM_BUFF):
             boards_by_song.setdefault(loadout.song, ([], []))[1].append(loadout)
         preloaded_rows = {
             song_name: rows

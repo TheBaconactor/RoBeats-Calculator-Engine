@@ -95,7 +95,6 @@ twice to force an exit, or create `bin/STOP`.
 | Section | Key | Default | Meaning |
 |---|---|---|---|
 | `[CalculateSong]` | `Song_Name` | empty (every chart) | Solve charts whose name contains this text |
-| | `PreciseMode` | `precise-60` | Frame-safe Precise at 60, 144, 240 or 360 FPS, or `precise` for theoretical scoring |
 | | `Difficulty` | `All` | `Easy`, `Normal`, `Hard` or `All` |
 | | `TargetPrimary`, `TargetSecondary` | `All` | Colors to include, e.g. `Rush` or `Flow,Beat` |
 | | `LoopForever` | `false` | Rescan and solve the queue again when it finishes |
@@ -110,12 +109,9 @@ twice to force an exit, or create `bin/STOP`.
 
 ### Timing modes
 
-The queue runs the selected Precise mode alongside `non-precise`. A chart's `Timing Mode` header overrides the queue.
-The service defaults to `precise-60`. Set `timingMode` to `precise-60`, `precise-144`, `precise-240`,
-`precise-360`, `precise` (the original theoretical model), or `non-precise` (chart-time Perfects).
-Each mode has separate results and caches. Existing scores keep their original mode.
-
-Choose the lowest FPS you can sustain. Frame-safe scheduling reserves one update plus 1 ms for timestamp rounding.
+The queue solves `precise` and `non-precise` unless a chart pins its Timing Mode.
+The service defaults to `precise`. Non-Precise keeps Perfects at chart time.
+Precise reserves one 60 FPS update plus 1 ms for timestamp rounding.
 It assumes the planned inputs arrive on time, the game clock advances normally and no update exceeds the chosen
 frame interval. Human timing error, audio resync and frame drops can still change a score. The search may skip
 a result when it cannot schedule the required inputs. It does not prove a global optimum over all playable schedules.

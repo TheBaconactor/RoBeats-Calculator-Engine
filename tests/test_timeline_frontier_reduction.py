@@ -175,8 +175,16 @@ def test_alive_base_producer_preserves_score_sensitive_head_positions(monkeypatc
 
 
 def test_base_physical_replay_orders_tied_same_lane_tail_head_by_input_order(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, theoretical_windows
 ) -> None:
+    _check_cheatreal_order(monkeypatch, tmp_path, 29_780_345, [(586, 910), (1497, 2047)])
+
+
+def test_precise_preserves_tied_input_order_with_shorter_sections(monkeypatch, tmp_path):
+    _check_cheatreal_order(monkeypatch, tmp_path, 29_718_335, [(586, 908), (1495, 2044)])
+
+
+def _check_cheatreal_order(monkeypatch, tmp_path, score, sections):
     """Issue #161: replay must consume the producer's canonical input order."""
     from gear_optimizer.trace.physical_replay import (
         validate_base_physical_replay,
@@ -209,11 +217,11 @@ def test_base_physical_replay_orders_tied_same_lane_tail_head_by_input_order(
         perfect_time=0,
     )
     timeline = replay["TimelineFrontier"]
-    assert int(replay["score"]) == 29_780_345
+    assert int(replay["score"]) == score
     assert [
         (int(section["activation_index"]), int(section["fever_end_index"]))
         for section in timeline["frontier_trace"]
-    ] == [(586, 910), (1497, 2047)]
+    ] == sections
 
     physical = validate_base_physical_replay(
         frontier_trace=timeline["frontier_trace"],

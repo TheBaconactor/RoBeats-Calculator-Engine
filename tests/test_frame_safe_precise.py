@@ -21,8 +21,9 @@ def test_safe_search_and_game_replay_use_the_same_clock(fps):
         note_types=[2, 1, 1, 1, 3] + [1] * 35, long_notes=1,
     )
     curves = stat_curves()
-    song = time_song(chart, f"precise-{fps}")
-    assert song.timeline_key != time_song(chart, "precise").timeline_key
+    song = time_song(chart, "precise")
+    assert song.fg_inputs.margin_seconds == pytest.approx(1 / 60 + 0.001)
+    assert time_song(chart, "non-precise").fg_inputs.margin_seconds == 0
     payload = build_timeline_payload(song, curves)
     base = _timeline_trace_for_payload_surface(
         payload=payload, pool_idx=payload.grid_frontier_offset[0, 0, 0],
