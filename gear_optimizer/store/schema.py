@@ -25,7 +25,8 @@ def connect(path: str | os.PathLike[str], *, write: bool = False, timeout: float
         conn = sqlite3.connect(os.fspath(path), timeout=timeout)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA fullfsync=ON")  # Request F_FULLFSYNC on macOS.
         # A large transaction leaves a WAL that never shrinks on its own, and every reader pays for it on open.
         conn.execute(f"PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT}")
         conn.execute("PRAGMA foreign_keys=ON")

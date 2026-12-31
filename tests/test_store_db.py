@@ -14,6 +14,12 @@ def conn(tmp_path):
     connection.close()
 
 
+def test_results_writer_syncs_each_wal_commit(conn):
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+    assert conn.execute("PRAGMA fullfsync").fetchone()[0] == 1
+
+
 def test_a_writer_creates_the_current_schema_and_a_reader_requires_it(tmp_path):
     path = tmp_path / "results.db"
     schema.connect(path, write=True).close()
